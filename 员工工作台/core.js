@@ -484,7 +484,8 @@
     const timeout = ['planTask', 'analyzeKnowledge', 'ingestDocument', 'simplifyGoal', 'distillArchitectureCards',
       'stage', 'wave', 'stageSandbox', 'saveSandbox',
       'convertKnowledgeCard', 'updateLocalSource', 'previewProjectArchive', 'archiveAndDeleteProject'].includes(data?.action) ||
-      (pmic && data?.action === 'batchAnalyzeKnowledge') || data?.spec?.systemRoots?.length ? 120000 : 30000;
+      (pmic && ['batchAnalyzeKnowledge', 'askAssistant', 'scanCadenceProject', 'testCadenceEnv'].includes(data?.action)) ||
+      data?.spec?.systemRoots?.length ? 120000 : 30000;
     const response = await fetch(url, {
       method: data ? 'POST' : 'GET',
       headers,
@@ -1086,7 +1087,8 @@
   function modelRouting() {
     const appearance = `<label class="theme-setting"><span><b>外观主题</b><small>仅在本机保存，选择后立即生效</small></span>
       <select name="theme" aria-label="外观主题">${Object.entries(themes)
-        .map(([value, label]) => option(value, label, theme)).join('')}</select></label>`;
+        .map(([value, label]) => option(value, label, theme)).join('')}</select></label>` +
+      (pmic ? assistant.environmentCard() : '');
     const bindTheme = (form) => {
       form.elements.theme.onchange = (event) => {
         theme = event.target.value;
@@ -2386,7 +2388,8 @@
   function newProject() {
     const form = modal(
       '建立知识项目',
-      newProjectForm() + note('各项目分别保存。文档整理只生成草稿，需确认工作包后才会派工。'),
+      (pmic ? btn('openCutIn', '⚡ 已有项目局部切入（直连 Cadence 库 · 跳过立项架构）', 'new', 'secondary pa-cut-in') : '') +
+        newProjectForm() + note('各项目分别保存。文档整理只生成草稿，需确认工作包后才会派工。'),
       '创建项目',
       addProject,
     );
@@ -2499,7 +2502,7 @@
     const archiveEntry = (state.archiveStats?.archiveCount || 0) > 0
       ? `<section class="archive-entry"><strong>${icon('archive')} 已结项知识可随时查阅</strong>
         ${btn('nav', '打开本机知识存档 · ' + state.archiveStats.archiveCount + ' 个已结项项目', 'archive', 'secondary')}</section>` : '';
-    return `<div class="intro">${archiveEntry}<section class="welcome panel"><div class="kicker">AW　/　${pmic ? 'PMIC辅助工作台' : '研发核心工作区'}</div><h1>从一条设计判断开始</h1><p class="introline">随时记下你的想法。让技术与研发岗位沿着同一套依据工作，交付时看图、核参数、留意见。</p><form id="firstProject">${newProjectForm()}<button class="primary" type="submit">建立项目　→</button></form><p class="subtext">${creationNotice}</p></section>
+    return `<div class="intro">${archiveEntry}<section class="welcome panel"><div class="kicker">AW　/　${pmic ? 'PMIC辅助工作台' : '研发核心工作区'}</div><h1>从一条设计判断开始</h1><p class="introline">随时记下你的想法。让技术与研发岗位沿着同一套依据工作，交付时看图、核参数、留意见。</p>${pmic ? btn('openCutIn', '⚡ 已有项目局部切入（直连 Cadence 库 · 跳过立项架构）', 'new', 'secondary pa-cut-in') : ''}<form id="firstProject">${newProjectForm()}<button class="primary" type="submit">建立项目　→</button></form><p class="subtext">${creationNotice}</p></section>
  <section class="panel stack"><div><div class="panel-head"><h2>三中心怎样协作</h2>${tag('流程预览')}</div>${graph(
    ['research', 'design', 'tech_challenge', 'knowledge'].map((worker) => ({ worker })),
    true,
@@ -3482,6 +3485,7 @@
         </div>
         <section class="panel cockpit-action-panel" id="agentBoard" aria-labelledby="agentTitle">
           <div class="dash-heading"><h2 id="agentTitle">待办与下一步推进</h2>
+            ${btn('openCutIn', '⚡ 已有项目局部切入', '', 'secondary mini pa-cut-in')}
             ${btn('knowledge', '依据与变更影响', 'evolution', 'plain mini')}${btn('newFlow', '＋ 发起 AI 设计 / 复核', '', 'primary')}</div>
           <section id="inbox" class="cockpit-inbox" aria-labelledby="inboxTitle">
             <div class="row cockpit-subhead"><h3 id="inboxTitle">待你处理</h3><span class="chip" id="inboxCount" aria-live="polite"></span></div>
@@ -6876,6 +6880,7 @@
     if (pmic) {
       $('content').hidden = false;
       document.body.classList.remove('pmic-review-wide');
+      syncAssistant();
       if (restoreBar) bar();
     }
     $('shell').hidden = false;
@@ -7116,6 +7121,7 @@
       window.scrollTo(0, 0);
       viewing = window.CoreReview.open($('reviewPage'), d, { ...actions, editorModals: true });
       viewedMaterial = d;
+      if (pmic) syncAssistant();
     } catch (e) {
       leaveReview();
       throw e;
@@ -7162,7 +7168,7 @@
     return drawerHasDraft() || !!viewing?.hasDraft() || hasOtherDraft();
   }
   function hasDraft() {
-    return activeBgImports.size > 0 || hasInputDraft();
+    return activeBgImports.size > 0 || hasInputDraft() || (pmic && assistant?.hasDraft());
   }
   window.__awHasDraft = hasDraft;
   function resetMemoryFilters(status = 'all') {
@@ -7226,11 +7232,16 @@
   function canSwitch() {
     return confirmDraftExit(hasOtherDraft() ? '任务、随手记和答复' : '', { action: '切换项目' });
   }
+  function syncAssistant() {
+    document.body.dataset.reviewFullscreen = viewing ? '1' : '0';
+    assistant?.sync(state, { page, projectId: project(), viewing: !!viewing });
+  }
   function render() {
     try {
       renderPage();
       renderedEpoch = projectEpoch;
       renderFailed = pendingRender = false;
+      if (pmic) syncAssistant();
     } catch (err) {
       renderFailed = pendingRender = true;
       throw err;
@@ -7422,7 +7433,8 @@
       tickRetries = 0;
     }
     watchRoom();
-    const delay = failureDelay ?? (changedTick ? retryDelay(tickRetries++) : busy() ? 1800 : 12000);
+    const otherRunning = pmic && state.crossProjectRuns?.some((r) => ['running', 'queued', 'waiting'].includes(r.state));
+    const delay = failureDelay ?? (changedTick ? retryDelay(tickRetries++) : busy() || otherRunning ? 1800 : 12000);
     pollHandle = setTimeout(() => refresh(), delay);
   }
   function isWriting() {
@@ -7574,6 +7586,7 @@
       state = next;
       if (pmic) for (const [part, batch] of batchAudits) pruneBatch(part, batch);
       acceptReviews(rd, sourcesChanged);
+      if (pmic) syncAssistant(); // Polling can update the reader or defer render while typing.
       // A background poll in a different tab must not restore its old choice after an archive.
       if (was !== id || switching) remember(id);
       const warnings = [...new Set(Object.values(state.failures || {}))].join('　');
@@ -7717,6 +7730,13 @@
         return answerChoice(key, b);
       case 'modelRouting':
         return modelRouting();
+      case 'openCutIn':
+        if (pmic && !ingestingOrCreating() && (!$('panel').open || discardPanel()))
+          return assistant.openCutInModal({ existingProject: key !== 'new' && !!project() });
+        return;
+      case 'openCadenceEnv':
+        if (pmic && ($('panelForm')?.cutIn || discardPanel())) return assistant.openCadenceEnvModal();
+        return;
       case 'openSkillLibrary':
         if (pmic && (!$('panel').open || discardPanel())) return openSkillLibrary();
         return;
@@ -7782,6 +7802,7 @@
         });
         if (!response.ok) throw Error('未能确认服务已退出。');
         stopped = true;
+        assistant?.lock();
         seq++;
         projectEpoch++;
         closeDrawer(false, true);
@@ -8164,6 +8185,12 @@
   });
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing) return;
+    if (pmic && !locked && !stopped && event.altKey && !event.ctrlKey && !event.metaKey &&
+        event.key.toLowerCase() === 'a' && !$('panel').open) {
+      event.preventDefault();
+      if (!event.repeat) assistant.toggle();
+      return;
+    }
     // Repeated native close requests can fire a non-cancelable dialog "cancel" event.
     if (event.key === 'Escape' && $('panel').open && $('panel').dataset.subdock) {
       event.preventDefault();
@@ -8288,6 +8315,7 @@
   window.addEventListener('aw-locked', () => {
     locked = true;
     stopped = true;
+    assistant?.lock();
     pendingRender = false;
     // Mask the entire workspace before navigation, including project names in the sidebar.
     document.body.hidden = true;
@@ -8331,5 +8359,23 @@
     openReview, startFlow, defaultTask, referenceKey, canSwitch, guardUI, cardAtRevision,
     pmic, isSpecBaselineCard, specEditorKinds, knowledgeKinds, baselineTags, reusableTags,
   });
+  const assistant = pmic ? window.PmicAssistant({
+    pmic, $, h, uid, toast, tell, modal, close, nav, project, state: () => state, refresh, projectReadOnly, isWriting,
+    openCard, reusableTags, smallDate, reviews: () => reviewData, referenceKey, sandboxKey, canSwitch, boundToProject,
+    api: ({ action, previewDigest, ...args }) => action === 'dispatch'
+      ? post({ action, ...args, digest: previewDigest, confirmed: true }) : post({ action, ...args }),
+    startFlow: (spec) => startFlow({ ...defaultTask(), ...spec }),
+    recommendedBudget: (spec) => recommendedTaskBudget(spec, spec.budget || DEFAULT_CONTEXT_BUDGET),
+    openModelRouting: () => modelRouting(),
+    switchProject: async (pid) => {
+      if (pid === project()) return true;
+      if (ingestingOrCreating() || $('captureForm')?.dataset.busy || $('preview')?.disabled || !canSwitch()) return false;
+      await refresh(pid, true);
+      return pid === project() && !renderFailed;
+    },
+    openRunInFlow: async (runId, pid) => {
+      if (pid === project()) await nav('runs', { runId });
+    },
+  }) : null;
   refresh(firstKey(), true);
 })();

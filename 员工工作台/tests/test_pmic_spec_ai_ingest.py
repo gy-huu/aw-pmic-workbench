@@ -1018,7 +1018,11 @@ class SpecIngest(unittest.TestCase):
             with patch.object(runner, "fast_ingest_model") as discover:
                 core_state = self.core.state(after=offline["cursor"])
             discover.assert_not_called()
-            self.assertEqual(set(core_state), set(state) - {"ingestReady", "ingestModel"})
+            pmic_only_keys = {
+                "ingestReady", "ingestModel", "cadenceEnv", "projectCadence", "crossProjectRuns", "assistantHistory",
+            }
+            self.assertTrue(set(state) >= pmic_only_keys)
+            self.assertEqual(set(core_state), set(state) - pmic_only_keys)
 
     def test_discovery_outside_desk_lock_and_advisory_changes_invalidate_cursor(self):
         self.profile.update(model=runner.MODEL, tier="default")

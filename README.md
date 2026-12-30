@@ -8,10 +8,10 @@
 
 如果你使用 **Windows 10 / 11 (x64)**，希望获得**双击即装、桌面图标启动、系统托盘常驻、零 CMD 黑框**的完整体验，请直接前往本仓库右侧 **[Releases](https://github.com/gy-huu/aw-pmic-workbench/releases/latest)** 下载已内置独立 Python 3.12.10 + `pypdf` 运行时的正式发行包（体积约 10.6 MB，无需本机预装 Python）：
 
-| 发行件 | 适用场景 | SHA-256（`v1.0-fa15000` / `fa15000`） |
+| 发行件 | 适用场景 | SHA-256（`v1.0-60a9d11` / `60a9d11`） |
 | :--- | :--- | :--- |
-| **`AW-PMIC-Workbench-1.0-Setup-fa15000.exe`** | **标准单文件安装程序（推荐）**<br>一键安装至 `%LOCALAPPDATA%\Programs\AW-PMIC-Workbench`，自动创建桌面/开始菜单快捷方式并支持保留用户数据库的平滑升级与卸载 | `c06f7c15ab493a1ac7ed1e6827ac3d03294b1323969abac2535b10e8c2c100fc` |
-| **`AW-PMIC-Workbench-1.0-Portable-fa15000.zip`** | **免安装绿色便携包**<br>解压至任意本地普通目录后双击 `PMIC辅助工作台.exe` 即可运行 | `2f5c497faafc833711c9146811bf5e15d1ff150aab7c1659cd9a593a62490299` |
+| **`AW-PMIC-Workbench-1.0-Setup-60a9d11.exe`** | **标准单文件安装程序（推荐）**<br>一键安装至 `%LOCALAPPDATA%\Programs\AW-PMIC-Workbench`，自动创建桌面/开始菜单快捷方式并支持保留用户数据库的平滑升级与卸载 | `2b518eb77fce9fdec6faea77976e627b352115f01863ca7d871fc1e4a3c8c9de` |
+| **`AW-PMIC-Workbench-1.0-Portable-60a9d11.zip`** | **免安装绿色便携包**<br>解压至任意本地普通目录后双击 `PMIC辅助工作台.exe` 即可运行 | `cea97811f623a9032554100faa5eb85081e36b807a72674c7c01472fc0a54d4b` |
 
 > **AI 模型调用说明**：工作台的界面交互、本地图纸/波形审阅、离线文档预提取、知识库本地查重与 EDA 导出脚本**开箱即用**；执行「AI 提炼规格书 / AI 派工研发」时，需本机已登录 **OpenAI Codex CLI**，或在工作台右上角「模型与运行配置」中填入你自己的 **Google Gemini API Key**（经 Windows DPAPI 本机加密存储）。
 

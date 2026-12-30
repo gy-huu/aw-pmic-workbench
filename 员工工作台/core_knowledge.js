@@ -1497,3 +1497,723 @@
 
   window.CoreKnowledge = { open };
 })();
+
+(() => {
+  'use strict';
+  if (document.body.dataset.edition !== 'pmic') return;
+
+  window.PmicAssistant = function createPmicAssistant(ctx) {
+    const { $, h, api, uid, toast, tell, modal, close, project, state, projectReadOnly } = ctx;
+    const keys = { pin: 'aw.pmic.assist.pin.v1', seen: 'aw.pmic.assist.seen.v1', scope: 'aw.pmic.assist.scope.v1' };
+    function load(key) {
+      try { return localStorage.getItem(keys[key]); } catch { return null; }
+    }
+    function save(key, value) {
+      try { localStorage.setItem(keys[key], value); } catch { /* Session-only preferences. */ }
+    }
+    const seen = new Map();
+    try {
+      for (const [key, stamp] of Object.entries(JSON.parse(load('seen') || '{}'))) seen.set(key, stamp);
+    } catch { /* Ignore a corrupt local preference. */ }
+    const presets = [
+      ['circuit', '电路优化专项', '跳过系统架构 · 电路岗 + 独立复核 · 专项分析不建垃圾卡'],
+      ['layout', '版图寄生专项', '聚焦走线/过孔/匹配/寄生 · 版图岗 + 独立复核 · 专项分析'],
+      ['waveform', '波形诊断专项', '瞬态尖峰/跌落/振荡归因 · 可行性 + 电路岗 + 独立复核'],
+      ['shell_only', '仅建轻量项目壳', '仅创建并绑定库路径，自由进入图纸审阅或芯助快问'],
+    ];
+    const chip = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.8"
+      stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+      <rect x="6" y="6" width="20" height="20" rx="4"/>
+      <path d="M11 3v3m5-3v3m5-3v3M11 26v3m5-3v3m5-3v3M3 11h3m-3 5h3m-3 5h3M26 11h3m-3 5h3m-3 5h3M9 18h4v-6h6v6h4"/></svg>`;
+    const root = document.createElement('div');
+    root.id = 'pmicAssistRoot';
+    root.innerHTML = `
+      <button id="pmicAssistFab" type="button" aria-label="打开芯助随身总控 (Alt+A)" title="芯助 · 随身进度与局部优化 (Alt+A)"
+        aria-controls="pmicAssistPanel" aria-expanded="false">${chip}<span id="pmicAssistBadge" hidden></span></button>
+      <section id="pmicAssistPanel" aria-label="芯助随身总控" hidden>
+        <div class="pa-head">
+          <div class="pa-brand">${chip}<strong>芯助</strong><span class="pa-status" role="status"></span></div>
+          <div class="pa-actions">
+            <button type="button" data-pa="openCutIn" title="已有项目局部切入 / Cadence 工程库绑定">⚡</button>
+            <button type="button" data-pa="togglePin" aria-pressed="false" title="钉住常驻（切换工作区不自动收起）">📌</button>
+            <button type="button" data-pa="goFlow" title="在 AI 作业全宽画布打开">↗</button>
+            <button type="button" data-pa="close" aria-label="收起芯助悬浮窗">✕</button>
+          </div>
+        </div>
+        <div class="pa-tabs">
+          <button type="button" data-pa-tab="progress" aria-pressed="true">进度 <span class="pa-count" hidden></span></button>
+          <button type="button" data-pa-tab="chat" aria-pressed="false">对话</button>
+          <select id="pmicAssistScope" aria-label="进度项目范围"><option value="current">当前项目</option><option value="all">全部项目</option></select>
+        </div>
+        <div class="pa-feed" data-view="progress"></div>
+        <div class="pa-feed" data-view="chat" hidden></div>
+        <div class="pa-composer">
+          <div class="pa-picker" id="pmicAssistRefs" hidden></div>
+          <textarea id="pmicAssistInput" rows="2" maxlength="4000" aria-label="芯助消息" placeholder="问进度、查现行规格，或直接派发电路/版图局部优化任务…"></textarea>
+          <div class="pa-context">
+            <button type="button" data-pa="pickRefs" aria-expanded="false" aria-controls="pmicAssistRefs">🗂 从项目选依据 <span class="pa-count" hidden></span></button>
+            <button type="button" data-pa="openCutIn">⚡ 绑定工程库</button>
+            <button type="button" data-pa="openModelRouting"></button>
+          </div>
+          <div class="pa-send">
+            <select id="pmicAssistPreset" aria-label="局部专项预设">
+              <option value="auto">自动识别专项</option>${presets.slice(0, 3).map(([k, label]) => `<option value="${k}">${label}</option>`).join('')}
+            </select>
+            <select id="pmicAssistMode" aria-label="发送模式">
+              <option value="chat">和芯助对话</option><option value="dispatch">直派局部专项</option><option value="note">记入随手记草稿</option>
+            </select>
+            <button type="button" id="pmicAssistSend" data-pa="send" aria-label="发送">↑</button>
+          </div>
+          <small class="pa-caption">本机优先查进度与现行依据，工程问题用绑定模型回答</small>
+        </div>
+      </section>`;
+    document.body.append(root);
+    const fab = $('pmicAssistFab'), panel = $('pmicAssistPanel'), input = $('pmicAssistInput');
+    const picker = $('pmicAssistRefs'), scope = $('pmicAssistScope'), mode = $('pmicAssistMode'), preset = $('pmicAssistPreset');
+    const find = (selector) => root.querySelector(selector);
+    const progress = find('[data-view="progress"]'), chat = find('[data-view="chat"]');
+    const pin = find('[data-pa="togglePin"]'), pick = find('[data-pa="pickRefs"]');
+    let pinned = load('pin') === '1', currentPage, currentProject, inReview, locked = false, recentOpen = false;
+    let pending = null, sending = false, clearing = false, rows = [], messages = [], basis = '', selectionChanged = false;
+    let projectVersion = 0;
+    const picked = new Map();
+    pin.setAttribute('aria-pressed', String(pinned));
+
+    function showPicker(show) {
+      picker.hidden = !show;
+      pick.setAttribute('aria-expanded', String(show));
+      if (show) updateRefs(state());
+    }
+    function toggle(show = panel.hidden) {
+      if (locked) return;
+      panel.hidden = !show;
+      fab.setAttribute('aria-expanded', String(show));
+      if (show) {
+        sync(state());
+        input.focus({ preventScroll: true });
+      } else showPicker(false);
+    }
+    function selectTab(tab) {
+      for (const b of root.querySelectorAll('[data-pa-tab]')) b.setAttribute('aria-pressed', String(b.dataset.paTab === tab));
+      progress.hidden = tab !== 'progress';
+      chat.hidden = tab !== 'chat';
+      showPicker(false);
+      sync(state());
+      if (!chat.hidden) chat.scrollTop = chat.scrollHeight;
+    }
+    const events = new AbortController();
+    document.addEventListener('click', (event) => {
+      if (!pinned && !panel.hidden && !root.contains(event.target) && !$('panel').open) toggle(false);
+    }, { capture: true, signal: events.signal });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !event.isComposing && !pinned && !panel.hidden && !$('panel').open) {
+        event.preventDefault();
+        toggle(false);
+        fab.focus({ preventScroll: true });
+      }
+    }, { capture: true, signal: events.signal });
+    fab.onclick = () => toggle();
+    scope.onchange = () => {
+      save('scope', scope.value);
+      sync(state());
+      progress.scrollTop = 0;
+    };
+
+    function setText(el, text) {
+      if (el.textContent !== text) el.textContent = text;
+    }
+    function count(el, n) {
+      el.hidden = !n;
+      setText(el, n ? String(n) : '');
+    }
+    // Patch the scrollable sections independently. The composer and its selections stay mounted.
+    const previous = new WeakMap();
+    function update(el, html, follow = false) {
+      if (previous.get(el) === html) return;
+      const top = el.scrollTop, end = el.scrollHeight - el.clientHeight - top < 32;
+      el.innerHTML = html;
+      previous.set(el, html);
+      el.scrollTop = follow && end ? el.scrollHeight : top;
+    }
+    const live = (r) => ['running', 'waiting', 'queued'].includes(r.state);
+    const finished = (r) => ['done', 'approved', 'review', 'completed', 'delivered', 'succeeded'].includes(r.state);
+    const keyOf = (r) => `${r.projectId}/${r.runId}`;
+    // Keep question text out of localStorage. A step can ask again in the same timestamp.
+    const lastQuestion = new Map();
+    const stamp = (r) => [r.hasAsking ? 'asking' : r.state, r.stepId, r.updatedAt].join('|');
+    const persistSeen = () => save('seen', JSON.stringify(Object.fromEntries([...seen].slice(-1000))));
+    function unread(r) {
+      return (r.hasAsking || finished(r)) && seen.get(keyOf(r)) !== stamp(r);
+    }
+    function markRead(items) {
+      for (const r of items.filter(unread)) {
+        seen.delete(keyOf(r));
+        seen.set(keyOf(r), stamp(r));
+      }
+      persistSeen();
+      sync(state());
+    }
+    function projectRuns(s) {
+      const all = new Map();
+      const localRuns = scope.value === 'all' && Array.isArray(s.crossProjectRuns) ? [] : s.runs;
+      for (const r of localRuns || []) {
+        const steps = r.steps || [], question = steps.find((v) => v.state === 'asking');
+        const active = question || steps.find((v) => v.state === 'running') || steps.at(-1);
+        const entry = {
+          ...r, runId: r.runId || r.id, projectId: project(), projectName: s.project?.name,
+          updatedAt: r.updatedAt || r.updated, stepId: r.stepId || active?.id,
+          hasAsking: !!(r.hasAsking || question || r.state === 'asking'),
+          pendingQuestion: r.pendingQuestion || question?.pendingChoice?.question,
+          activeWorkerName: r.activeWorkerName || s.roles?.find((role) => role.id === active?.worker)?.name || active?.worker,
+          activeModel: r.activeModel || active?.modelLabel,
+        };
+        all.set(keyOf(entry), entry);
+      }
+      for (const r of s.crossProjectRuns || []) all.set(keyOf(r), r);
+      for (const [key, r] of all) {
+        if (r.hasAsking) {
+          if (lastQuestion.has(key) && lastQuestion.get(key) !== r.pendingQuestion && seen.delete(key)) persistSeen();
+          lastQuestion.set(key, r.pendingQuestion);
+        } else lastQuestion.delete(key);
+      }
+      return [...all.values()].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    }
+    function runCard(r, recent = false) {
+      const index = rows.indexOf(r);
+      const label = r.hasAsking ? '待拍板' : ({
+        running: '运行中', queued: '排队中', waiting: '等待中', stopped: '已停止', failed: '未完成',
+        blocked: '受阻', stale: '依据已更新', approved: '已接收', review: recent ? '待判断' : '已回复',
+      })[r.state] || (finished(r) ? '已回复' : r.state);
+      const meta = [r.activeWorkerName || r.activeWorker, r.activeModel, label, recent && ctx.smallDate(r.updatedAt)]
+        .filter(Boolean).map((text) => `<span>${h(text)}</span>`).join(' · ');
+      const brief = r.pendingQuestion || r.conclusionBrief || r.nextStep;
+      return `<article class="pa-item"><button type="button" class="pa-run" data-pa="openRun" data-row="${index}" data-run-id="${h(r.runId)}">
+        <span class="pa-meta">${scope.value === 'all' ? `<span class="pa-project">${h(r.projectName || r.projectId)}</span> ` : ''}
+        ${!r.hasAsking && live(r) ? '<i class="pa-live"></i> ' : ''}${meta}</span>
+        <strong>${h(r.milestoneTitle || r.task || '专项分析')}</strong>${brief ? `<span class="pa-brief">${h(brief)}</span>` : ''}
+        </button>${recent ? `<button type="button" class="pa-continue" data-pa="continue" data-row="${index}">继续局部优化</button>` : ''}</article>`;
+    }
+    function renderProgress(s) {
+      const all = projectRuns(s);
+      rows = scope.value === 'all' ? all : all.filter((r) => r.projectId === project());
+      const inbox = rows.filter((r) => r.hasAsking || unread(r)), active = rows.filter((r) => live(r) && !r.hasAsking);
+      const n = inbox.filter(unread).length, status = find('.pa-status');
+      fab.dataset.running = all.some((r) => r.state === 'running') ? '1' : '0';
+      status.dataset.running = active.length ? '1' : '0';
+      setText(status, inbox.length ? `${inbox.length} 项待处理` : active.length ? `${active.length} 项进行中` : '空闲就绪');
+      count($('pmicAssistBadge'), n);
+      count(find('.pa-tabs .pa-count'), n);
+      if (panel.hidden || progress.hidden) return;
+      const recent = rows.filter((r) => !r.hasAsking && !live(r)).slice(0, 6);
+      let html = '';
+      if (inbox.length) html += `<div class="pa-section"><strong>新回复 / 待处理</strong>
+        <button type="button" data-pa="markAllRead" ${n ? '' : 'disabled'}>全部已读</button></div>${inbox.map((r) => runCard(r)).join('')}`;
+      if (active.length) html += `<div class="pa-section"><strong>进行中</strong></div>${active.map((r) => runCard(r)).join('')}`;
+      if (recent.length) html += `<details><summary>最近记录 ▾</summary>${recent.map((r) => runCard(r, true)).join('')}</details>`;
+      update(progress, html || `<div class="pa-empty"><strong>暂无作业记录</strong><p>可以从已有电路或版图开始，随时在这里查看交付进度。</p>
+        <button type="button" data-pa="openCutIn">⚡ 已有项目局部切入（直连 Cadence 库）</button></div>`);
+      const recentList = progress.querySelector('details');
+      if (recentList) {
+        recentList.open = recentOpen;
+        recentList.ontoggle = () => { if (recentList.isConnected) recentOpen = recentList.open; };
+      }
+    }
+
+    const prompts = ['查当前项目进度与待办', '总结本项目现行硬边界与规格', '当前模块局部电路/版图优化建议'];
+    function formatted(text) {
+      // Keep engineering notation, lists and paragraphs verbatim. Never interpret pasted markup.
+      return h(text).replace(/```[^\n`]*\n([\s\S]*?)```|`([^`\n]+)`|\*\*([^*\n]+)\*\*/g,
+        (_, block, inline, bold) => block != null ? `<pre><code>${block}</code></pre>` :
+          inline != null ? `<code>${inline}</code>` : `<strong>${bold}</strong>`);
+    }
+    function bubble(reply, index) {
+      if (reply.role === 'user')
+        return `<article class="pa-message" data-role="user"><div class="pa-text">${h(reply.text)}</div></article>`;
+      const local = reply.source === 'local';
+      const refs = (reply.refs || []).map((ref, i) => ['card', 'run'].includes(ref.kind) ?
+        `<button type="button" data-pa="reference" data-ref="${i}">${h([ref.code, ref.title].filter(Boolean).join(' · ') || ref.id)}</button>` : '').join('');
+      const actions = !local && reply.text && project() && !projectReadOnly()
+        ? `<div class="pa-actions"><button type="button" data-pa="saveReplyCard">＋ 存为待核经验卡</button>
+           <button type="button" data-pa="promoteReplyTask">↗ 转正式专项任务</button></div>` : '';
+      return `<article class="pa-message" data-role="assistant" data-message="${index}">
+        <span class="pa-engine">${h(local ? '本机直查' : reply.engine || (reply.source === 'fallback' ? '本机备用回答' : '绑定模型'))}</span>
+        <div class="pa-text">${formatted(reply.text)}</div>${refs ? `<div class="pa-refs">${refs}</div>` : ''}${actions}</article>`;
+    }
+    function renderChat(history) {
+      messages = history || [];
+      if (panel.hidden || chat.hidden) return;
+      const waiting = pending?.pid === project();
+      const empty = `<div class="pa-empty"><strong>想先核对哪项设计？</strong>
+        <p>可以查项目依据，也可以带上图纸和工况讨论局部优化。</p>
+        ${prompts.map((q, i) => `<button type="button" data-pa="prompt" data-prompt="${i}">${q}</button>`).join('')}</div>`;
+      let html = messages.length ? `<div class="pa-section"><strong>随身对话</strong>
+        <button type="button" data-pa="clearAssistant" ${sending ? 'disabled' : ''}>清空对话</button></div>${messages.map(bubble).join('')}` : '';
+      if (waiting) {
+        if (messages.length <= pending.before || !messages.slice(pending.before).some((m) => m.role === 'user' && m.text === pending.message))
+          html += bubble({ role: 'user', text: pending.message });
+        html += '<div role="status"><i class="pa-spinner"></i> 正在核对依据…</div>';
+      }
+      update(chat, html || empty, true);
+    }
+
+    function resetRefs() {
+      picked.clear();
+      basis = '';
+      selectionChanged = false;
+      showPicker(false);
+      count(pick.querySelector('.pa-count'), 0);
+    }
+    function updateRefs(s) {
+      if (picker.hidden && !basis && !picked.size) return;
+      const cards = (s.cards || []).filter((c) => c.state === 'active' && !c.stale && !c.staleReasons?.length &&
+        (c.library === 'personal' || !c.projectId || c.projectId === project()));
+      const { items = [], sandboxes = [] } = ctx.reviews();
+      const drawings = [
+        ...items.filter((d) => d.state !== 'approved' || d.isCurrent).map((d) => [ctx.referenceKey(d), d]),
+        ...sandboxes.map((d) => [ctx.sandboxKey(d), d]),
+      ];
+      // A revised personal card needs fresh consent even if its id is unchanged.
+      for (const [id, rev] of picked) {
+        if (!cards.some((c) => c.id === id && String(c.rev) === rev)) {
+          picked.delete(id);
+          selectionChanged = true;
+        }
+      }
+      if (basis && !drawings.some(([key]) => key === basis)) {
+        basis = '';
+        selectionChanged = true;
+      }
+      count(pick.querySelector('.pa-count'), picked.size + Number(!!basis));
+      if (picker.hidden) return;
+      const options = cards.map((c) => `<label><input type="checkbox" data-card-id="${h(c.id)}" data-rev="${h(String(c.rev))}"
+        ${picked.has(c.id) ? 'checked' : ''}><span>${c.library === 'personal' ? '本人 · 手动随包 · ' : ''}${h(c.code)} · ${h(c.title)}</span></label>`).join('');
+      const materials = drawings.map(([key, d]) => `<label><input type="checkbox" data-basis="${h(key)}" ${basis === key ? 'checked' : ''}>
+        <span>${h(d.id)} · ${h(d.subject || d.title)} r${h(d.rev)}</span></label>`).join('');
+      update(picker, options || materials ? `<small>手动随包仅限本次发送，所选依据将提供给绑定模型。</small>${options}
+        ${materials ? `<small>图纸或本机沙盒 · 限选一份</small>${materials}` : ''}` : '<small>暂无可选的现行知识、图纸或沙盒稿。</small>');
+    }
+    picker.onchange = ({ target }) => {
+      const { cardId, rev, basis: key } = target.dataset;
+      if (cardId) {
+        if (target.checked) picked.set(cardId, rev);
+        else picked.delete(cardId);
+      } else if (key) basis = target.checked ? key : '';
+      selectionChanged = false;
+      updateRefs(state());
+    };
+    function sync(s, { page = currentPage, projectId = project(), viewing = inReview } = {}) {
+      if (locked) return;
+      if (!pinned && (page !== currentPage || viewing !== inReview || projectId !== currentProject)) toggle(false);
+      if (currentProject !== projectId) {
+        projectVersion++;
+        resetRefs();
+        scope.value = !projectId || load('scope') === 'all' ? 'all' : 'current';
+        scope.options[0].disabled = !projectId;
+        currentProject = projectId;
+        recentOpen = false;
+        progress.scrollTop = chat.scrollTop = 0;
+      }
+      currentPage = page;
+      inReview = viewing;
+      renderProgress(s);
+      renderChat(s.assistantHistory);
+      updateRefs(s);
+      const binding = find('.pa-context [data-pa="openCutIn"]');
+      const env = s.projectCadence, path = [env?.lib, env?.cell].filter(Boolean).join('/');
+      setText(binding, path ? `🔌 ${path}` : '⚡ 绑定工程库');
+      binding.title = path || '绑定 Cadence 工程库';
+      const model = find('[data-pa="openModelRouting"]');
+      model.title = s.model || '设置模型路由';
+      setText(model, s.model || '配置模型');
+    }
+
+    function specialist(text, selected) {
+      const choice = selected === 'auto'
+        ? /版图|layout|寄生|过孔|匹配|金属|间距/i.test(text) ? 'layout'
+          : /波形|瞬态|尖峰|跌落|振铃|psf|vcsv/i.test(text) ? 'waveform' : 'circuit'
+        : selected;
+      return {
+        projectId: project(), flow: 'design', deliveryTarget: 'analysis', task: text, accept: '',
+        researcher: choice === 'waveform' ? 'feasibility' : 'research', workers: [choice === 'layout' ? 'layout' : 'design'],
+        include: [], exclude: [], notes: [], tags: [],
+      };
+    }
+    function writable() {
+      if (!project()) throw Error('请先创建或切入一个项目。');
+      if (projectReadOnly()) throw Error('当前项目为只读副本，不能派工或保存草稿。');
+    }
+    async function capture(text, reply) {
+      writable();
+      const pid = project();
+      await api({
+        action: 'capture', projectId: pid, requestId: uid(), library: 'project', kind: reply ? 'lesson' : 'note',
+        state: 'draft', origin: 'human', shared: false, body: text,
+        title: reply ? reply.cardTitle || '芯助局部工程分析摘录' : '',
+        scope: reply ? '仅限本项目当前模块与对话所述工况，待工程师核实' : '',
+        source: reply ? '芯助随身对话整理（待工程师核实）' : '芯助随手记',
+        tags: reply ? ['局部优化'] : ctx.reusableTags(['随手记']), refs: [],
+        reason: reply ? '从芯助对话摘录为待核草稿' : '芯助随手记',
+      });
+      if (pid === project() && !locked) {
+        await ctx.refresh(pid, true, true);
+        toast(reply ? '已存为本项目待核经验卡草稿' : '已记入本项目待核随手记');
+      }
+    }
+    async function dispatch(message, include, drawing) {
+      const version = projectVersion;
+      const spec = { ...specialist(message, preset.value), include, ...(drawing ? { basis: drawing } : {}) };
+      spec.budget = ctx.recommendedBudget(spec);
+      let preview = await api({ action: 'preview', spec });
+      const required = Number(preview.requiredBudget) || Math.max(0, ...(preview.blockers || []).map((b) =>
+        Number(String(b).match(/共需(?:至少)?\s*(\d+)\s*字/)?.[1] || 0)));
+      if (required > spec.budget && spec.budget < 32000 && projectVersion === version && !locked) {
+        spec.budget = Math.min(32000, Math.ceil((required + 1200) / 500) * 500);
+        preview = await api({ action: 'preview', spec });
+      }
+      if (projectVersion !== version || project() !== spec.projectId || locked || selectionChanged)
+        throw Error('项目或依据已更新，请核对后再派发。');
+      writable();
+      if (preview.blockers?.length || preview.enabled === false || !preview.previewDigest || preview.requiredBudget > spec.budget)
+        throw Error(preview.blockers?.join('；') || '请在 AI 作业中核对模型与工作包预算后再派发。');
+      await api({ action: 'dispatch', spec, previewDigest: preview.previewDigest, requestId: uid() });
+    }
+    async function send() {
+      if (locked || sending || clearing) return;
+      const original = input.value, message = original.trim(), pid = project(), action = mode.value;
+      if (!message) return input.focus();
+      if (action === 'dispatch' && !pid) return openCutInModal({ initialNote: message });
+      if (action !== 'chat') writable();
+      if (action === 'chat' && picked.size > 24) {
+        showPicker(true);
+        return tell('对话最多可选 24 张知识卡，请减少选择后发送。');
+      }
+      if (selectionChanged && action !== 'note') {
+        selectionChanged = false;
+        showPicker(true);
+        return tell('所选依据已更新，请重新核对后发送。');
+      }
+      const includeCardIds = [...picked.keys()], drawing = basis;
+      const button = $('pmicAssistSend');
+      sending = button.disabled = pick.disabled = true;
+      showPicker(false);
+      try {
+        if (action === 'note') await capture(message);
+        else if (action === 'dispatch') await dispatch(message, includeCardIds, drawing);
+        else {
+          pending = { pid, message, before: messages.length };
+          selectTab('chat');
+          const res = await api({ action: 'askAssistant', projectId: pid, message, scope: scope.value, includeCardIds, basis: drawing });
+          if (pid === project() && !locked) {
+            pending = null;
+            renderChat(res.history);
+          }
+        }
+        if (locked || project() !== pid) return;
+        if (input.value === original) input.value = '';
+        resetRefs();
+        if (action === 'dispatch') selectTab('progress');
+        if (action !== 'note') await ctx.refresh(pid, true, true);
+        if (!locked && pid === project() && action === 'dispatch') toast('已派发局部专项分析任务，后台执行中');
+      } finally {
+        pending = null;
+        sending = button.disabled = pick.disabled = false;
+        if (!locked) renderChat(state().assistantHistory);
+      }
+    }
+    async function goProject(pid) {
+      if (!pid || pid === project()) return true;
+      return await ctx.switchProject(pid) !== false && pid === project() && !locked;
+    }
+    async function openReference(ref) {
+      if (!ref || !(await goProject(ref.projectId))) return;
+      if (!pinned) toggle(false);
+      if (ref.kind === 'run') return ctx.openRunInFlow(ref.id, project());
+      if (ref.kind === 'card') return ctx.openCard(ref.id);
+    }
+    async function handleButton(b) {
+      const { pa, paTab, row, ref, prompt } = b.dataset;
+      if (paTab) return selectTab(paTab);
+      const r = rows[Number(row)], reply = messages[b.closest('[data-message]')?.dataset.message];
+      switch (pa) {
+        case 'close': toggle(false); return fab.focus({ preventScroll: true });
+        case 'openCutIn': return openCutInModal({ existingProject: !!project() });
+        case 'togglePin':
+          pinned = !pinned;
+          save('pin', pinned ? '1' : '0');
+          return pin.setAttribute('aria-pressed', String(pinned));
+        case 'goFlow':
+          if (!pinned) toggle(false);
+          return ctx.nav('flow');
+        case 'markAllRead': return markRead(rows);
+        case 'openRun':
+          markRead([r]);
+          if (!(await goProject(r.projectId))) return;
+          if (!pinned) toggle(false);
+          return ctx.openRunInFlow(r.runId, r.projectId);
+        case 'continue':
+          if (!(await goProject(r.projectId))) return;
+          writable();
+          return ctx.startFlow(specialist(`接续「${r.milestoneTitle || r.task || '专项分析'}」继续局部优化。\n${r.nextStep || r.conclusionBrief || ''}`.slice(0, 4000), 'auto'));
+        case 'prompt':
+          if (sending || input.value.trim()) return input.focus();
+          input.value = prompts[prompt];
+          mode.value = 'chat';
+          return send();
+        case 'reference': return openReference(reply?.refs?.[ref]);
+        case 'clearAssistant': {
+          if (sending || clearing) return;
+          const pid = project();
+          clearing = true;
+          try {
+            await api({ action: 'clearAssistant', projectId: pid });
+            if (pid === project() && !locked) {
+              renderChat([]);
+              await ctx.refresh(pid, true, true);
+            }
+          } finally { clearing = false; }
+          return;
+        }
+        case 'saveReplyCard': return capture(reply.text, reply);
+        case 'promoteReplyTask':
+          writable();
+          return ctx.startFlow(specialist(reply.text.slice(0, 4000), reply.suggestedPreset || 'circuit'));
+        case 'pickRefs': return showPicker(picker.hidden);
+        case 'openModelRouting': return ctx.openModelRouting();
+        case 'send': return send();
+      }
+    }
+    panel.onclick = async (event) => {
+      const b = event.target.closest('button');
+      if (!b || locked || b.dataset.busy) return;
+      b.dataset.busy = '1';
+      try { await handleButton(b); }
+      catch (e) { if (!locked) tell(e.message); }
+      finally { delete b.dataset.busy; }
+    };
+    input.onkeydown = (event) => {
+      if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      if (!event.repeat) $('pmicAssistSend').click();
+    };
+
+    function environmentStatus(env) {
+      if (!env?.configured) return '未配置（可直接手填模块名或点此配置服务器）';
+      return env.mode === 'ssh' ? `已配置 SSH: ${env.sshHost}` : '已配置本地目录';
+    }
+    function environmentCard() {
+      const env = state().cadenceEnv;
+      return `<section class="panel pa-dialog"><h3>Cadence 服务器环境</h3>
+        <div class="pa-row"><span>${h(environmentStatus(env))}</span>
+        <button type="button" class="secondary" data-do="openCadenceEnv">⚙ 配置 Cadence 服务器连接</button></div>
+        ${env?.lastCheck?.summary ? `<small>${h(env.lastCheck.summary)}</small>` : ''}</section>`;
+    }
+    const field = (name, title, value, hint, limit = 1024) => `<label>${h(title)}
+      <input name="${name}" autocomplete="off" spellcheck="false" maxlength="${limit}" value="${h(value)}" placeholder="${h(hint)}"></label>`;
+    function checkStatus(box, result) {
+      if (!result) {
+        box.dataset.tone = '';
+        box.textContent = '尚未测试当前配置';
+        return;
+      }
+      box.dataset.tone = result.ok ? 'good' : 'warn';
+      box.innerHTML = `${h(result.summary || (result.ok ? '连接成功' : '连接未就绪'))}<br>` +
+        ['python3', 'virtuoso', 'dbAccess', 'spectre'].map((name) => {
+          const ok = !!result.tools?.[name];
+          return `<span data-ok="${ok ? '1' : '0'}">${ok ? '✓' : '–'} ${name}</span>`;
+        }).join('');
+    }
+    function openCadenceEnvModal() {
+      const env = state().cadenceEnv || {};
+      const dialog = $('panel'), back = dialog.open && $('panelForm')?.cutIn?.();
+      const body = `<div class="pa-dialog">
+        <div class="pa-row"><label>连接方式<select name="mode">
+          <option value="ssh">SSH 远端 EDA 服务器（如 IC261 免密别名）</option>
+          <option value="local">本机 / 挂载工程目录</option></select></label></div>
+        <div class="pa-row" data-mode="ssh">
+          ${field('sshHost', 'SSH 主机别名', env.sshHost, '例如 IC261（复用本机 ~/.ssh 免密配置，零密码落盘）')}
+          ${field('remoteToolsDir', '远端导出工具目录（可选）', env.remoteToolsDir, '例如 ~/EDA导出工具')}</div>
+        <div class="pa-row" data-mode="local">${field('localRoot', '本机工程或网表根目录', env.localRoot, '例如 D:\\PMIC_Design\\Buck_V1')}</div>
+        <div class="pa-check" role="status"></div>
+        <div class="pa-row"><button type="button" class="secondary" id="testCadenceEnv" data-do="testCadenceEnv">测试连接与工具链</button>
+        <span>仅复用本机 SSH 配置，不保存密码。</span></div></div>`;
+      const form = modal('配置 Cadence 服务器连接', body, '保存环境配置', async () => {
+        const res = await api({ action: 'saveCadenceEnv', ...values() });
+        if (locked || !ctx.boundToProject(form)) return;
+        dialog.removeEventListener('close', restore);
+        close();
+        if (back) openCutInModal({ ...back, environment: res.cadenceEnv });
+        await ctx.refresh(project(), true, true);
+        toast('已保存 Cadence 环境配置');
+      });
+      function restore() {
+        if (dialog.open && form.isConnected) return; // An earlier dialog's queued close event.
+        dialog.removeEventListener('close', restore);
+        if (!locked && !dialog.open && ctx.boundToProject(form)) openCutInModal(back);
+      }
+      if (back) dialog.addEventListener('close', restore);
+      const fields = form.elements, status = form.querySelector('.pa-check');
+      fields.mode.value = env.mode || 'ssh';
+      function values() {
+        const mode = fields.mode.value;
+        return mode === 'ssh' ? { mode, sshHost: fields.sshHost.value.trim(), remoteToolsDir: fields.remoteToolsDir.value.trim() }
+          : { mode, localRoot: fields.localRoot.value.trim() };
+      }
+      function changeMode() {
+        for (const el of form.querySelectorAll('[data-mode]')) el.hidden = el.dataset.mode !== fields.mode.value;
+      }
+      changeMode();
+      checkStatus(status, env.lastCheck);
+      fields.mode.onchange = changeMode;
+      form.oninput = () => checkStatus(status, null);
+      const test = $('testCadenceEnv');
+      test.onclick = async (event) => {
+        event.stopPropagation();
+        const config = values();
+        test.disabled = true;
+        status.dataset.tone = '';
+        status.textContent = '正在测试连接与工具链…';
+        try {
+          const result = await api({ action: 'testCadenceEnv', ...config });
+          if (ctx.boundToProject(form) && JSON.stringify(config) === JSON.stringify(values())) checkStatus(status, result);
+        } catch (e) {
+          if (ctx.boundToProject(form) && JSON.stringify(config) === JSON.stringify(values()))
+            checkStatus(status, { ok: false, summary: e.message });
+        } finally { test.disabled = false; }
+      };
+    }
+
+    function openCutInModal({ existingProject = false, initialNote = '', draft, environment } = {}) {
+      if (locked) return;
+      const pid = project(), binding = existingProject && state().projectCadence;
+      const env = environment || state().cadenceEnv, data = draft || binding || {};
+      const bind = !!pid && !projectReadOnly() && existingProject;
+      const target = pid ? `<div class="pa-row">
+        <label><input type="radio" name="target" value="current" ${bind ? 'checked' : ''} ${projectReadOnly() ? 'disabled' : ''}>切入当前项目（绑定/切换模块）</label>
+        <label><input type="radio" name="target" value="new" ${bind ? '' : 'checked'}>新建局部切入项目</label></div>` : '';
+      const body = `<div class="pa-dialog">
+        <section class="pa-step"><strong>1　Cadence 环境</strong>
+          <div class="pa-row"><span>${h(environmentStatus(env))}</span>
+            <button type="button" class="secondary" data-do="openCadenceEnv">⚙ 配置/测试服务器</button></div>${target}</section>
+        <section class="pa-step"><strong>2　工程库与单元</strong>
+          <div class="pa-row">${field('workspacePath', '项目库路径（cds.lib 或工程目录）', data.workspacePath ?? (env?.mode === 'local' ? env.localRoot : ''), '例如 ~/proj/pmic_buck/cds.lib 或工程根目录')}
+            <button type="button" class="secondary" id="scanCadenceProject" data-do="scanCadenceProject">读取库与单元（只读）</button></div>
+          <div class="pa-check" id="paScanStatus" role="status" hidden></div>
+          <div class="pa-row" id="paLibraryChoices" hidden>
+            <label>Design Library<select name="libSelect" aria-label="Design Library"></select></label>
+            <label>Cell<select name="cellSelect" aria-label="Cell"></select></label></div>
+          <div class="pa-row">${field('lib', '设计库名（lib）', data.lib, '支持手动填写', 255)}
+            ${field('cell', '单元名（cell）', data.cell, '支持手动填写', 255)}</div></section>
+        <section class="pa-step"><strong>3　一键局部专项预设</strong>
+          <div class="pa-presets">${presets.map(([k, title, hint]) => `<label>
+            <input type="radio" name="preset" value="${k}" ${(data.preset || 'circuit') === k ? 'checked' : ''}>
+            <span><strong>${title}</strong><small>${hint}</small></span></label>`).join('')}</div>
+          <div class="pa-row">${field('note', '本次优化关注点 / 工况备注', initialNote || data.note, '例如 5V→1.2V/3A，优化高侧驱动死区与 SW 负压振铃', 2000)}
+            ${field('name', '项目名称', data.name, '留空则按 库名_单元名_专项 自动命名', 80)}</div>
+        </section></div>`;
+      const form = modal('⚡ 已有项目局部切入', body, '⚡ 一键切入并前往专项派工', submit, true);
+      const fields = form.elements, choices = $('paLibraryChoices'), status = $('paScanStatus'), scan = $('scanCadenceProject');
+      const onlyBind = document.createElement('button');
+      onlyBind.type = 'submit';
+      onlyBind.className = 'secondary';
+      onlyBind.id = 'pmicCutInOnly';
+      onlyBind.textContent = '仅创建/绑定并进入项目';
+      $('confirmAction').before(onlyBind);
+      const requestId = uid();
+      let cdsLibPath = environment ? '' : data.cdsLibPath || '', libraries = [], scanEpoch = 0;
+      const isBinding = () => fields.target?.value === 'current';
+      function switchTarget() {
+        fields.name.closest('label').hidden = isBinding();
+      }
+      for (const radio of form.querySelectorAll('[name="target"]')) radio.onchange = switchTarget;
+      switchTarget();
+      function values() {
+        return { workspacePath: fields.workspacePath.value.trim(), cdsLibPath, lib: fields.lib.value.trim(),
+          cell: fields.cell.value.trim(), note: fields.note.value.trim(), preset: fields.preset.value };
+      }
+      form.cutIn = () => ({ existingProject: isBinding(), draft: { ...values(), name: fields.name.value } });
+      function selectCell() {
+        fields.cell.value = fields.cellSelect.value;
+      }
+      function selectLib() {
+        const library = libraries[fields.libSelect.selectedIndex];
+        fields.lib.value = library?.name || '';
+        fields.cellSelect.replaceChildren(...(library?.cells || []).map((c) =>
+          new Option(c.name + (c.views?.length ? ` · ${c.views.join(', ')}` : ''), c.name)));
+        selectCell();
+      }
+      fields.libSelect.onchange = selectLib;
+      fields.cellSelect.onchange = selectCell;
+      fields.workspacePath.oninput = () => {
+        scanEpoch++;
+        choices.hidden = status.hidden = true;
+        cdsLibPath = '';
+        scan.disabled = false;
+      };
+      scan.onclick = async (event) => {
+        event.stopPropagation();
+        const workspacePath = fields.workspacePath.value.trim();
+        if (!workspacePath) return tell('请填写项目库路径，也可以直接手填库名和单元名。');
+        const epoch = ++scanEpoch, current = () => !locked && epoch === scanEpoch && ctx.boundToProject(form);
+        scan.disabled = choices.hidden = true;
+        status.hidden = false;
+        status.dataset.tone = '';
+        status.textContent = '正在只读扫描工程库…';
+        try {
+          const res = await api({ action: 'scanCadenceProject', workspacePath });
+          if (!current()) return;
+          libraries = res.libraries || [];
+          cdsLibPath = res.cdsLibPath || '';
+          status.dataset.tone = libraries.length ? 'good' : 'warn';
+          status.textContent = res.summary || (libraries.length ? `已读取 ${libraries.length} 个设计库` : '未找到设计库，可手动填写。');
+          if (libraries.length) {
+            choices.hidden = false;
+            fields.libSelect.replaceChildren(...libraries.map((lib) => new Option(lib.name, lib.name)));
+            selectLib();
+          }
+        } catch (e) {
+          if (current()) {
+            status.dataset.tone = 'warn';
+            status.textContent = e.message;
+          }
+        } finally { if (current()) scan.disabled = false; }
+      };
+      async function submit(fd, active, submitter) {
+        const existing = isBinding(), args = values();
+        if (existing) writable();
+        if (args.note.length > 2000) throw Error('请将本次工况备注精简至 2000 字以内。');
+        if (!existing) {
+          // This form is being saved. Ask only about other drafts a project switch would discard.
+          const unsaved = form.dataset.unsaved;
+          delete form.dataset.unsaved;
+          try { if (!ctx.canSwitch()) return; }
+          finally { if (unsaved) form.dataset.unsaved = unsaved; }
+        }
+        const result = await api(existing ? { action: 'bindProjectCadence', projectId: pid, ...args }
+          : { action: 'quickCutInProject', name: fields.name.value.trim(), requestId, ...args });
+        if (locked || !ctx.boundToProject(form)) return;
+        const targetId = existing ? pid : result.projectId;
+        if (!targetId) throw Error('未收到项目编号，请刷新项目列表核对。');
+        close();
+        await ctx.refresh(targetId, true);
+        if (locked || project() !== targetId) return;
+        if (submitter !== onlyBind && args.preset !== 'shell_only' && result.presetSpec)
+          ctx.startFlow(result.presetSpec);
+        else toast(existing ? '已更新当前项目的工程库绑定' : '已进入局部切入项目');
+      }
+    }
+
+    function lock() {
+      locked = true;
+      events.abort();
+      input.value = '';
+      pending = null;
+      rows = messages = [];
+      picked.clear();
+      lastQuestion.clear();
+      basis = '';
+      root.replaceChildren();
+      root.remove();
+    }
+    return { sync, toggle, lock, openCutInModal, openCadenceEnvModal, environmentCard, hasDraft: () => !!input.value.trim() };
+  };
+})();

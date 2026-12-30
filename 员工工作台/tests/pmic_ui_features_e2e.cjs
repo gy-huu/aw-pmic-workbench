@@ -5066,6 +5066,262 @@ async function pmicFivePlusOneLifecycle(browser) {
     await withDesk(browser, approverMerge);
     await withDesk(browser, async (ui) => { await conversions(ui); await projectChanges(ui); });
     await withDesk(browser, async (ui) => { await merge(ui); await drawings(ui); await workerConversions(ui); });
+
+    // withDesk's original scenarios allow either no jobs or one two-step technical job.
+    // Use the same core_fixture and browser with a separate queue for the three-step layout run.
+    async function withAssistantDesk(test, scenario) {
+      const script = `
+import json, os, sys, tempfile, time
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+from core_fixture import fixture
+
+with tempfile.TemporaryDirectory(prefix="aw-pa-ui-") as home, patch.dict(
+    os.environ, USERPROFILE=home, HOME=home
+), patch("server.PMIC_ONLY", True), fixture() as (srv, desk, calls):
+    from test_pmic_assistant_and_cutin import ANSWER, QUESTION, isolated_cadence_paths
+    from core_service import ASSISTANT_SCHEMA
+    service = srv.core()
+    assert service.pmic_only
+    def create(name):
+        return service.operate(dict(action="project", name=name, goal="核对驱动时序", requestId=uuid4().hex))["id"]
+    prompts = []
+    deliver = desk.execute
+    def execute(prompt, progress, stop, schema):
+        if schema != ASSISTANT_SCHEMA:
+            return deliver(prompt, progress, stop, schema)
+        prompts.append(prompt)
+        return dict(engine="synthetic", text=json.dumps(dict(text=ANSWER, suggestedPreset="circuit", cardTitle="死区优化")))
+    desk.execute = execute
+    config = dict(origin=srv.origin, ticket=srv.access.issue(), home=home)
+    if sys.argv[1] == "assistant":
+        other = create("跨项目 Buck 复核")
+        spec = dict(projectId=other, task="检查跨项目栅极互锁", flow="technical", deliveryTarget="analysis")
+        run = service.dispatch(dict(action="dispatch", spec=spec, confirmed=True, requestId=uuid4().hex,
+                                    digest=service.preview(spec)["digest"]))
+        deadline = time.monotonic() + 15
+        while service.state(other)["runs"][0]["state"] in ("queued", "running", "waiting"):
+            assert time.monotonic() < deadline, "跨项目合成作业未结束"
+            time.sleep(0.03)
+        config.update(other=other, runId=run["id"], question=QUESTION, answer=ANSWER)
+    config["project"] = create("芯助本项目")
+    with isolated_cadence_paths(Path(home)):
+        print(json.dumps(config), flush=True)
+        sys.stdin.read()
+    if sys.argv[1] == "assistant":
+        assert len(prompts) == 1 and QUESTION in prompts[0]
+        assert [c["phase"] for c in calls] == ["work", "check", "work", "work", "check"]
+    else:
+        assert not prompts and not calls and not desk.rows
+`;
+      const child = spawn('py', ['-B', '-X', 'utf8', '-c', script, scenario], {
+        cwd: __dirname, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', GEMINI_API_KEY: '', GOOGLE_API_KEY: '' },
+      });
+      const exit = once(child, 'close'), errors = [];
+      let ctx, ticket, failure;
+      try {
+        const lines = readline.createInterface({ input: child.stdout });
+        const [line] = await Promise.race([once(lines, 'line'), exit.then(() => { throw Error('芯助隔离服务启动失败'); })]);
+        const cfg = JSON.parse(line), { origin, project } = cfg;
+        ticket = cfg.ticket;
+        assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+        assert(![8743, 18743, 18745, 18746].includes(Number(new URL(origin).port)));
+        ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+        ctx.setDefaultTimeout(8000);
+        await ctx.route('**/*', (route) => {
+          if (route.request().url().startsWith(origin + '/')) return route.continue();
+          errors.push('非隔离请求');
+          return route.abort();
+        });
+        const page = await ctx.newPage(), loc = (selector) => page.locator(selector);
+        page.on('pageerror', (err) => errors.push(err.message));
+        await page.goto(origin + '/entry#' + ticket);
+        await loc('#captureText').waitFor();
+        if (await loc('#project').inputValue() !== project) await loc('#project').selectOption(project);
+        await loc('#shell:not([inert]) #captureText').waitFor();
+        const read = (pid = project) => page.evaluate(async (id) =>
+          (await fetch('/api/core?read=state&project=' + encodeURIComponent(id))).json(), pid);
+        // Read-only scans and assistant messages need no mutation requestId.
+        const post = async (action, button) => {
+          const [response] = await Promise.all([
+            page.waitForResponse((r) => new URL(r.url()).pathname === '/api/core' &&
+              r.request().method() === 'POST' && r.request().postDataJSON().action === action),
+            button.click(),
+          ]);
+          const data = await response.json();
+          assert(response.ok() && data.ok, action + ' ' + (data.error || response.status()));
+          return { sent: response.request().postDataJSON(), data };
+        };
+        await test({ page, loc, read, post, ...cfg });
+        assert.deepEqual(errors, []);
+      } catch (err) {
+        failure = err;
+        if (ticket) err.message = err.message.replaceAll(ticket, '[redacted]');
+        throw err;
+      } finally {
+        await ctx?.close();
+        child.stdin.end();
+        const [status] = await exit;
+        if (!failure) assert.equal(status, 0, '芯助隔离服务或合成执行器调用次数异常');
+      }
+    }
+
+    await withAssistantDesk(async function floatingAssistant({ page, loc, read, post, project, other, runId, question, answer }) {
+      const fab = loc('#pmicAssistFab'), panel = loc('#pmicAssistPanel'), badge = loc('#pmicAssistBadge');
+      const input = loc('#pmicAssistInput'), send = loc('#pmicAssistSend');
+      await fab.waitFor();
+      const [fabRect, sideRect] = await Promise.all([fab.boundingBox(), loc('.core-side').boundingBox()]);
+      assert(fabRect && sideRect && fabRect.x >= sideRect.x + sideRect.width - 2, '1280px 芯助遮挡侧栏工具');
+      for (const colorScheme of ['dark', 'light']) {
+        await page.emulateMedia({ colorScheme });
+        await loc('html[data-theme=' + colorScheme + ']').waitFor();
+        for (const width of [320, 1920]) {
+          await page.setViewportSize({ width, height: 900 });
+          await fab.click();
+          await panel.waitFor();
+          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          const box = await panel.boundingBox();
+          assert(box && box.x >= -1 && box.x + box.width <= width + 1, colorScheme + ' ' + width + 'px 芯助越界');
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+            colorScheme + ' ' + width + 'px 页面横向溢出');
+          await panel.locator('[data-pa="close"]').click();
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await fab.click();
+      await loc('[data-pa-tab="progress"]').click();
+      const scope = loc('#pmicAssistScope');
+      await scope.selectOption('current');
+      const row = panel.locator('[data-run-id="' + runId + '"]:visible');
+      assert.equal(await row.count(), 0);
+      await scope.selectOption('all');
+      const state = await read(), summary = state.crossProjectRuns.find((r) => r.projectId === other && r.runId === runId);
+      assert.equal(state.projects.length, 2);
+      assert.equal(summary.projectName, '跨项目 Buck 复核');
+      assert(['done', 'delivered', 'review', 'approved'].includes(summary.state), summary.state);
+      assert(summary.milestoneTitle);
+      await row.filter({ hasText: summary.projectName }).filter({ hasText: summary.milestoneTitle }).waitFor();
+      await badge.waitFor();
+      assert.equal(await badge.innerText(), '1');
+      await panel.locator('[data-pa="markAllRead"]').click();
+      await badge.waitFor({ state: 'hidden' });
+
+      await loc('[data-pa-tab="chat"]').click();
+      const mode = loc('#pmicAssistMode');
+      assert.deepEqual(await mode.locator('option').evaluateAll((options) => options.map((o) => o.value).sort()),
+        ['chat', 'dispatch', 'note']);
+      await mode.selectOption('chat');
+      await input.fill('当前项目进度和待办状态是什么？');
+      const status = await post('askAssistant', send);
+      assert.equal(status.data.reply.source, 'local');
+      await panel.getByText('本机直查', { exact: true }).waitFor();
+      await input.fill(question);
+      const engineering = await post('askAssistant', send);
+      assert.equal(engineering.data.reply.source, 'ai');
+      assert.equal(engineering.data.reply.text, answer);
+      await panel.getByText(answer, { exact: true }).waitFor();
+      const saved = await post('capture', panel.locator('[data-pa="saveReplyCard"]'));
+      await loc('#toast').filter({ hasText: '待核经验卡' }).waitFor();
+      const card = (await read()).cards.find((c) => c.id === saved.data.id);
+      assert.deepEqual([card.projectId, card.library, card.state, card.excerpt], [project, 'project', 'draft', answer]);
+      await mode.selectOption('note');
+      const memo = '下轮补充负载和输入电压条件';
+      await input.fill(memo);
+      const note = await post('capture', send);
+      await loc('#toast').filter({ hasText: '待核随手记' }).waitFor();
+      const snapshot = await read(), savedNote = snapshot.cards.find((c) => c.id === note.data.id);
+      assert.deepEqual([savedNote.kind, savedNote.state, savedNote.excerpt], ['note', 'draft', memo]);
+
+      // As in composePolling, seed one busy frame. The next automatic poll replaces
+      // it with real state on the 1.8 s busy cadence instead of the 12 s idle timer.
+      const cursor = '0'.repeat(64);
+      const step = { id: 'W-poll', worker: 'design', phase: 'work', state: 'running', coreRefs: [] };
+      const busy = { id: 'R-poll', steps: [step], state: 'running', task: '后台更新', flow: 'design', done: 0, reasons: [] };
+      await page.route('**/api/core?read=state*', (route) => route.fulfill({
+        json: { ...snapshot, runs: [busy], cursor },
+      }), { times: 1 });
+      await waitForDeskPoll(page);
+      const draft = '检查驱动回路版图过孔与 SW 寄生电感';
+      await input.fill(draft);
+      await Promise.all([
+        page.waitForResponse((res) => {
+          const url = new URL(res.url());
+          return res.status() === 200 && url.pathname === '/api/core' &&
+            url.searchParams.get('read') === 'state' && url.searchParams.get('after') === cursor;
+        }),
+        waitForDeskPoll(page, true),
+        page.waitForTimeout(2000),
+      ]);
+      assert.equal(await input.inputValue(), draft);
+      assert(await input.evaluate((el) => el === document.activeElement), '轮询后芯助输入框失焦');
+      await mode.selectOption('dispatch');
+      await loc('#pmicAssistPreset').selectOption('layout');
+      const { sent, data } = await post('dispatch', send);
+      assert.equal(sent.spec.projectId, project);
+      assert.equal(sent.spec.deliveryTarget, 'analysis');
+      assert.deepEqual(sent.spec.workers, ['layout']);
+      const deadline = Date.now() + 16000;
+      let run;
+      do {
+        run = (await read()).runs.find((r) => r.id === data.id);
+        if (run && run.steps.every((s) => !['queued', 'running', 'waiting', 'blocked'].includes(s.state))) break;
+        assert(Date.now() < deadline, '版图专项目标未交付');
+        await page.waitForTimeout(150);
+      } while (true);
+      assert.equal(run.deliveryTarget, 'analysis');
+      assert(run.task.includes(draft));
+      assert(run.steps.some((s) => s.worker === 'layout'));
+      assert(['done', 'delivered', 'review', 'approved'].includes(run.state), run.state);
+    }, 'assistant');
+    console.log('PASS 左下角芯助悬浮窗：跨项目进度与未读角标、本机直查与模型快问存待核卡、三模直派局部专项与双色 320–1920px 零溢出');
+
+    await withAssistantDesk(async function cadenceCutIn({ loc, post, read, project, home }) {
+      const { mkdir, writeFile, readFile } = require('node:fs/promises');
+      const root = path.join(home, 'sample'), cds = path.join(root, 'cds.lib');
+      const definition = 'DEFINE pmic_lib ./pmic_lib\n';
+      for (const [view, file] of [['schematic', 'sch.oa'], ['layout', 'layout.oa']]) {
+        const dir = path.join(root, 'pmic_lib', 'buck_core', view);
+        await mkdir(dir, { recursive: true });
+        await writeFile(path.join(dir, file), '');
+      }
+      await writeFile(cds, definition);
+      const panel = loc('#panel[open] #panelForm'), field = (name) => panel.locator('[name="' + name + '"]');
+      await loc('#agentBoard [data-do="openCutIn"]').click();
+      await panel.locator('[data-do="openCadenceEnv"]').click();
+      await field('mode').selectOption('local');
+      await field('localRoot').fill(root);
+      await post('testCadenceEnv', panel.locator('[data-do="testCadenceEnv"]'));
+      await panel.locator('.pa-check[data-tone="good"]').waitFor();
+      const env = (await post('saveCadenceEnv', loc('#confirmAction'))).data.cadenceEnv;
+      assert(env.configured && env.mode === 'local' && env.localRoot === root);
+      await panel.locator('[name=target][value=new]').check();
+      await field('workspacePath').fill(cds);
+      const scan = await post('scanCadenceProject', panel.locator('[data-do="scanCadenceProject"]'));
+      assert.equal(scan.data.cdsLibPath, cds);
+      await field('libSelect').selectOption('pmic_lib');
+      await field('cellSelect').selectOption('buck_core');
+      assert.equal(await field('lib').inputValue(), 'pmic_lib');
+      assert.equal(await field('cell').inputValue(), 'buck_core');
+      assert(await panel.locator('[name=preset][value=circuit]').isChecked());
+      await panel.getByText('版图寄生专项', { exact: true }).click();
+      assert(await panel.locator('[name=preset][value=layout]').isChecked());
+      const { data } = await post('quickCutInProject', loc('#confirmAction'));
+      assert(data.projectId && data.projectId !== project);
+      const flow = loc('#flowMainCanvas #flowForm');
+      await flow.waitFor();
+      assert.equal(await loc('#project').inputValue(), data.projectId);
+      const state = await read(data.projectId), binding = state.projectCadence;
+      assert.equal(state.project.id, data.projectId);
+      assert.equal(state.projects.length, 2);
+      assert.deepEqual([binding.lib, binding.cell, binding.preset], ['pmic_lib', 'buck_core', 'layout']);
+      assert.equal(await flow.locator('[name=deliveryTarget]:checked').inputValue(), 'analysis');
+      assert.deepEqual(await flow.locator('[name=workers]:checked').evaluateAll((rows) => rows.map((r) => r.value)), ['layout']);
+      assert((await flow.locator('[name=task]').inputValue()).includes('pmic_lib/buck_core'));
+      assert.equal(await readFile(cds, 'utf8'), definition);
+    }, 'cutin');
+    console.log('PASS 已有项目局部切入：配置测试本地 Cadence 库、只读扫描 cds.lib 单元并一键创建电路/版图优化专项');
   } finally {
     await browser.close();
   }
