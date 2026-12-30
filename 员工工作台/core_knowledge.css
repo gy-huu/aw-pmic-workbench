@@ -937,6 +937,14 @@ body[data-edition="pmic"] .pa-composer {
 body.aw-core[data-edition="pmic"] #pmicAssistPanel[data-mode="chat"] { --pa-accent: var(--cyan); }
 body.aw-core[data-edition="pmic"] #pmicAssistPanel[data-mode="dispatch"] { --pa-accent: var(--amber); }
 body.aw-core[data-edition="pmic"] #pmicAssistPanel[data-mode="note"] { --pa-accent: var(--mint); }
+body.aw-core[data-edition="pmic"] #pmicAssistPanel .pa-binding-change {
+  margin-bottom: 6px;
+  color: var(--mint);
+  font-size: 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 body.aw-core[data-edition="pmic"] :is(.pa-confirm, .pa-notice) {
   margin-bottom: 8px;
   padding: 8px 10px;
@@ -1060,6 +1068,16 @@ body[data-edition="pmic"] .pa-row > :is(label, span) { flex: 1 1 210px; }
 body[data-edition="pmic"] .pa-row > label:not(:has(input[type=radio])) { display: grid; gap: 4px; }
 body[data-edition="pmic"] .pa-row :is(input:not([type=radio]), select, textarea) { width: 100%; font-size: 14px; }
 body[data-edition="pmic"] .pa-row:has(input:not([type=radio])) > button { align-self: flex-end; }
+body.aw-core[data-edition="pmic"] .pa-step .pa-check-inline {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+body.aw-core[data-edition="pmic"] .pa-check-inline input { flex: none; accent-color: var(--mint); }
+body.aw-core[data-edition="pmic"] #paImportLibrary { white-space: normal; }
 body.aw-core[data-edition="pmic"] .pa-targets label {
   display: flex;
   align-items: center;

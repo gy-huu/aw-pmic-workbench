@@ -1564,6 +1564,7 @@
         <div class="pa-feed" data-view="chat" hidden></div>
         <div class="pa-composer">
           <div class="pa-picker" id="pmicAssistRefs" hidden></div>
+          <div class="pa-binding-change" role="status" hidden></div>
           <div class="pa-notice" role="status" hidden></div>
           <div class="pa-confirm" id="pmicAssistConfirm" hidden>
             <strong role="status"></strong>
@@ -1596,12 +1597,14 @@
     const chatScope = $('pmicAssistChatScope'), sendButton = $('pmicAssistSend'), confirmBar = $('pmicAssistConfirm');
     const find = (selector) => root.querySelector(selector);
     const progress = find('[data-view="progress"]'), chat = find('[data-view="chat"]');
+    const bindingChange = find('.pa-binding-change');
     const pin = find('[data-pa="togglePin"]'), pick = find('[data-pa="pickRefs"]');
     let pinned = load('pin') === '1', currentPage, currentProject, inReview, locked = false, recentOpen = false;
     let pending = null, sending = false, clearing = false, rows = [], messages = [], basis = '', selectionChanged = false;
     let projectVersion = 0, confirmation = null;
     let historyEpoch = 0;
     let navigating = false, parkedCutInDraft = '';
+    let lastBinding = '';
     const drafts = new Map();
     // Consent lives only in the active composer, never in a parked project draft.
     const picked = new Map();
@@ -1766,7 +1769,7 @@
       }
     }
 
-    const prompts = ['查当前项目进度与待办', '总结本项目现行硬边界与规格', '当前模块局部电路/版图优化建议'];
+    const statusPrompt = '查看当前进度与待拍板';
     function formatted(text) {
       // Keep engineering notation, lists and paragraphs verbatim. Never interpret pasted markup.
       return h(text).replace(/```[^\n`]*\n([\s\S]*?)```|`([^`\n]+)`|\*\*([^*\n]+)\*\*/g,
@@ -1790,9 +1793,15 @@
       messages = history || [];
       if (panel.hidden || chat.hidden) return;
       const waiting = pending?.pid === project();
-      const empty = `<div class="pa-empty"><strong>想先核对哪项设计？</strong>
-        <p>可以查项目依据，也可以带上图纸和工况讨论局部优化。</p>
-        ${prompts.map((q, i) => `<button type="button" data-pa="prompt" data-prompt="${i}">${q}</button>`).join('')}</div>`;
+      if (!messages.length && !waiting) {
+        const actions = project()
+          ? `<button type="button" data-pa="prompt">${statusPrompt}</button>
+            ${state().architectures?.length ? '' : '<button type="button" data-pa="openSignalFlow">🔀 快速生成模块信号流图</button>'}`
+          : '<button type="button" data-pa="openCutIn">⚡ 已有项目局部切入</button>';
+        return update(chat, `<div class="pa-empty"><strong>想先核对哪项设计？</strong>
+          <p>可以查项目依据，也可以带上图纸和工况讨论局部优化。</p>
+          ${actions}<button type="button" data-pa="openExternalLib">📁 导入外部知识库 / Skill 库</button></div>`);
+      }
       let html = messages.length ? `<div class="pa-section"><strong>随身对话</strong>
         <button type="button" data-pa="clearAssistant" ${sending ? 'disabled' : ''}>清空对话</button></div>${messages.map(bubble).join('')}` : '';
       if (waiting) {
@@ -1800,7 +1809,7 @@
           html += bubble({ role: 'user', text: pending.message });
         html += '<div role="status"><i class="pa-spinner"></i> 正在核对依据…</div>';
       }
-      update(chat, html || empty, true);
+      update(chat, html, true);
     }
 
     function notice(text = '') {
@@ -1899,7 +1908,11 @@
       model.title = local || (advisor ? '顾问对话路由：' + advisor : s.model || '设置模型路由');
       setText(model, local || advisor || s.model || '配置模型');
     }
-    input.oninput = preset.onchange = cancelDispatch;
+    input.oninput = () => {
+      bindingChange.hidden = true;
+      cancelDispatch();
+    };
+    preset.onchange = cancelDispatch;
     mode.onchange = () => {
       cancelDispatch();
       chatScope.checked = false;
@@ -1922,6 +1935,8 @@
       if (locked) return;
       if (!pinned && !navigating && (page !== currentPage || viewing !== inReview || projectId !== currentProject)) toggle(false);
       if (currentProject !== projectId) {
+        lastBinding = '';
+        bindingChange.hidden = true;
         drafts.set(currentProject || '_global', { text: input.value, mode: mode.value, preset: preset.value });
         const draft = drafts.get(projectId || '_global') || { text: '', mode: 'chat', preset: 'auto' };
         drafts.delete(projectId || '_global');
@@ -1956,6 +1971,11 @@
       updateRefs(s);
       const binding = find('.pa-context [data-pa="openCutIn"]');
       const env = s.projectCadence, path = [env?.lib, env?.cell].filter(Boolean).join('/');
+      if (lastBinding !== path) {
+        bindingChange.hidden = !projectId || !lastBinding || !path;
+        setText(bindingChange, bindingChange.hidden ? '' : `已切换工程绑定至 ${path}`);
+        lastBinding = path;
+      }
       setText(binding.querySelector('span'), path || '绑定工程库');
       binding.title = path || '绑定 Cadence 工程库';
       updateModelPill(s);
@@ -2150,12 +2170,14 @@
       if (ref.kind === 'card') return navigate(pid, () => onOpenCard(ref.id, ref.rev));
     }
     async function handleButton(b) {
-      const { pa, paTab, row, ref, prompt } = b.dataset;
+      const { pa, paTab, row, ref } = b.dataset;
       if (paTab) return selectTab(paTab);
       const r = rows[Number(row)], reply = messages[b.closest('[data-message]')?.dataset.message];
       switch (pa) {
         case 'close': toggle(false); return fab.focus({ preventScroll: true });
         case 'openCutIn': return openCutInModal({ existingProject: !!project() });
+        case 'openSignalFlow': return (ctx.openSignalFlowSynthesizer || window.__awOpenSignalFlow)?.();
+        case 'openExternalLib': return (ctx.openExternalLibrary || window.__awOpenExternalLibrary)?.();
         case 'togglePin':
           pinned = !pinned;
           save('pin', pinned ? '1' : '0');
@@ -2169,7 +2191,7 @@
           return ctx.startFlow(specialist(`接续「${r.milestoneTitle || r.task || '专项分析'}」继续局部优化。\n${r.nextStep || r.conclusionBrief || ''}`.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, ''), 'auto'));
         case 'prompt':
           if (sending || input.value.trim()) return input.focus();
-          input.value = prompts[prompt];
+          input.value = statusPrompt;
           mode.value = 'chat';
           return send();
         case 'reference': return openReference(reply?.refs?.[ref]);
@@ -2240,6 +2262,22 @@
           return `<span data-ok="${ok ? '1' : '0'}">${ok ? '✓' : '–'} ${name}</span>`;
         }).join('');
     }
+    // Both secondary dialogs reuse #panel. Resume only the cut-in that opened this form.
+    function parkCutIn(back, form) {
+      const dialog = $('panel');
+      function release() {
+        dialog.removeEventListener('close', restore);
+        parkedCutInDraft = '';
+      }
+      function restore() {
+        if (dialog.open && form.isConnected) return; // An earlier dialog's queued close event.
+        release();
+        if (!locked && !dialog.open && ctx.boundToProject(form)) openCutInModal(back);
+      }
+      parkedCutInDraft = back?.unsaved ? project() || '_global' : '';
+      if (back) dialog.addEventListener('close', restore);
+      return release;
+    }
     function openCadenceEnvModal() {
       const env = state().cadenceEnv || {};
       const dialog = $('panel'), back = dialog.open && $('panelForm')?.cutIn?.();
@@ -2257,21 +2295,13 @@
       const form = modal('配置 Cadence 服务器连接', body, '保存环境配置', async () => {
         const res = await api({ action: 'saveCadenceEnv', ...values() });
         if (locked || !ctx.boundToProject(form)) return;
-        dialog.removeEventListener('close', restore);
-        parkedCutInDraft = '';
+        release();
         close();
         if (back) openCutInModal({ ...back, environment: res.cadenceEnv });
         await ctx.refresh(project(), true, true);
         toast('已保存 Cadence 环境配置');
       });
-      function restore() {
-        if (dialog.open && form.isConnected) return; // An earlier dialog's queued close event.
-        dialog.removeEventListener('close', restore);
-        parkedCutInDraft = '';
-        if (!locked && !dialog.open && ctx.boundToProject(form)) openCutInModal(back);
-      }
-      parkedCutInDraft = back?.unsaved ? project() || '_global' : '';
-      if (back) dialog.addEventListener('close', restore);
+      const release = parkCutIn(back, form);
       const fields = form.elements, status = form.querySelector('.pa-check');
       fields.mode.value = env.mode || 'ssh';
       function values() {
@@ -2312,6 +2342,7 @@
       if (locked) return;
       const pid = project(), binding = existingProject && state().projectCadence;
       const env = environment || state().cadenceEnv, data = draft || binding || {};
+      const openExternalLibrary = ctx.openExternalLibrary || window.__awOpenExternalLibrary;
       const bind = !!pid && !projectReadOnly() && existingProject;
       const target = pid ? `<div class="pa-row pa-targets">
         <label><input type="radio" name="target" value="current" ${bind ? 'checked' : ''} ${projectReadOnly() ? 'disabled' : ''}><span>切入当前项目（绑定/切换模块）</span></label>
@@ -2338,20 +2369,25 @@
           <div class="pa-presets">${presets.map(([k, title, hint]) => `<label>
             <input type="radio" name="preset" value="${k}" ${(data.preset || 'circuit') === k ? 'checked' : ''}>
             <span><strong>${title}</strong><small>${hint}</small></span></label>`).join('')}</div>
+          <label class="pa-check-inline"><input type="checkbox" name="initSignalFlow"><span>同步按库单元与模块信息生成初始「信号流框图」（可在主控台/项目架构直接查看）</span></label>
           <div class="pa-row"><label>本次优化关注点 / 工况备注
             <textarea name="note" rows="2" maxlength="2000" placeholder="例如 5V→1.2V/3A，优化高侧驱动死区与 SW 负压振铃">${h(draft?.note ?? (initialNote || data.note || ''))}</textarea></label>
             ${field('name', '项目名称', data.name, '留空则按 库名_单元名_专项 自动命名', 80)}</div>
-        </section></div>`;
+        </section>
+        ${openExternalLibrary ? '<div class="pa-row"><button type="button" class="secondary mini" id="paImportLibrary">📁 顺带导入外部知识库 / Skill 文件夹</button></div>' : ''}
+      </div>`;
       const form = modal('已有项目局部切入', body, '前往专项派工', submit, true);
       if (unsaved || environment || initialNote) form.dataset.unsaved = '1';
       const fields = form.elements, choices = $('paLibraryChoices'), status = $('paScanStatus'), scan = $('scanCadenceProject');
+      const importer = $('paImportLibrary');
+      fields.initSignalFlow.checked = !!draft?.initSignalFlow;
       const confirm = $('confirmAction'), onlyBind = document.createElement('button');
       const summary = $('paScanTarget'), manual = $('paManualFields'), edit = summary.querySelector('button');
       onlyBind.className = 'secondary';
       onlyBind.id = 'pmicCutInOnly';
       confirm.before(onlyBind);
       const requestId = uid();
-      let cdsLibPath = data.cdsLibPath || '', libraries = [], scanEpoch = 0, scanning = false;
+      let cdsLibPath = data.cdsLibPath || '', libraries = draft?.libraries || [], scanEpoch = 0, scanning = false;
       let scanEnvGen = draft?.envGeneration ?? null;
       const envKey = (e) => JSON.stringify([e?.mode, e?.sshHost, e?.localRoot, e?.remoteToolsDir, e?.envGeneration]);
       let environmentKey = draft?.environmentKey || envKey(env);
@@ -2363,6 +2399,7 @@
         onlyBind.type = onlyBind.hidden ? 'button' : 'submit';
         onlyBind.disabled = scanning || onlyBind.hidden;
         confirm.disabled = scan.disabled = scanning;
+        if (importer) importer.disabled = scanning;
         onlyBind.textContent = isBinding() ? '仅更新绑定' : '仅创建并进入项目';
         confirm.textContent = onlyBind.hidden ? onlyBind.textContent : `${isBinding() ? '绑定' : '创建'}并前往${label}派工`;
       }
@@ -2381,8 +2418,18 @@
       form.cutIn = () => ({
         existingProject: isBinding(), initialNote, unsaved: !!form.dataset.unsaved,
         draft: { ...values(), name: fields.name.value, note: fields.note.value, environmentKey,
+          initSignalFlow: fields.initSignalFlow.checked, libraries: scanning ? [] : libraries,
           libOrigin: fields.lib.dataset.scanOrigin, cellOrigin: fields.cell.dataset.scanOrigin },
       });
+      if (importer) importer.onclick = async () => {
+        const back = form.cutIn(), version = projectVersion;
+        close();
+        try { await openExternalLibrary(); }
+        catch (e) { tell(e.message); }
+        if (!current(pid, version)) return;
+        if ($('panel').open) parkCutIn(back, $('panelForm'));
+        else openCutInModal(back);
+      };
       function showManual(show) {
         manual.hidden = !show;
         edit.setAttribute('aria-expanded', String(show));
@@ -2419,6 +2466,33 @@
         const library = libraries[fields.libSelect.selectedIndex];
         fields.cellSelect.replaceChildren(...(library?.cells || []).map((c) =>
           new Option(c.name + (c.views?.length ? ` · ${c.views.join(', ')}` : ''), c.name)));
+      }
+      function showLibraries(message, restoring = false) {
+        status.dataset.tone = 'good';
+        status.textContent = message || `已读取 ${libraries.length} 个设计库`;
+        status.hidden = choices.hidden = summary.hidden = false;
+        fields.libSelect.replaceChildren(...libraries.map((lib) => new Option(lib.name, lib.name)));
+        const reconcile = (field, select) => {
+          const prior = field.value.trim();
+          if (field.dataset.scanOrigin === 'manual') select.value = prior;
+          else {
+            if ([...select.options].some((option) => option.value === prior)) select.value = prior;
+            scanned(field, select.value);
+          }
+        };
+        reconcile(fields.lib, fields.libSelect);
+        populateCells();
+        reconcile(fields.cell, fields.cellSelect);
+        renderTarget();
+        showManual(restoring || !fields.libSelect.value || !fields.cellSelect.value);
+      }
+      function scannedModules(lib) {
+        const library = libraries[fields.libSelect.selectedIndex];
+        if (!library || library.name !== lib) return [];
+        // Project only bare Cadence identifiers, never scan metadata or path components.
+        const clean = (name) => typeof name === 'string' && /^[\p{L}\p{N}_$][\p{L}\p{N}_$.+-]{0,254}$/u.test(name);
+        return (library.cells || []).filter((cell) => clean(cell.name)).slice(0, 24)
+          .map(({ name, views }) => ({ name, views: Array.isArray(views) ? views.filter(clean) : [] }));
       }
       fields.libSelect.onchange = () => {
         scanned(fields.lib, fields.libSelect.value);
@@ -2462,7 +2536,7 @@
       if (environment || environmentKey !== envKey(env)) {
         environmentKey = envKey(env);
         clearScan();
-      }
+      } else if (libraries.length) showLibraries('', true);
       scan.onclick = async (event) => {
         event.stopPropagation();
         if (scanning) return;
@@ -2483,23 +2557,7 @@
           if (!libraries.length) return scanWarning(res.summary || '未找到设计库，可手动填写。', res);
           cdsLibPath = res.cdsLibPath || '';
           scanEnvGen = res.envGeneration ?? null;
-          status.dataset.tone = 'good';
-          status.textContent = res.summary || `已读取 ${libraries.length} 个设计库`;
-          choices.hidden = summary.hidden = false;
-          fields.libSelect.replaceChildren(...libraries.map((lib) => new Option(lib.name, lib.name)));
-          const reconcile = (field, select) => {
-            const prior = field.value.trim();
-            if (field.dataset.scanOrigin === 'manual') select.value = prior;
-            else {
-              if ([...select.options].some((option) => option.value === prior)) select.value = prior;
-              scanned(field, select.value);
-            }
-          };
-          reconcile(fields.lib, fields.libSelect);
-          populateCells();
-          reconcile(fields.cell, fields.cellSelect);
-          renderTarget();
-          showManual(!fields.libSelect.value || !fields.cellSelect.value);
+          showLibraries(res.summary);
         } catch (e) {
           if (current()) scanWarning(e.message);
         } finally {
@@ -2518,6 +2576,11 @@
           try { if (!ctx.canSwitch()) return; }
           finally { if (unsaved) form.dataset.unsaved = unsaved; }
         }
+        if (fields.initSignalFlow.checked) {
+          args.initSignalFlow = true;
+          args.scannedModules = scannedModules(args.lib);
+        }
+        if (!pid && state().assistantHistory?.length > 0) args.inheritGlobalChat = true;
         const result = await api(existing ? { action: 'bindProjectCadence', projectId: pid, ...args }
           : { action: 'quickCutInProject', name: fields.name.value.trim(), requestId, ...args });
         if (locked || !ctx.boundToProject(form)) return;
@@ -2533,6 +2596,10 @@
         if (submitter !== onlyBind && args.preset !== 'shell_only' && result.presetSpec)
           ctx.startFlow(result.presetSpec);
         else toast(existing ? '已更新当前项目的工程库绑定' : '已进入局部切入项目');
+        if (args.inheritGlobalChat) {
+          toggle(true);
+          selectTab('chat');
+        }
       }
     }
 

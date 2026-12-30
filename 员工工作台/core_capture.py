@@ -1831,3 +1831,143 @@ def organize_spec_document(parsed, *, mode="project_spec", existing_goal="") -> 
                 suggestedFlow="technical" if technical else "design", suggestedTags=tags,
                 metrics=metrics, deliverables=deliveries, constraints=constraints,
                 checkNotes=notes, candidateCards=cards)
+
+
+_EXTERNAL_CARD_LIMIT = 120
+_RETIRED_SCOPE = "[原存档状态：已撤回留痕 · 复用前须重新核验]"
+
+
+def _external_json_cards(data):
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("cards", "candidateCards"):
+            if isinstance(data.get(key), list):
+                return data[key]
+        # The native continuation export puts only a directory in index.json.
+        # Use the final revision of each card in knowledge.json, never its prior text.
+        if data.get("schema") == "aw.core.export.v1" and isinstance(data.get("history"), dict):
+            return [rows[-1] for rows in data["history"].values() if isinstance(rows, list) and rows]
+    return []
+
+
+def _external_note_cards(parsed):
+    """Use complete, unstructured notes only when the specification parser found no rows."""
+    if parsed["truncated"]:
+        return []
+    text = "\n".join(block["text"] for block in parsed["blocks"])
+    heading = re.search(r"(?m)^#[ \t]+(.+)$", text)
+    title = heading[1].strip() if heading else posixpath.splitext(parsed["fileName"])[0]
+    sections = re.split(r"(?m)^##[ \t]+(.+)$", text)
+    if len(sections) == 1 and not 20 <= len(text) <= 6000:
+        return []
+    sections[0] = re.sub(r"(?m)^#[ \t]+.+$", "", sections[0], count=1)
+    cards = []
+    for name, body in zip([title, *sections[1::2]], sections[::2]):
+        body = body.strip()
+        if body and len(body) <= 6000:
+            kind = "decision" if re.search(r"决策|决定|选型|\bdecision\b", name, re.I) else "lesson"
+            cards.append(dict(kind=kind, title=name, body=body))
+    return cards
+
+
+def _external_card(row, origin, clean):
+    # A field allowlist deliberately drops references, state, approvals and local metadata.
+    if not isinstance(row, dict) or row.get("bodyOmitted"):
+        return
+    title, body = clean(row.get("title")), clean(row.get("body"))
+    if not title or not body or len(body) > 32000:
+        return
+    kind = row.get("kind")
+    if kind not in ("rule", "target", "decision", "lesson", "question"):
+        kind = "lesson"
+    scope = clean(row.get("scope"))
+    if row.get("tier") == "retired_trace" or row.get("state") == "retired":
+        if not scope.startswith(_RETIRED_SCOPE):
+            scope = (_RETIRED_SCOPE + " " + scope).strip()
+    source = "" if row.get("sourceOmitted") else clean(row.get("source"))
+    if not source or "〔已隐去〕" in source or source.startswith(("/", "\\")):
+        source = "外部库导入 · " + posixpath.basename(origin)
+    tags = row.get("tags")
+    tags = [clean(t) for t in tags[:24]] if isinstance(tags, list) else []
+    return dict(kind=kind, title=title[:160], body=body, scope=scope[:2000], source=source[:2000],
+                tags=list(dict.fromkeys(t[:40] for t in tags if t)), originFile=origin)
+
+
+def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=None):
+    """Return (cards, skipped) for an in-memory folder preview. No model or store writes."""
+    import core_demand
+    import core_export
+    import core_store
+    import core_sysread
+
+    def check(text):
+        check_spec_text(text)
+        _need(not core_sysread._CREDENTIAL.search(core_sysread.normalized_for_scan(text)), "疑似凭据")
+
+    def clean(value):
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        check(value)
+        text = (public_cleaner or core_demand.public_text)(value).strip()
+        check_spec_text(text)
+        _need(not core_export._private_material(text), "疑似私有资料")
+        return text
+
+    claimed = {path.replace("\\", "/").casefold() for path in claimed_paths}
+    entries = [(name.replace("\\", "/"), raw) for name, raw in raw_entries]
+    paths = {name.casefold() for name, _ in entries} - claimed
+    archive_files = {"readme_知识存档总览.md", core_store.ARCHITECTURE_FILE}
+    archive_files.update(f"{i:02d}_{label}.md" for i, (_, label) in enumerate(core_store.ARCHIVE_CATEGORIES, 1))
+    cards, skipped = [], []
+    for name, raw in entries:
+        path = name.casefold()
+        folder, base = posixpath.split(path)
+        ext = posixpath.splitext(base)[1]
+        if (path in claimed or ext not in SUPPORTED_SPEC_EXTS or ":" in path
+                or any(not p or p.startswith(".") or p in ("node_modules", "__pycache__") for p in path.split("/"))
+                or base in ("thumbs.db", "desktop.ini", "sha256sums.txt", "skill.md")
+                or base.endswith(".source.json")):
+            continue
+        if (base in archive_files and posixpath.join(folder, "archive_manifest.json") in paths
+                or base in ("从这里继续.md", "版本与复验.md", core_store.ARCHITECTURE_FILE)
+                and posixpath.join(folder, "knowledge.json") in paths):
+            continue
+        if len(cards) >= _EXTERNAL_CARD_LIMIT:
+            skipped.append(dict(file="", reason="已达到 120 张候选卡上限，请分批导入。"))
+            break
+        origin = "〔已隐去〕"
+        try:
+            # Check components separately so a relative path after a Chinese
+            # directory name is not mistaken for an absolute path in prose.
+            origin = "/".join(clean(part) for part in name.split("/"))
+            if ext == ".json":
+                data = json.loads(_spec_bytes(raw))
+                if isinstance(data, dict) and data.get("schema") == "aw.design.geometry.v1":
+                    skipped.append(dict(file=origin, reason="图纸 JSON 请在「图纸与验证」导入"))
+                    continue
+                # Check decoded escapes and even omitted rows before previewing any part of the file.
+                check(json.dumps(data, ensure_ascii=False))
+                rows = _external_json_cards(data)
+            else:
+                parsed = parse_spec_document(name, raw)
+                check(parsed["text"])
+                rows = organize_spec_document(parsed, mode="cards_only")["candidateCards"]
+                if not rows and ext in (".md", ".txt"):
+                    rows = _external_note_cards(parsed)
+            staged = []
+            for row in rows:
+                if card := _external_card(row, origin, clean):
+                    if len(cards) + len(staged) == _EXTERNAL_CARD_LIMIT:
+                        skipped.append(dict(file=origin, reason="部分条目超过 120 张候选卡上限，请分批导入。"))
+                        break
+                    staged.append(dict(index=len(cards) + len(staged), **card))
+            if not staged:
+                skipped.append(dict(file=origin, reason="未识别到可导入的知识卡或规格条目。"))
+            cards.extend(staged)
+        except (ValueError, RecursionError, ArithmeticError, LookupError) as exc:
+            # Never echo parser messages, which can include rejected source data.
+            reason = ("疑似含密钥或私有资料，请先脱敏。" if re.search(r"密钥|凭据|口令|私有", str(exc))
+                      else "文件内容或格式无效，请核对原件。")
+            skipped.append(dict(file=origin, reason=reason))
+    return cards, skipped

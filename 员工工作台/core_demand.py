@@ -801,10 +801,13 @@ class PmicAssistantStore:
         _need(project_id, "请先选择项目。")
         with self.lock:
             value = dict(self.validate_binding(binding, optional_workspace=True), updatedAt=_now())
+            previous = self._bindings.get(project_id, {})
             updated = {**self._bindings, project_id: value}
             self._write("project_bindings.json", updated)
             self._bindings = updated
-            self._advance_thread(project_id)
+            location = ("workspacePath", "cdsLibPath", "lib", "cell", "schView", "layView")
+            if any(previous.get(key) != value[key] for key in location):
+                self._advance_thread(project_id)
             return dict(value)
 
     def get_binding(self, project_id):
@@ -823,6 +826,22 @@ class PmicAssistantStore:
         with self.lock:
             rows = self._threads.get(project_id or "_global", [])[-24:]
             return self._snapshot(rows, []) if rows else []
+
+    def adopt_global_history(self, project_id):
+        """Move the welcome conversation once and invalidate any late global reply."""
+        _need(project_id and project_id != "_global", "请先选择项目。")
+        with self.lock:
+            if self._threads.get(project_id) or not self._threads.get("_global"):
+                return False
+            rows = self.history("")
+            if not rows:
+                return False
+            updated = {**self._threads, project_id: rows}
+            del updated["_global"]
+            self._write("assistant_threads.json", updated)
+            self._threads = updated
+            self._advance_thread("_global")
+            return True
 
     def append_turn(self, project_id, turn, *more_turns):
         with self.lock:
@@ -921,3 +940,353 @@ def build_cutin_preset_spec(project_id, preset, binding, note=""):
     return dict(projectId=project_id, flow="design", deliveryTarget="analysis", task=task, accept=accept,
                 researcher="feasibility" if preset == "waveform" else "research",
                 workers=["layout" if preset == "layout" else "design"])
+
+
+# The first matching role is an interpretation of a name, never a measured function.
+_FLOW_ROLES = {
+    "protect": ("protect", "保护与状态", r"UVLO|OVP|UVP|OCP|OTP|SCP|FAULT|PROT|PGOOD|(?<![A-Z])PG(?![A-Z])|保护|过温|限流|欠压"),
+    "bias": ("analog", "基准与偏置", r"BANDGAP|BGR|(?<![A-Z])BG(?![A-Z])|BIAS|VREF|基准|偏置|带隙"),
+    "error": ("control", "反馈与误差放大", r"(?<![A-Z])EA(?![A-Z])|COMP|LOOP|V?FB(?![A-Z])|OTA|反馈|误差|比较|补偿|环路"),
+    "clock": ("control", "时钟与时序", r"OSC|CLOCK|CLK|时钟|振荡|时序"),
+    "drive": ("power", "栅极驱动", r"DRV|DRIVER|GATE|驱动|死区"),
+    "control": ("control", "调制与控制", r"PWM|PFM|COT|LOGIC|CTRL|CONTROL|FSM|控制|调制|逻辑|使能"),
+    "power": ("power", "功率通路", r"POWER|FET|MOS|LDO|SW(?![A-Z])|VOUT|VIN|功率|开关管|稳压|输出级"),
+    "other": ("analog", "局部电路", ""),
+}
+_GROUND = re.compile(r"0|(?:[ADPS]?GND|[ADP]?VSS)[ADP]?(?:[_\d].*)?!?", re.I)
+_SUPPLY = re.compile(r"(?:[ADP]?V(?:DD|CC|IN)|VBAT)[ADPQ]?(?:[_\d].*)?!?", re.I)
+_PRIMITIVE = re.compile(r"[np]?(?:mos|fet)|[np]ch|npn|pnp|bjt|res(?!et)|cap|diode|inductor|mimcap|[rcd]$", re.I)
+_ROLE_LINKS = {
+    "bias": (("error", "control", "power", "drive"), "VREF"),
+    "error": (("control", "drive", "power"), "COMP"),
+    "clock": (("control", "drive"), "CLK"),
+    "control": (("drive", "power"), "PWM"),
+    "drive": (("power",), "GATE"),
+    "power": (("error", "protect"), "反馈采样"),
+    "protect": (("control", "drive", "power"), "FAULT"),
+    "other": (("control",), "接口"),
+}
+
+
+def _role(name):
+    return next(k for k, (_, _, pattern) in _FLOW_ROLES.items() if re.search(pattern, name, re.I))
+
+
+def _identifier_text(value):
+    if type(value) is int:
+        return str(value)
+    if not isinstance(value, str) or len(value) > 255:
+        return ""
+    value = value.strip()
+    if (_BAD_CTRL.search(value) or any(c in value for c in ("|", "`", "\\"))
+            or public_text(value) != value or core_sysread._CREDENTIAL.search(core_sysread.normalized_for_scan(value))):
+        return ""
+    return value
+
+
+def _global_net(net):
+    return (net.endswith("!") or _GROUND.fullmatch(net) or _SUPPLY.fullmatch(net)
+            or net.upper() in ("NC", "N/C", "UNCONNECTED", "FLOAT", "NULL"))
+
+
+def _interface(name, direction="", provisional=False):
+    key = name.upper().rstrip("!")
+    if _GROUND.fullmatch(key):
+        side, kind = "bottom", "ground"
+    elif _SUPPLY.fullmatch(key):
+        side, kind = "left", "power"
+    elif re.fullmatch(r"(?:SW|LX|PH)[_\d]*", key):
+        side, kind = "right", "sw"
+    elif re.match(r"V?OUT", key):
+        side, kind = "right", "power"
+    elif re.match(r"V?FB|SENSE", key):
+        side, kind = "right", "sense"
+    elif re.match(r"PG|FAULT", key):
+        side, kind = "right", "status"
+    elif key in ("EN", "CLK"):
+        side, kind = "left", "control"
+    else:
+        side = "right" if direction.lower() in ("output", "out", "o") else "left"
+        kind = "control"
+    return dict(name=name[:40], side=side, kind=kind, desc="候选接口，待核" if provisional else direction[:40])
+
+
+def _flow_result(source, binding, project_name, pins, blocks, flows, note):
+    target = module_label(binding)
+    name = _identifier_text(project_name) or target
+    title = name[:80] + " · " + source + "信号流（待核）"
+    lines = [f"# {title}", "", f"模块范围 · {target}", "", note, "",
+             "接口 · " + ("、".join(pin["name"] for pin in pins) or "未提供，待核"), "", "## 片内模块"]
+    names = {b["id"]: b["name"] for b in blocks}
+    for b in blocks:
+        signals = "、".join(b["signals"]) or "接口待核"
+        lines.append(f'- {b["name"]} · {b["summary"]} · {signals}')
+    lines.extend(["", "## 信号关系"])
+    for edge in flows:
+        lines.append(f'- {names[edge["from"]]} → {names[edge["to"]]} · {edge["label"]}')
+    if not flows:
+        lines.append("未找到模块间共享信号，连接关系待核。")
+    application = dict.fromkeys(("vin", "vout", "fsw", "inductor", "cout", "feedback"), "待核")
+    return dict(title=title, application=application, pins=pins, blocks=blocks, flows=flows), "\n".join(lines)
+
+
+def _items(rows):
+    """Accept exported object lists and compact pin-to-net / instance-to-net maps."""
+    if isinstance(rows, dict):
+        for key, value in rows.items():
+            if isinstance(value, dict):
+                yield {"name": key, **value}
+            elif isinstance(value, list):
+                yield dict(name=key, nets=value)
+            else:
+                yield dict(name=key, net=value)
+    elif isinstance(rows, list):
+        for row in rows:
+            yield row if isinstance(row, dict) else dict(name=row, net=row)
+
+
+def _device_nets(device):
+    """Keep exact, case-sensitive net names for matching. A pin name alone is not a connection."""
+    terminals = ("drain", "gate", "source", "bulk") if "drain" in device else ("d", "g", "s", "b")
+    nets = {n: 0 for k in terminals if (n := _identifier_text(device.get(k)))}
+    for field in ("pins", "connections", "nodes", "nets", "signals", "inputs", "outputs"):
+        for pin in _items(device.get(field)):
+            net = _identifier_text(pin.get("net", pin.get("name") if field != "pins" else None))
+            if not net:
+                continue
+            name = _identifier_text(pin.get("name")).upper()
+            direction = _identifier_text(pin.get("dir") or pin.get("direction")).upper()
+            if field == "outputs" or direction in ("OUT", "OUTPUT", "O"):
+                score = 2
+            elif field == "inputs" or direction in ("IN", "INPUT", "I"):
+                score = -2
+            elif name in ("OUT", "VOUT", "Y", "Q", "Z", "O"):
+                score = 1
+            elif name in ("IN", "VIN", "A", "B", "I", "INP", "INN", "EN", "FB"):
+                score = -1
+            else:
+                score = 0
+            nets[net] = max(score, nets.get(net, score))
+    return nets
+
+
+def _shared_flows(blocks, connections, layout):
+    # Reserve one edge per connected pair first, so a wide bus cannot hide another path.
+    first, extra = [], []
+    for i, a in enumerate(blocks):
+        left = connections[i]
+        for j in range(i + 1, len(blocks)):
+            b, right = blocks[j], connections[j]
+            shared = (n for n in left if n in right and not _global_net(n))
+            for index, net in enumerate(islice(shared, 96)):
+                start, end = (b, a) if right[net] > left[net] else (a, b)
+                role = _role(net)
+                kind = "sense" if role == "error" else _FLOW_ROLES[role][0] if role != "other" else start["group"]
+                label = net[:72] + ("（待核）" if layout else "")
+                (extra if index else first).append({"from": start["id"], "to": end["id"], "label": label, "kind": kind})
+    return (first + extra)[:96]
+
+
+def topology_from_drawing(drawing, binding=None, project_name=""):
+    """Read top-level connectivity only. Never infer physical contact from proximity."""
+    _need(isinstance(drawing, dict), "请提供原理图或版图。")
+    geometry = drawing.get("geometry") or drawing
+    _need(isinstance(geometry, dict), "图纸几何格式有误。")
+    sch = geometry.get("schematic")
+    if isinstance(sch, dict) and geometry.get("layout") and not any(sch.get(k) for k in (
+            "instances", "terminals", "shapes", "nets", "devices", "pins", "blocks", "subckts")):
+        sch = None
+    layout = not sch and bool(geometry.get("layout"))
+    view = sch or geometry.get("layout") or geometry
+    _need(isinstance(view, dict), "图纸视图格式有误。")
+    pins, names = {}, {}
+    for term in _items(view.get("terminals") or view.get("pins")):
+        name = _identifier_text(term.get("name") or term.get("net"))
+        direction = _identifier_text(term.get("dir") or term.get("direction"))
+        if name and len(pins) < 64:
+            pins[name] = _interface(name, direction, layout)
+    groups, primitive, aliases = {}, {}, {}
+    for field in ("subckts", "blocks", "instances", "devices", "regions"):
+        for device in _items(view.get(field)):
+            inst = _identifier_text(device.get("name") or device.get("id"))
+            master = _identifier_text(device.get("master") or device.get("cell") or device.get("model")
+                                      or device.get("subckt"))
+            # Virtuoso master strings have the form library/cell/view.
+            parts = master.split("/")
+            cell = parts[1] if len(parts) in (2, 3) else master
+            name = cell or inst
+            if not name or re.fullmatch(r"CIN|COUT|RLOAD|RPU|EXT_L", inst, re.I):
+                continue
+            nets = _device_nets(device)
+            small = (field in ("instances", "devices") and not inst.upper().startswith("X")
+                     and (_PRIMITIVE.match(cell) or (not cell and re.match(r"[MQRCD](?:[NP]?\d|_|$)", inst, re.I))))
+            role = _role(inst if small else name + " " + inst)
+            if small:
+                role = next((k for net in nets if not _global_net(net) and (k := _role(net)) != "other"), role)
+                prefix = inst[:1].upper() if role == "other" else ""
+                group = primitive.setdefault((role, prefix), dict(
+                    name=_FLOW_ROLES[role][1] + (f" · {prefix}" if prefix else ""),
+                    role=role, count=0, nets={}))
+            else:
+                key = inst or name
+                if key not in groups and len(groups) >= 12:
+                    continue
+                group = groups.setdefault(key, dict(name=name, role=role, count=0, instance=inst, nets={}))
+            group["count"] += 1
+            group["nets"].update(nets)
+            for alias in (inst, _identifier_text(device.get("id"))):
+                if alias:
+                    aliases[alias] = group
+
+    for field in ("nets", "signals", "flows", "shapes"):
+        for row in _items(view.get(field)):
+            net = _identifier_text(row.get("net") or row.get("signal") or row.get("label")
+                                   or (row.get("name") if field != "shapes" else None))
+            if not net:
+                continue
+            names[net] = None
+            if field == "shapes":
+                if layout and row.get("purpose") == "pin" and len(pins) < 64:
+                    pins.setdefault(net, _interface(net, provisional=True))
+                region = _identifier_text(row.get("region"))
+                if region and (region in groups or len(groups) < 12):
+                    group = groups.setdefault(region, dict(name=region, role=_role(region), count=0, nets={}))
+                    group["nets"][net] = 0
+                continue
+            for key, score in (("from", 2), ("to", -2), ("connections", 0), ("nodes", 0), ("nets", 0)):
+                endpoints = row.get(key, [])
+                for endpoint in endpoints if isinstance(endpoints, list) else [endpoints]:
+                    if isinstance(endpoint, dict):
+                        endpoint = endpoint.get("instance") or endpoint.get("device") or endpoint.get("name")
+                    owner = re.split(r"[.:/]", _identifier_text(endpoint))[0]
+                    if owner in aliases:
+                        aliases[owner]["nets"][net] = score
+
+    selected = [*groups.values(), *primitive.values()]
+    if not pins and layout:
+        for net in islice(names, 64):
+            pins[net] = _interface(net, provisional=True)
+    if not selected:
+        for net in names or pins:
+            role = "power" if _global_net(net) else _role(net)
+            region = groups.setdefault(role, dict(name=_FLOW_ROLES[role][1] + " · 候选网组",
+                                                   role=role, count=0, nets={}))
+            region["nets"][net] = 0
+        selected = list(groups.values())
+    _need(selected, "图纸中未发现具名实例、接口或网络，请补充连接信息。")
+    blocks, connections = [], []
+    selected = selected[:12]
+    labels = [item["name"] for item in selected]
+    for i, item in enumerate(selected):
+        group, purpose, _ = _FLOW_ROLES[item["role"]]
+        nets = item["nets"]
+        summary = item.get("instance") or (f'{item["count"]} 个器件' if item["count"] else "依据网名归类")
+        signals = [n[:40] for n in sorted(nets, key=lambda n: bool(_global_net(n)))[:24]]
+        name = item["name"]
+        if labels.count(name) > 1 and item.get("instance"):
+            name = item["instance"] + " · " + name
+        desc = purpose if summary == name else f"{summary[:140]} · {purpose}"
+        blocks.append(dict(id=f"m{i + 1}", name=name[:80], group=group, summary=desc + "，待核", signals=signals))
+        connections.append(nets)
+    flows = _shared_flows(blocks, connections, layout)
+    note = ("按版图顶层网名和区域归纳。接口、连通性与方向均待核，需以提取网表和 LVS 结果复核。" if layout else
+            "按原理图顶层实例及同名信号网归纳。箭头参考引脚方向与名称，未标方向时按列举顺序展示，实际驱动关系待核。")
+    note += " 共地与全局电源不作为信号连线，最多列出 12 个模块和 96 条连接。"
+    if len(blocks) == 1:
+        blocks.append(dict(id="boundary", name="片内接口边界（待核）", group="control",
+                           summary="待补上下游模块与端口定义", signals=[]))
+        flows.append({"from": "m1", "to": "boundary", "label": "接口待核", "kind": "control"})
+        note += " 仅有一个分组，边界连线是待补提示。"
+    return _flow_result("版图" if layout else "原理图", binding, project_name, list(pins.values()), blocks, flows, note)
+
+
+def topology_from_modules(scanned_modules, brief, binding=None, project_name="", specs=()):
+    """Build a review hypothesis without transmitting the scan, paths or document content."""
+    names, arrows = {}, []
+    text = public_text(brief, binding)
+    spec = " ".join(str(c.get(k, ""))[:1200] for c in islice(specs, 48) for k in ("title", "body"))
+    evidence = text + " " + spec
+    pin_pattern = r"(?<![A-Z0-9_])(?:VIN|EN|CLK|SW|LX|VOUT|FB|PG|PGND|GND|VSS|VDD)(?![A-Z0-9_])"
+    pins = list(dict.fromkeys(re.findall(pin_pattern, evidence.upper())))
+
+    def add(value):
+        name = _identifier_text(value)
+        if not name or re.search(r"^(?:TB(?:_|$)|TESTBENCH|CIN$|COUT$|RLOAD$|RPU$|EXT_L$)", name, re.I):
+            return ""
+        key = name.casefold()
+        if key not in names and len(names) < 12:
+            names[key] = name
+        return key if key in names else ""
+
+    # A label in "EA --COMP--> PWM" is a net, never another scanned module.
+    prose = []
+    for line in re.split(r"[\n;,；，。]", text):
+        chain = re.split(r"-+>|=>|→|⇒", line.strip())
+        if len(chain) < 2:
+            prose.append(line)
+            continue
+        previous, label = "", ""
+        for part in chain:
+            head, *tail = re.split(r"-+", part.strip(), maxsplit=1)
+            endpoint, *annotation = re.split(r"[:：\(（]", head, maxsplit=1) if previous else [head]
+            tokens = re.findall(r"[\w.$]+", endpoint)
+            current = add(tokens[-1 if not previous else 0]) if tokens else ""
+            if previous and current and previous != current:
+                label = label or (annotation[0].rstrip(")）") if annotation else "")
+                arrows.append((previous, current, _identifier_text(label.strip(" []()（）"))))
+            previous, label = current, tail[0] if tail else ""
+
+    scanned = [_identifier_text(r.get("name")) for r in _items(scanned_modules)]
+    cell = _identifier_text((binding or {}).get("cell"))
+    if cell and (not scanned or _role(cell) != "other" or cell in scanned):
+        add(cell)
+    for name in sorted(scanned, key=lambda n: _role(n) == "other"):
+        add(name)
+    prose = " ".join(prose)
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9_.$]*", prose):
+        if _role(token) != "other" and token.upper() not in (*pins, "VREF", "VFB"):
+            add(token)
+    for role, (_, name, pattern) in _FLOW_ROLES.items():
+        if role != "other" and re.search(pattern, prose + " " + spec, re.I) and not any(
+                _role(n) == role for n in names.values()):
+            add(name)
+    if not names:
+        add("目标模块")
+    if len(names) == 1:
+        add("上下游接口（待核）" if "上下游接口（待核）" not in names else "目标模块")
+    blocks, flows, roles = {}, [], {}
+    for i, (key, name) in enumerate(names.items()):
+        role = _role(name)
+        group, purpose, _ = _FLOW_ROLES[role]
+        blocks[key] = dict(id=f"m{i + 1}", name=name[:80], group=group, summary=purpose + "，职责与接口待核", signals=[])
+        roles.setdefault(role, key)
+
+    def link(src, dst, signal):
+        if src == dst or src not in blocks or dst not in blocks or len(flows) >= 96:
+            return
+        a, b = blocks[src], blocks[dst]
+        signal = signal[:40] or "接口"
+        kind = "sense" if re.search("反馈|FB|采样", signal, re.I) else a["group"]
+        edge = {"from": a["id"], "to": b["id"], "label": signal + "（待核）", "kind": kind}
+        if edge not in flows:
+            flows.append(edge)
+            for block in (a, b):
+                if signal not in block["signals"] and len(block["signals"]) < 24:
+                    block["signals"].append(signal)
+
+    for a, b, signal in arrows:
+        link(a, b, signal or _ROLE_LINKS[_role(names[a])][1])
+    explicit = {a for a, _, _ in arrows}
+    for key, name in names.items():
+        if key in explicit:
+            continue
+        targets, signal = _ROLE_LINKS[_role(name)]
+        target = next((roles[t] for t in targets if t in roles), None)
+        if target:
+            link(key, target, signal)
+    for key, block in blocks.items():
+        if not block["signals"]:
+            link(key, next(k for k in names if k != key), "接口")
+    note = "依据模块名称、文字描述与现行规格推断。所有模块职责、端口、连线与方向均待核，请对照同版原理图与网表逐项确认。"
+    return _flow_result("局部模块", binding, project_name, [_interface(n, provisional=True) for n in pins],
+                        list(blocks.values()), flows, note)

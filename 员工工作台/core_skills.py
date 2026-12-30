@@ -1,6 +1,7 @@
 """Local, global-to-projects skill documents. Never execute or extract a package."""
 
 import base64
+from contextlib import contextmanager, ExitStack
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -17,6 +18,7 @@ import uuid
 from zipfile import BadZipFile, ZipFile, ZIP_STORED, ZIP_DEFLATED
 import zlib
 
+import core_export
 import core_jobs
 from core_store import Conflict, _dump, _need, _text
 from core_sysread import _CREDENTIAL, _QUOTED, _checked, normalized_for_scan
@@ -97,16 +99,17 @@ def _document(fields, markdown=None):
     return dict(name=name, description=description, roles=roles, body=body, markdown=markdown)
 
 
-def _parse(markdown):
+def _parse(markdown, *, fallback_name=None):
     """The supported frontmatter subset is strings and one block/flow list of role names."""
     markdown = _text(markdown, MAX_MARKDOWN, "技能文档", required=True, keep=True)
     _need(len(markdown.encode("utf-8")) <= MAX_BYTES, "技能文件不能超过 2 MiB。")
     markdown = markdown.removeprefix("\ufeff")
     text = markdown.replace("\r\n", "\n").replace("\r", "\n")
-    head = re.match(r"---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", text, re.S)
-    _need(head, "SKILL.md 须以 --- 包围的 name 和 description 开头。")
+    head = re.match(r"---[ \t]*\n(?:(.*?)\n)?---[ \t]*(?:\n|$)", text, re.S)
+    _need(head or fallback_name is not None, "SKILL.md 须以 --- 包围的 name 和 description 开头。")
+    header = (head[1] or "") if head else ""
     fields = {}
-    for field in re.finditer(r"^(name|description|roles):[ \t]*(.*)((?:\n(?:[ \t#-].*)?)*)", head[1], re.M):
+    for field in re.finditer(r"^(name|description|roles):[ \t]*(.*)((?:\n(?:[ \t#-].*)?)*)", header, re.M):
         key, raw, block = field.groups()
         _need(key not in fields, "技能字段不能重复。")
         lines = [s.strip() for s in block.splitlines() if s.strip() and not s.strip().startswith("#")]
@@ -126,8 +129,25 @@ def _parse(markdown):
             fields[key] = ("\n" if raw.startswith("|") else " ").join(lines)
         else:
             fields[key] = " ".join([_scalar(raw), *lines]).strip()
-    fields["body"] = text[head.end():]
+    body = fields["body"] = text[head.end():] if head else text
+    if fallback_name is not None and not (fields.get("name") and fields.get("description")):
+        heading = re.search(r"^[ \t]{0,3}#[ \t]+(.+)", body, re.M)
+        title = heading[1].strip().rstrip("#").strip() if heading else ""
+        if not fields.get("name"):
+            choices = (fallback_name.strip()[:64], title[:64])
+            fields["name"] = next((s for s in choices if re.search(r"[^\W_]", s)), "external-skill")
+        if not fields.get("description"):
+            paragraph = re.split(r"\n\s*\n", body.strip(), maxsplit=1)[0]
+            fields["description"] = (title or " ".join(paragraph.split()).lstrip("# ") or fields["name"])[:240]
+        return _document(fields)
     return _document(fields, markdown)
+
+
+def parse_external_skill(markdown, fallback_name=""):
+    """Only folder imports may fill absent metadata. Keep strict validation for supplied fields."""
+    _need(type(fallback_name) is str, "技能目录名无效。")
+    doc = _parse(markdown, fallback_name=fallback_name)
+    return doc, doc["markdown"] != markdown.removeprefix("\ufeff")
 
 
 def _part(value):
@@ -144,10 +164,31 @@ def _reference(path):
 
 
 def _references(files):
+    _need(type(files) is dict and all(type(k) is str and type(v) is str for k, v in files.items()), _BAD_PACKAGE)
     _need(len(files) <= MAX_REFS and len({k.casefold() for k in files}) == len(files),
           "技能最多允许 16 个不重名的参考文件。")
     _need(sum(len(v) for v in files.values()) <= MAX_REF_CHARS, "技能参考文件合计不能超过 64000 字。")
     return {_reference(k): _text(v, MAX_REF_CHARS, "技能参考文件", keep=True) for k, v in sorted(files.items())}
+
+
+def _folder_references(entries):
+    refs, chars, omitted = {}, 0, 0
+    for path, data in entries:
+        name = path.rsplit("/", 1)[-1]
+        if name.startswith(".") or not name.lower().endswith((".md", ".txt", ".json")):
+            continue
+        key = _reference("references/" + name)
+        _need(key not in refs, "技能参考文件重名。")
+        if len(refs) == MAX_REFS or len(data) > MAX_REF_CHARS * 4 + 3:
+            omitted += 1
+            continue
+        text = data.decode("utf-8-sig")
+        if chars + len(text) > MAX_REF_CHARS:
+            omitted += 1
+            continue
+        refs[key] = text
+        chars += len(text)
+    return refs, omitted
 
 
 def _upload(data):
@@ -317,6 +358,78 @@ class SkillLibrary:
         scan = normalized_for_scan(combined)
         _need(not (_CREDENTIAL.search(scan) or _QUOTED.search(scan)), "技能包含疑似密钥或访问凭据，请先脱敏。")
 
+    def _external_bundle(self, markdown, references, fallback_name=""):
+        doc, synthesized = parse_external_skill(markdown, fallback_name)
+        _need(_slug(doc["name"]) != "pmic-workbench", "已跳过工作台自身技能。")
+        refs = _references(references)
+        self._protect(doc, refs)
+        if synthesized:
+            # Partial frontmatter may contain fields discarded by normalization.
+            self._protect(dict(doc, markdown=markdown), {})
+        _need(not core_export._private_material([markdown, doc, list(refs), refs]),
+              "技能含私有路径或敏感资料，请先脱敏。")
+        return doc, refs, synthesized
+
+    def inspect_skill_entries(self, raw_entries, *, root_name=""):
+        """Reserve bundle paths before decoding so rejected bundles never become knowledge cards."""
+        entries = list(raw_entries)
+        roots = {}
+        for path, data in entries:
+            root, _, name = path.rpartition("/")
+            if name.casefold() == "skill.md":
+                roots.setdefault(root.casefold(), []).append((path, data))
+        claimed = set()
+        by_root = {}
+        for path, data in entries:
+            parts = path.split("/")
+            for i, part in enumerate(parts[:-1]):
+                if part.casefold() == "references":
+                    root = "/".join(parts[:i]).casefold()
+                    if root in roots:
+                        claimed.add(path)
+                        if i == len(parts) - 2:
+                            by_root.setdefault(root, []).append((path, data))
+                        break
+
+        installed = {_slug(s["name"]): s for s in self.summaries()}
+        skills, skipped = [], []
+        for key, docs in roots.items():
+            path, data = docs[0]
+            if path in claimed:
+                continue
+            claimed.update(p for p, _ in docs)
+            root = path.rpartition("/")[0]
+            label = "SKILL.md"
+            try:
+                _text(path, 1024, "技能相对路径", required=True)
+                for part in path.split("/"):
+                    _part(part)
+                    _need(not part.startswith("."), "已跳过隐藏目录。")
+                self.protect(path)
+                _need(not core_export._private_material(path)
+                      and not _CREDENTIAL.search(normalized_for_scan(path)), "技能路径含敏感信息。")
+                label = path
+                _need(path.count("/") <= 5 and len(docs) == 1, "技能目录过深或 SKILL.md 重名。")
+                _need(len(data) <= MAX_BYTES, "技能文件不能超过 2 MiB。")
+                refs, omitted = _folder_references(by_root.get(key, []))
+                fallback = root.rsplit("/", 1)[-1] or root_name
+                doc, refs, synthesized = self._external_bundle(data.decode("utf-8-sig"), refs, fallback)
+            except UnicodeError:
+                skipped.append(dict(file=label, reason="技能和参考文件须使用 UTF-8。"))
+                continue
+            except ValueError as exc:
+                skipped.append(dict(file=label, reason=str(exc)))
+                continue
+            if omitted:
+                skipped.append(dict(file=path, reason=f"已略过 {omitted} 个超出数量或字数上限的参考文件。"))
+            existing = installed.get(_slug(doc["name"]), {})
+            skills.append(dict(bundleId=core_jobs.fingerprint([path, doc["markdown"], refs]), relativeRoot=root,
+                               name=doc["name"], description=doc["description"], roles=doc["roles"],
+                               chars=len(doc["body"]), refFiles=list(refs), markdown=doc["markdown"],
+                               references=refs, existingId=existing.get("id", ""), existingRev=existing.get("rev", 0),
+                               synthesizedMeta=synthesized))
+        return skills, claimed, skipped
+
     def discover(self):
         installed = {_slug(s["name"]): s["id"] for s in self.summaries()}
         items = []
@@ -365,51 +478,110 @@ class SkillLibrary:
             doc = _document({**doc, **edits})
         self._protect(doc, refs)
         enabled = d.get("enabled", previous.get("enabled", True))
+        return self._record(index, previous, doc, refs, enabled, origin)
+
+    @staticmethod
+    def _record(index, previous, doc, refs, enabled, origin):
         _need(type(enabled) is bool, "技能启用状态必须是布尔值。")
         skill = dict(id=previous.get("id") or "S-" + uuid.uuid4().hex, name=doc["name"],
                      description=doc["description"], roles=doc["roles"], chars=len(doc["body"]),
                      refFiles=list(refs), enabled=enabled, origin=origin, rev=previous.get("rev", 0) + 1,
                      updatedAt=int(time.time() * 1000))
-        return skill, {"SKILL.md": doc["markdown"], **refs}
+        sid = skill["id"]
+        index["skills"][sid] = skill
+        index["digests"][sid] = core_jobs.fingerprint([skill, doc["markdown"], refs])
+        return skill, (sid, {"SKILL.md": doc["markdown"], **refs}, bool(previous))
 
-    def _commit(self, index, sid, files, replace):
-        # Stage an entire directory to avoid mixing revisions across a multi-file update.
+    @contextmanager
+    def _commit(self, index, updates, *, restore_registry=False):
+        # Stage all directories before swapping any of them, then publish a single index.
         for path in (*reversed(self.root.parents), self.root):
             try:
                 _checked(path)
             except FileNotFoundError:
                 path.mkdir(mode=0o700)
                 _checked(path)
-        folder = self.root / sid
         with TemporaryDirectory(dir=self.root, prefix=".stage-") as tmp:
             stage = Path(tmp)
-            new = stage / "new"
-            for name, content in files.items():
-                target = new / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content.encode("utf-8"))
+            for sid, files, _ in updates:
+                for name, content in files.items():
+                    target = stage / sid / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(content.encode("utf-8"))
             payload = _dump(index).encode("utf-8")
             _need(len(payload) <= MAX_INDEX, "技能库索引过大。")
             (stage / "registry").write_bytes(payload)
-            if replace:
-                _checked(folder)
-                # A blocked rollback must survive automatic cleanup of the staging area.
-                backup = self.root / f".backup-{sid}-{uuid.uuid4().hex[:8]}"
-                _retry_move(folder.rename, backup)
-            moved = False
-            try:
-                if files:
-                    _retry_move(new.rename, folder)
-                    moved = True
+            prior = stage / "prior"
+            if restore_registry and self.registry.exists():
+                prior.write_bytes(_read(self.registry, MAX_INDEX).encode("utf-8"))
+            backups = []
+            with ExitStack() as undo:
+                for sid, files, replace in updates:
+                    folder, new = self.root / sid, stage / sid
+                    if replace:
+                        _checked(folder)
+                        # A blocked rollback must survive automatic cleanup of the staging area.
+                        backup = self.root / f".backup-{sid}-{uuid.uuid4().hex[:8]}"
+                        _retry_move(folder.rename, backup)
+                        backups.append(backup)
+                        undo.callback(_retry_move, backup.rename, folder)
+                    if files:
+                        _retry_move(new.rename, folder)
+                        undo.callback(_retry_move, folder.rename, new)
                 _retry_move((stage / "registry").replace, self.registry)
-            except BaseException:
-                if moved:
-                    _retry_move(folder.rename, new)
-                if replace:
-                    _retry_move(backup.rename, folder)
-                raise
-            if replace:
+                if restore_registry:
+                    if prior.exists():
+                        undo.callback(_retry_move, prior.replace, self.registry)
+                    else:
+                        undo.callback(Path.unlink, self.registry)
+                yield
+                undo.pop_all()
+            for backup in backups:
                 shutil.rmtree(backup, ignore_errors=True)
+
+    def import_bundles(self, items, *, enabled=True, request_id=None, rollback=None):
+        """Pass an outer ExitStack to hold the lock and backups until the card transaction commits."""
+        _need(type(items) is list and 0 < len(items) <= 120 and all(type(d) is dict for d in items),
+              "请选择 1 至 120 个技能包。")
+        _need(type(enabled) is bool, "技能启用状态必须是布尔值。")
+        with ExitStack() as local:
+            stack = local if rollback is None else rollback
+            stack.enter_context(_LOCK)
+            index = self._index()
+            if request_id is not None:
+                req = _text(request_id, 128, "请求编号", required=True)
+                key = sha256(req.encode()).hexdigest()
+                signature = core_jobs.fingerprint(["importExternalLibrary", enabled, items])
+                if key in index["requests"]:
+                    digest, ids, revs = index["requests"][key]
+                    if digest != signature:
+                        raise Conflict("同一请求编号不可用于不同操作。")
+                    return [self._summary(index, sid, rev) for sid, rev in zip(ids, revs)]
+            installed = {_slug(s["name"]): s for s in index["skills"].values()}
+            saved, updates, seen = [], [], set()
+            for item in items:
+                doc, refs, _ = self._external_bundle(item.get("markdown"), item.get("references", {}))
+                slug = _slug(doc["name"])
+                _need(slug not in seen, "同批技能重名，请只选择其中一个。")
+                seen.add(slug)
+                previous = installed.get(slug, {})
+                expected = item.get("expectedRev", item.get("existingRev"))
+                if "existingId" in item and item["existingId"] != previous.get("id", ""):
+                    raise Conflict(_CHANGED)
+                if previous:
+                    if expected is None:
+                        raise Conflict(_CHANGED)
+                    _check_revision(previous, expected)
+                elif expected is not None and (type(expected) is not int or expected != 0):
+                    raise Conflict(_CHANGED)
+                skill, update = self._record(index, previous, doc, refs, enabled, "folder")
+                saved.append(skill)
+                updates.append(update)
+            index["stamp"] += 1
+            if request_id is not None:
+                index["requests"][key] = [signature, [s["id"] for s in saved], [s["rev"] for s in saved]]
+            stack.enter_context(self._commit(index, updates, restore_registry=rollback is not None))
+            return saved
 
     def mutate(self, action, d):
         _need(action in _FIELDS and set(d) <= _FIELDS[action] | {"action", "requestId"}, "技能操作字段无效。")
@@ -433,16 +605,12 @@ class SkillLibrary:
             if action == "deleteSkill":
                 sid = previous["id"]
                 del index["skills"][sid], index["digests"][sid]
-                files, replace, rev = {}, True, 0
+                update, rev = (sid, {}, True), 0
             else:
-                skill, files = self._prepare(index, action, d, previous)
+                skill, update = self._prepare(index, action, d, previous)
                 sid, rev = skill["id"], skill["rev"]
-                replace = sid in index["skills"]
-                index["skills"][sid] = skill
-                refs = {k: v for k, v in files.items() if k != "SKILL.md"}
-                index["digests"][sid] = core_jobs.fingerprint([skill, files["SKILL.md"], refs])
             index["stamp"] += 1
             if "requestId" in d:
                 index["requests"][key] = [signature, sid, rev]
-            self._commit(index, sid, files, replace)
-            return dict(skill=skill) if rev else dict(id=sid)
+            with self._commit(index, [update]):
+                return dict(skill=skill) if rev else dict(id=sid)

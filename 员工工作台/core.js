@@ -121,7 +121,8 @@
     'cleanupOrphans', 'answerChoice', 'operate', 'newFlow', 'distill', 'useCard', 'resume',
     'teamCoSync', 'teamPublish', 'teamCard', 'teamCommand', 'teamNew', 'teamAI', 'teamAdoptSketch',
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamTakeoverReq', 'teamTakeoverDecide',
-    ...(pmic ? ['relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox'] : []),
+    ...(pmic ? ['relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
+      'openSignalFlowModal', 'drawingToSignalFlow'] : []),
   ]);
   const btn = (action, label, key = '', css = '', extra = '') =>
     projectWriteActions.has(action) && projectReadOnly() ? '' :
@@ -484,7 +485,8 @@
     const timeout = ['planTask', 'analyzeKnowledge', 'ingestDocument', 'simplifyGoal', 'distillArchitectureCards',
       'stage', 'wave', 'stageSandbox', 'saveSandbox',
       'convertKnowledgeCard', 'updateLocalSource', 'previewProjectArchive', 'archiveAndDeleteProject'].includes(data?.action) ||
-      (pmic && ['batchAnalyzeKnowledge', 'askAssistant', 'scanCadenceProject', 'testCadenceEnv'].includes(data?.action)) ||
+      (pmic && ['batchAnalyzeKnowledge', 'askAssistant', 'scanCadenceProject', 'testCadenceEnv',
+        'inspectExternalLibrary', 'importExternalLibrary'].includes(data?.action)) ||
       data?.spec?.systemRoots?.length ? 120000 : 30000;
     const response = await fetch(url, {
       method: data ? 'POST' : 'GET',
@@ -1036,6 +1038,7 @@
         <div class="buttonbar">
           <label for="skillImport" class="doc-upload-btn" tabindex="0">📂 导入原生 SKILL.md / 技能包 (.md / .zip)</label>
           <input type="file" id="skillImport" accept=".md,.zip" hidden>
+          ${pmic ? btn('openExternalLibrary', '📁 选技能库文件夹批量识别', 'skills', 'secondary') : ''}
           ${btn('scanSkills', '🔍 扫描本机已装技能', '', 'secondary')}
           ${btn('newSkill', '＋ 新建原生技能', '', 'primary')}
         </div>
@@ -1141,6 +1144,216 @@
       delete form.dataset.busy;
       form.inert = false;
     }
+  }
+  function externalFileBatches(files, skipped) {
+    const MiB = 1024 * 1024, groups = new Map(), extensions = docTypes.split(',');
+    const relative = (file) => file.webkitRelativePath || file.name;
+    const normalized = (file) => relative(file).replaceAll('\\', '/').toLowerCase();
+    const manifests = new Set();
+    for (const file of files) {
+      const path = normalized(file);
+      if (/(^|\/)(skill\.md|archive_manifest\.json|knowledge\.json)$/.test(path)) manifests.add(path);
+    }
+    // A Skill and its references must be inspected together. The local endpoint
+    // accepts 12 MiB of JSON, so leave room for base64, paths and request fields.
+    for (const file of files) {
+      const relativePath = relative(file), path = normalized(file);
+      let reason = '';
+      if (/(^|\/)(\.git|node_modules|__pycache__|\.venv)\//.test(path)) reason = '忽略开发目录';
+      else if (!extensions.some((ext) => path.endsWith(ext))) reason = '不支持的格式';
+      else if (file.size > 2 * MiB) reason = '文件超过 2 MiB';
+      if (reason) {
+        skipped.push({ file: relativePath, reason });
+        continue;
+      }
+      // Archive exports include Markdown copies of the same cards. Keep those
+      // copies with the manifest so the parser can suppress duplicates.
+      const manifest = path.replace(/(^|\/)references\/[^/]+\.(md|txt|json)$/, '$1skill.md')
+        .replace(/(^|\/)(readme_知识存档总览|\d\d_[^/]+)\.md$/, '$1archive_manifest.json');
+      const knowledge = path.replace(/(^|\/)(从这里继续|版本与复验|00_项目架构与典型应用拓扑)\.md$/, '$1knowledge.json');
+      const group = manifests.has(manifest) ? manifest : manifests.has(knowledge) ? knowledge : path;
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push({ file, relativePath });
+    }
+    const batches = [];
+    let total = 0, count = 0, size = 0;
+    for (const group of groups.values()) {
+      const bytes = group.reduce((sum, item) => sum + item.file.size, 0);
+      const reason = count + group.length > 120 ? '超过 120 个文件' : total + bytes > 24 * MiB ? '总计超过 24 MiB' :
+        bytes > 8 * MiB ? '关联文件过大，请改用目录路径识别' : '';
+      if (reason) {
+        for (const item of group) skipped.push({ file: item.relativePath, reason });
+        continue;
+      }
+      if (!batches.length || size + bytes > 8 * MiB) {
+        batches.push([]);
+        size = 0;
+      }
+      batches.at(-1).push(...group);
+      size += bytes;
+      total += bytes;
+      count += group.length;
+    }
+    return batches;
+  }
+  function externalLibraryTarget(preferTarget) {
+    if (!project() || projectReadOnly()) return 'personal';
+    if (preferTarget === 'specs' || preferTarget === 'project_specs') return 'project_specs';
+    if (preferTarget === 'project_memory' || (preferTarget === 'memory' && libraryFilter === 'project')) return 'project_memory';
+    return 'personal';
+  }
+  function externalLibraryResults({ skills, cards, skipped }, preferTarget) {
+    const target = externalLibraryTarget(preferTarget), canWrite = project() && !projectReadOnly();
+    const destinations = [
+      ['personal', '本人跨项目知识库（本机所有项目通用 · 手动授权外发）'],
+      ['project_memory', '当前项目 · 模块经验库（待核草稿）'],
+      ['project_specs', '当前项目 · 目标与规格基线（待核草稿）'],
+    ];
+    const list = (name, items, preview) => `<div class="extlib-list">${items.map((item, i) => `
+      <label class="check"><input type="checkbox" name="${name}" value="${i}" checked>
+        <span>${preview(item)}</span></label>`).join('')}</div>`;
+    return `<div role="status" class="hint">已自动识别：${skills.length} 项 AI 技能包 · ${cards.length} 条工程知识草稿</div>
+      ${skipped.length ? `<details class="extlib-skipped"><summary>已跳过 ${skipped.length} 项</summary>
+        <ul>${skipped.slice(0, 120).map((s) => `<li>${h(s.file)} · ${h(s.reason)}</li>`).join('')}</ul>
+        ${skipped.length > 120 ? '仅列出前 120 项。' : ''}</details>` : ''}
+      ${skills.length ? `<section class="stack compact">
+        <div class="row"><h3>AI 技能包（SKILL.md）</h3>
+          <div class="checks">${check('allSkills', '全选技能', true)}${check('enableSkills', '导入后立即启用', true)}</div></div>
+        <small class="muted">同名技能会更新全局版本。启用后，适用岗位可将技能正文和参考文件发给所选模型，请先核对来源及授权。</small>
+        ${list('skill', skills, (s) => `<span class="cardline"><b>${h(s.name)}</b>
+          ${s.existingRev ? tag('更新已装 R' + s.existingRev, 'warn') : tag('新增技能', 'ok')}
+          ${s.synthesizedMeta ? tag('自动补齐头信息', 'info') : ''}
+          <small>${s.refFiles?.length || 0} 份参考文件 · ${h(s.relativeRoot)}</small></span>
+          <span>${h(s.description)}</span>`)}
+      </section>` : ''}
+      ${cards.length ? `<section class="stack compact">
+        <div class="row"><h3>工程知识与规格草稿</h3>${check('allCards', '全选知识条目', true)}</div>
+        <label class="form-group"><span>知识导入位置</span><select name="targetLibrary">
+          ${destinations.map(([id, label]) => `<option value="${id}" ${id === target ? 'selected' : ''}
+            ${!canWrite && id !== 'personal' ? 'disabled' : ''}>${label}</option>`).join('')}
+        </select></label>
+        ${list('card', cards, (c) => `<span class="cardline">${tag(kinds[c.kind] || c.kind, 'info')}
+          <b>${h(c.title)}</b><small>· ${h(c.originFile)}</small></span>
+          <span class="extlib-preview">${h(c.body)}</span>`)}
+      </section>` : ''}`;
+  }
+  function openExternalLibraryModal({ preferTarget = '', targetLibrary = '' } = {}) {
+    if (!pmic || ingestingOrCreating() || ($('panel').open && !discardPanel())) return;
+    rememberTask();
+    let preview;
+    const form = modal('📁 导入外部知识库 / Skill 技能库', `
+      <div class="skill-intro" id="extLibSources">
+        <label for="extLibFolderPicker" class="doc-upload-btn" tabindex="0">📁 选择本机文件夹（自动识别知识文档与 SKILL.md）</label>
+        <input id="extLibFolderPicker" type="file" webkitdirectory directory multiple hidden>
+        <div class="extlib-path-row"><input type="text" name="folderPath" maxlength="520" aria-label="本机文件夹路径"
+          placeholder="或直接粘贴本机文件夹路径，如 D:/PMIC_Knowledge 或 D:/AI_Skills">
+          <button type="button" class="secondary" data-do="scanExternalFolderPath">识别该目录</button></div>
+        <small class="muted">仅在本机识别，勾选后再导入。支持 MD、TXT、JSON、CSV、XLSX、PDF、DOCX，单个文件 ≤ 2 MiB，最多 120 个文件、共 24 MiB。</small>
+      </div>
+      <div class="stack" id="extLibResults"></div>
+      <small id="extLibSelection" role="status"></small>`,
+    '一键导入所选内容', async (fd, f) => {
+      if (!preview) throw Error('请先选择文件夹或识别目录。');
+      const skills = fd.getAll('skill').map((i) => preview.skills[i]);
+      const cards = fd.getAll('card').map((i) => preview.cards[i]);
+      if (!skills.length && !cards.length) throw Error('请至少勾选一项。');
+      const targetLibrary = cards.length ? fd.get('targetLibrary') : 'personal';
+      if (targetLibrary !== 'personal' && (!project() || projectReadOnly())) throw Error(readOnlyHint);
+      const current = guardUI();
+      const payload = { action: 'importExternalLibrary', requestId: (f.dataset.rid ||= uid()),
+        projectId: project() || '', targetLibrary, enableSkills: fd.has('enableSkills'), skills, cards };
+      if (new Blob([JSON.stringify(payload)]).size > 12 * 1024 * 1024)
+        throw Error('所选内容超过本机单次请求上限，请分批勾选导入。');
+      const result = await post(payload);
+      if (!current()) return;
+      const synced = await refresh(project(), true, true);
+      if (!current()) return;
+      const message = `已导入 ${result.importedSkillCount} 项技能、${result.importedCardCount} 条待核知识卡` +
+        (synced ? '' : '，请刷新核对');
+      close();
+      if (preferTarget === 'skills' && !cards.length) openSkillLibrary(message);
+      toast(message);
+    }, true);
+    const picker = $('extLibFolderPicker'), path = form.elements.folderPath, sources = $('extLibSources');
+    const results = $('extLibResults'), submit = $('confirmAction'), selection = $('extLibSelection');
+    function resetPreview() {
+      preview = null;
+      submit.disabled = true;
+      results.replaceChildren();
+      selection.textContent = $('panelError').textContent = '';
+      delete form.dataset.rid;
+    }
+    function syncSelection(changed) {
+      delete form.dataset.rid;
+      const count = (master, name) => {
+        if (!master) return 0;
+        const items = results.querySelectorAll(`[name="${name}"]`);
+        if (changed === master) for (const item of items) item.checked = master.checked;
+        const n = [...items].filter((el) => el.checked).length;
+        master.indeterminate = n > 0 && n < items.length;
+        master.checked = n === items.length;
+        return n;
+      };
+      const skills = count(form.elements.allSkills, 'skill'), cards = count(form.elements.allCards, 'card');
+      const over = skills > 120 || cards > 120;
+      submit.disabled = over || !(skills || cards);
+      selection.textContent = `已选 ${skills} 项技能、${cards} 条知识草稿${over ? ' · 每次最多导入 120 项技能和 120 条知识草稿' : ''}`;
+    }
+    async function inspectFolder(files) {
+      if (sources.inert || form.dataset.busy || !boundToProject(form)) return;
+      resetPreview();
+      const folderPath = path.value.trim();
+      if (!files && !folderPath) return tell('请填写本机文件夹路径。');
+      const current = guardUI(), found = { skills: [], cards: [], skipped: [] };
+      sources.inert = true;
+      selection.textContent = '正在本机识别文件夹…';
+      try {
+        const batches = files ? externalFileBatches(files, found.skipped) : [null];
+        for (const batch of batches) {
+          const entries = [];
+          if (batch) {
+            for (const { file, relativePath } of batch) {
+              if (!current()) return;
+              entries.push({ relativePath, contentBase64: await readFileBase64(file) });
+            }
+          }
+          if (!current()) return;
+          const data = await post({ action: 'inspectExternalLibrary', projectId: project() || '',
+            ...(batch ? { entries } : { folderPath }) });
+          if (!current()) return;
+          found.skills.push(...data.skills);
+          found.cards.push(...data.cards);
+          found.skipped.push(...data.skipped);
+        }
+        results.innerHTML = externalLibraryResults(found, targetLibrary || preferTarget);
+        preview = found;
+        syncSelection();
+      } catch (e) {
+        if (current()) {
+          selection.textContent = '';
+          tell(e.message || '文件夹识别失败，请检查文件后重试。');
+        }
+      } finally {
+        sources.inert = false;
+      }
+    }
+    resetPreview();
+    form.inspectFolder = inspectFolder;
+    picker.onchange = () => {
+      const files = [...picker.files];
+      picker.value = '';
+      if (!files.length) return;
+      path.value = '';
+      return inspectFolder(files);
+    };
+    path.oninput = resetPreview;
+    path.onkeydown = (event) => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      inspectFolder();
+    };
+    results.onchange = (event) => syncSelection(event.target);
+    return form;
   }
   function coreRouteGroups(initialSnapshot) {
     const groups = [
@@ -2183,7 +2396,7 @@
         <output aria-live="polite">适配宽度</output></div>`;
   }
   function zoomArch(button, action) {
-    const wrap = button.closest('.arch-schematic, .archive-architecture')?.querySelector('.arch-diagram-wrap');
+    const wrap = button.closest('.arch-schematic, .archive-architecture, .cockpit-signal-flow')?.querySelector('.arch-diagram-wrap');
     if (!wrap) return;
     const svg = wrap.querySelector('svg'), width = svg.viewBox.baseVal.width;
     const fit = action === 'fit', before = svg.getBoundingClientRect();
@@ -2280,7 +2493,7 @@
       archive: state.archiveStats?.archiveCount || 0,
     };
     $('nav').innerHTML = Object.entries(names).filter(([id]) => !pmic || id !== 'team' || !!state.collab?.enabled).map(([id, label]) =>
-      `<button type="button" data-do="nav" data-key="${id}" ${id === page ? 'aria-current="page"' : ''}>
+      `<button type="button" data-do="nav" data-key="${id}" ${pmic && id === 'arch' ? 'title="项目架构 · 芯片模块与信号流框图"' : ''} ${id === page ? 'aria-current="page"' : ''}>
       ${icon(id)}${label}${counts[id] || (pmic && ['specs', 'flow', 'memory'].includes(id)) ? '<span class="sideCount">' + counts[id] + '</span>' : ''}</button>`,
     ).join('');
     if (pmic) {
@@ -2663,6 +2876,7 @@
   function importDocCards() {
     const form = modal(pmic ? '从规格书 / Datasheet 提炼规格与硬边界' : '从文档导入待核指标',
       docUpload('cards', pmic ? '上传 Datasheet / 规格书（PDF / Word / XLSX / CSV / MD）' : '上传 Word / PDF / XLSX / CSV / MD / TXT / JSON 文档') +
+      (pmic ? '<div class="buttonbar">' + btn('openExternalLibrary', '📁 选整个资料文件夹批量识别…', 'specs', 'secondary mini') + '</div>' : '') +
       note(pmic ? '核对原文页码、单位和工况后再勾选。勾选项将作为本项目待核规格与硬边界基线保存。' : '核对文档来源、单位和工况后再勾选。导入的卡片仅作待核草稿。') + docPreview,
       pmic ? '存入本项目规格与边界基线' : '导入为待核知识卡', async (fd, f) => {
         await savePickedCards(fd, f, project());
@@ -2883,7 +3097,10 @@
     const archiveEntry = (state.archiveStats?.archiveCount || 0) > 0
       ? `<section class="archive-entry"><strong>${icon('archive')} 已结项知识可随时查阅</strong>
         ${btn('nav', '打开本机知识存档 · ' + state.archiveStats.archiveCount + ' 个已结项项目', 'archive', 'secondary')}</section>` : '';
-    return `<div class="intro">${archiveEntry}<section class="welcome panel"><div class="kicker">AW　/　${pmic ? 'PMIC辅助工作台' : '研发核心工作区'}</div><h1>从一条设计判断开始</h1><p class="introline">随时记下你的想法。让技术与研发岗位沿着同一套依据工作，交付时看图、核参数、留意见。</p>${pmic ? btn('openCutIn', '⚡ 已有项目局部切入（直连 Cadence 库 · 跳过立项架构）', 'new', 'secondary pa-cut-in') : ''}<form id="firstProject">${newProjectForm()}<button class="primary" type="submit">建立项目　→</button></form><p class="subtext">${creationNotice}</p></section>
+    const shortcuts = pmic ? `<div class="buttonbar welcome-shortcuts">
+      ${btn('openCutIn', '⚡ 已有项目局部切入（直连 Cadence 库 · 跳过立项架构）', 'new', 'secondary pa-cut-in')}
+      ${btn('openExternalLibrary', '📁 导入已有知识库 / Skill 技能库', '', 'secondary')}</div>` : '';
+    return `<div class="intro">${archiveEntry}<section class="welcome panel"><div class="kicker">AW　/　${pmic ? 'PMIC辅助工作台' : '研发核心工作区'}</div><h1>从一条设计判断开始</h1><p class="introline">随时记下你的想法。让技术与研发岗位沿着同一套依据工作，交付时看图、核参数、留意见。</p>${shortcuts}<form id="firstProject">${newProjectForm()}<button class="primary" type="submit">建立项目　→</button></form><p class="subtext">${creationNotice}</p></section>
  <section class="panel stack">${pmic ? `<div class="pmic-welcome-steps">
    <div class="panel-head"><h2>芯片研发 4 步闭环</h2></div>
    <div class="workflow-row"><b>① 规格与架构定界</b><p>从规格书提取硬边界，核对输入范围、负载工况和模块接口。</p></div>
@@ -3647,12 +3864,15 @@
   }
   // Older state snapshots only include architecture metadata. Keep one in-flight
   // request per latest revision, and never let a late reply replace a newer map.
-  let cockpitArchCache;
+  let cockpitArchCache, cockpitSignalFlowOpen = false;
   function cockpitArchitecture() {
     const a = state.architectures?.[0];
     if (!a) return null;
-    if (Array.isArray(a.blocks))
-      return { ...a, topology: cleanArchTopology({ blocks: a.blocks, flows: a.flows || [] }) };
+    // The projected map usually omits pins and application. Fetch these only on expansion.
+    const projected = Array.isArray(a.blocks) || Array.isArray(a.pins) || a.topology
+      ? cleanArchTopology(a.topology || a) : null;
+    if (projected && (!cockpitSignalFlowOpen || a.topology || Array.isArray(a.pins)))
+      return { ...a, topology: projected };
     const key = project() + ':' + a.rev;
     if (cockpitArchCache?.key !== key) {
       const entry = cockpitArchCache = { key, loading: true };
@@ -3664,9 +3884,13 @@
         entry.loading = false;
         const latest = state.architectures?.[0];
         if (!stopped && cockpitArchCache === entry && page === 'home' && $('moduleCoverageMap') &&
-            latest?.rev === a.rev && !Array.isArray(latest.blocks)) renderCockpit();
+            latest?.rev === a.rev && (!projected || cockpitSignalFlowOpen)) renderCockpit();
       });
     }
+    // Keep the coverage pills visible, but don't replace a diagram just as the
+    // engineer starts zooming it. Fall back to the projection on a failed read.
+    if (projected && !cockpitArchCache.topology)
+      return { ...a, topology: projected, loadingDiagram: cockpitArchCache.loading };
     return { ...a, ...cockpitArchCache };
   }
   function archSectionName(title) {
@@ -3755,11 +3979,22 @@
   }
   function moduleCoverageMap(a, modules, covered) {
     if (!a) return `<div class="panel-head"><h2 id="coverageTitle">芯片模块覆盖地图 · 待建立系统架构</h2></div>
-      <p class="cockpit-guidance">先建立全芯片顶层模块划分与典型应用拓扑，后续即可按片内模块逐一点亮设计与仿真进度。</p>
-      ${btn('newArchFlow', '🏛 发起全芯片系统架构总体规划 →', '', 'primary mini')}`;
+      <p class="cockpit-guidance">${projectReadOnly() ? h(readOnlyHint) :
+        '中途切入可直接用绑定模块、图纸或简述生成信号流图。也可以从全芯片规划开始。'}</p>
+      <div class="buttonbar">
+        ${btn('openSignalFlowModal', '⚡ 快速生成模块信号流图', '', 'primary mini')}
+        ${btn('openExternalLibrary', '📁 导入外部知识库 / Skill 库', '', 'secondary mini')}
+        ${btn('newArchFlow', '🏛 发起全芯片系统架构规划', '', 'secondary mini')}
+      </div>`;
     const count = modules.length ? tag(`已覆盖 ${covered} / ${modules.length} 个片内模块`, covered === modules.length ? 'ok' : 'info') : '';
+    const canShow = a.topology?.blocks?.length || a.topology?.pins?.length;
+    const toggle = canShow ? btn('toggleCockpitSignalFlow', cockpitSignalFlowOpen ? '收起信号流图' : '🔀 展开信号流图',
+      '', 'secondary mini', `aria-expanded="${cockpitSignalFlowOpen}"`) : '';
+    const preview = !canShow || !cockpitSignalFlowOpen ? '' : a.loadingDiagram
+      ? '<p class="cockpit-guidance" role="status">正在读取信号流图与引脚…</p>'
+      : `<div class="cockpit-signal-flow">${renderArchSvg(a.topology, true)}</div>`;
     const heading = `<div class="panel-head"><h2 id="coverageTitle">芯片模块覆盖地图</h2><div class="cardline">
-      ${count}${btn('nav', '查看架构框图 V' + a.rev + ' →', 'arch', 'plain mini')}</div></div>`;
+      ${count}${toggle}${btn('nav', '查看架构框图 V' + a.rev + ' →', 'arch', 'plain mini')}</div></div>${preview}`;
     if (a.loading) return heading + '<p class="cockpit-guidance" role="status">正在读取片内模块…</p>';
     if (a.failed) return heading + note('暂时无法读取片内模块。') + btn('retryCockpitArch', '重新读取', '', 'mini');
     if (!modules.length) return heading + '<p class="cockpit-guidance">本版架构尚无片内模块，请在项目架构中核对模块划分与信号边界。</p>';
@@ -3849,12 +4084,14 @@
     $('runMilestones').innerHTML = runMilestones();
     $('nextStepRelays').innerHTML = buildRelayCards(a, modules, covered);
   }
-  function openCockpitModule(id) {
+  function openCockpitModule(id, inspect = false) {
     const a = cockpitArchitecture(), block = a?.topology?.blocks.find((b) => b.id === id);
     if (!block) return tell('架构已变化，请重新选择模块。');
-    const { tier, matchedRun } = matchModuleProgress(block);
-    if (tier === 'pending' && !projectReadOnly()) return startArchTask('designArchModule', a, block);
-    if (matchedRun) return openRun(matchedRun.id);
+    if (!inspect) {
+      const { tier, matchedRun } = matchModuleProgress(block);
+      if (tier === 'pending' && !projectReadOnly()) return startArchTask('designArchModule', a, block);
+      if (matchedRun) return openRun(matchedRun.id);
+    }
     nav('arch', { archRev: String(a.rev) });
     if ($('archPage')) $('archPage').pendingBlock = id;
   }
@@ -4183,6 +4420,54 @@
   function archPage() {
     return '<div id="archPage" class="stack" aria-busy="true">' + note('正在读取项目架构…') + '</div>';
   }
+  function openSignalFlowModal({ basis = '', drawingId = '', brief = '' } = {}) {
+    if (!pmic || ingestingOrCreating() || ($('panel').open && !discardPanel())) return;
+    if (!project()) return tell('请先建立或选择项目，再生成信号流图。');
+    if (projectReadOnly()) return tell(readOnlyHint);
+    const sources = [
+      ...reviewData.items.filter((d) => d.hasGeometry).map((d) => ({
+        key: referenceKey(d), id: d.id, label: `图纸 · ${d.subject} · ${d.title} · V${d.major} r${d.rev}${d.state === 'approved' && !d.isCurrent ? '（历史）' : ''}`,
+      })),
+      ...(reviewData.sandboxes || []).filter((s) => s.hasGeometry).map((s) => ({
+        key: sandboxKey(s), id: s.id, label: `沙盒 · ${s.subject} · ${s.title} · r${s.rev}`,
+      })),
+    ];
+    if (drawingId) basis = sources.find((s) => s.id === drawingId)?.key;
+    else if (basis === 'drawing') basis = sources[0]?.key;
+    if (basis == null || (basis && !['auto', 'brief', 'cadence'].includes(basis) && !sources.some((s) => s.key === basis)))
+      return tell('图纸或沙盒已变化，请重新选择。');
+    const { lib, cell } = state.projectCadence || {};
+    const context = lib && cell ? tag(`当前绑定模块：${lib} / ${cell}`, 'info') : '';
+    const form = modal('⚡ 快速生成模块信号流图', `
+      <div class="cardline">${tag('本机生成', 'ok')}${context}</div>
+      <label class="form-group"><span>从已上传原理图 / 版图 JSON 提取端口与模块连接</span>
+        <select name="basis">
+          ${option('', '不指定图纸 · 按简述、绑定模块或项目规格生成', basis)}
+          ${sources.map((s) => option(s.key, s.label, basis)).join('')}
+        </select></label>
+      ${field('模块与信号流简述（可选）', 'brief', brief, 6000,
+        '例如：VIN, VREF -> 误差放大器 EA -> PWM 比较与逻辑 -> 死区驱动 -> 同步功率级 -> SW；FB -> EA；OCP/UVLO -> 保护仲裁 -> 逻辑（留空则直接按所选图纸或当前模块规格自动提取）', 5)}
+      ${note('生成的信号流框图将存为新的项目架构版本。请对照原件复核模块、端口与连线。')}`,
+    '生成信号流框图', async (fd, f) => {
+      if (projectReadOnly()) throw Error(readOnlyHint);
+      const current = guardUI(), pid = project(), brief = fd.get('brief').trim();
+      const source = fd.get('basis') || (['brief', 'cadence'].includes(basis) ? basis : '');
+      const result = await post({ action: 'synthesizeSignalFlow', projectId: pid, requestId: (f.dataset.rid ||= uid()),
+        ...(source ? { basis: source } : {}), ...(brief ? { brief } : {}) });
+      if (!current()) return;
+      selectedArchRev = String(result.rev || '');
+      archDraftCount = 0;
+      const synced = await refresh(pid, true, true);
+      if (!current()) return;
+      close();
+      if (page !== 'arch') nav('arch', { archRev: selectedArchRev });
+      else if (!synced) initArch();
+      else window.scrollTo(0, 0);
+      toast('已生成模块与信号流框图（待对照原件复核）');
+    });
+    form.addEventListener('input', () => { delete form.dataset.rid; });
+    return form;
+  }
   function canPublishRunArch(r) {
     if (!pmic || !r || r.flow === 'distill' || !r.steps?.length) return false;
     // State snapshots carry only the delivered version. Older detail replies may only have history.
@@ -4199,12 +4484,18 @@
   function emptyArch() {
     const paused = state.runs.filter((r) => r.summaryPaused && r.pausedCheckId);
     const recent = state.runs.filter(canPublishRunArch).slice(0, 5);
-    return `<h1>项目架构</h1>
+    return `<header><h1>项目架构</h1><p class="subtext">芯片内部功能模块与信号流框图</p></header>
+      <div class="arch-entry-grid">
+      ${projectReadOnly() ? '' : `<section class="panel arch-start">
+        <h2>⚡ 中途切入 · 从现有图纸/模块快速生成信号流图</h2>
+        <p>从已上传的图纸、绑定的 Cadence 模块或简述提取端口与连接。本机生成，待对照原件复核。</p>
+        ${btn('openSignalFlowModal', '快速生成信号流图', '', 'primary')}
+      </section>`}
       <section class="panel arch-start">
         <h2>全芯片系统规划</h2>
         <p>系统级全芯片架构总览与典型应用原理图归入「项目架构」。后续模块级电路与版图经验可提炼为小型知识卡片，寄入「知识库」待核。</p>
         ${projectReadOnly() ? note(readOnlyHint) : btn('newArchFlow', '＋ 发起全芯片系统架构规划', '', 'primary')}
-      </section>
+      </section></div>
       ${paused.map((r) => `<section class="hint attn stack">
         <h2>汇总已暂停 · ${h(short(r.task))}</h2>
         <div>继续汇总会使用本机模型额度。也可以直接汇入已有成果，保留待验证风险。</div>
@@ -4299,8 +4590,10 @@
           ${tag(report.markdown.length.toLocaleString('zh-CN') + ' 字')}</div>
         ${a.runId ? btn('run', '源自运行 · 查看各岗推导', a.runId, 'plain mini') : ''}
       </div>
+      <p class="subtext">芯片内部功能模块与信号流框图 · 点击模块查看信号连接和设计边界</p>
       <div class="row"><h2>${h(a.title)}</h2>
         <div class="buttonbar">
+          ${btn('openSignalFlowModal', '⚡ 从图纸/模块更新信号流图', '', 'secondary')}
           ${btn('distillArchCards', '✨ 选中段落 → 提炼小型知识卡', '', 'primary')}
           ${btn('editArch', '✎ 编辑架构稿', '', 'secondary')}
           ${btn('newArchFlow', '＋ 新一轮系统架构规划', '', 'ghost')}
@@ -4946,9 +5239,10 @@
     return `<div class="filters" id="libraryFilters" role="group" aria-label="知识分区">${buttons}</div>`;
   }
   function memoryPage() {
+    const folder = pmic ? btn('openExternalLibrary', '📁 导入知识库 / 技能文件夹', 'memory', 'secondary') : '';
     if (pmic && inArchive()) {
       return heading('知识库', '结项时封存的架构与知识仅供查阅。提取到当前项目或本人库时，需重新核实适用条件。',
-        skillLibraryButton() + (project() ? '' : btn('project', '＋ 新建知识项目', '', 'primary'))) + libraryTabs() + archivePage();
+        folder + skillLibraryButton() + (project() ? '' : btn('project', '＋ 新建知识项目', '', 'primary'))) + libraryTabs() + archivePage();
     }
     const coreFilters = '<div class="filters" id="libraryFilters" role="group" aria-label="知识归属"></div>';
     return (
@@ -4956,7 +5250,7 @@
         '知识库',
         pmic ? '项目经验与本人知识可互相转化为待核草稿。本人知识仅存本机，可跨项目检索。'
           : '随时记录。只有核对过的内容才作为现行依据。',
-        skillLibraryButton() + btn('knowledge', pmic ? '依据与变更影响' : '分层与设计演进', pmic ? 'evolution' : '', 'secondary') +
+        folder + skillLibraryButton() + btn('knowledge', pmic ? '依据与变更影响' : '分层与设计演进', pmic ? 'evolution' : '', 'secondary') +
           (pmic ? btn('nav', '📐 前往目标与规格', 'specs', 'ghost') : btn('importDocCards', '📄 从文档导入待核指标', '', 'secondary')) +
           btn('previous', pmic ? '从已有成果摘取经验' : '从已有成果摘取', '', 'ghost') + btn('newPersonalCard', '＋ 新建本人知识', '', 'secondary') +
           btn('newCard', pmic ? '＋ 新建项目经验' : '＋ 新建项目知识', '', 'primary'),
@@ -6765,6 +7059,7 @@
  <div class="cardline">${tag(d.hasGeometry ? '含图形或波形' : '文字与参数', d.hasGeometry ? 'info' : '')}${tag(d.changes.length + ' 项申报参数')}${tag('通过 ' + good + '　待核 ' + (checks.length - good - bad) + '　未过 ' + bad, bad ? 'issue' : good !== checks.length || !checks.length ? 'warn' : 'ok')}${d.sourceJob ? tag(d.sourceJob + ' V' + d.sourceRev) : ''}</div>
  <div class="tail">${h(smallDate(d.updatedAt))} · ${d.feedback.length} 条意见${state.collab?.enabled && team.writable(d) && !d.shared && d.state === 'approved' ? btn('teamPublish', '交接给团队', d.id, 'mini secondary') : ''}
  ${btn('forkSandbox', '派生本机验证/微调', d.id, 'mini ghost')}
+ ${pmic && d.hasGeometry ? btn('drawingToSignalFlow', '🔀 提取信号流图', referenceKey(d), 'mini secondary') : ''}
  ${btn('jobPage', '下载网页', d.id, 'mini ghost', 'data-rev="' + h(d.rev) + '" data-sha="' + h(d.sha) + '"')}${btn('reviewOpen', d.state === 'proposed' ? '进入审阅 →' : '图纸与意见', d.id, 'mini')}</div></article>`;
   }
   const sandboxDomains = () => state.collab?.domains || {
@@ -6779,6 +7074,7 @@
       ${tag((s.checks || []).length + ' 条独立验证记录')}</div>
       <div class="tail">${btn('reviewOpen', '查看四视图推演', s.id, 'mini secondary')}
       ${btn('editSandbox', '继续推演修改', s.id, 'mini')}${btn('delSandbox', '删除沙盒稿', s.id, 'mini ghost')}
+      ${pmic && s.hasGeometry ? btn('drawingToSignalFlow', '🔀 提取信号流图', sandboxKey(s), 'mini secondary') : ''}
       ${pmic ? btn('sandboxToProposal', '以此沙盒稿起草工程候选版', s.id, 'mini secondary') : ''}${
         team.canCoSync(s) ? btn('teamCoSync', pmic ? '发送沙盒示意稿与协同需求' : '定稿并同步给负责人 →', s.id, 'mini primary') : ''}</div></article>`;
   }
@@ -7826,6 +8122,7 @@
       }
       batchAudits.clear();
       cockpitArchCache = null;
+      cockpitSignalFlowOpen = false;
     }
   }
   function clearProjectTimers(cancelUploads = true) {
@@ -8373,6 +8670,16 @@
         if (pmic && !ingestingOrCreating() && (!$('panel').open || discardPanel()))
           return assistant.openCutInModal({ existingProject: key !== 'new' && !!project() });
         return;
+      case 'openExternalLibrary':
+        if (pmic) return openExternalLibraryModal({ preferTarget: key });
+        return;
+      case 'scanExternalFolderPath':
+        if (pmic) return b.form?.inspectFolder?.();
+        return;
+      case 'openSignalFlowModal':
+      case 'drawingToSignalFlow':
+        if (pmic) return openSignalFlowModal({ basis: key });
+        return;
       case 'openCadenceEnv':
         if (pmic && ($('panelForm')?.cutIn || discardPanel())) return assistant.openCadenceEnvModal();
         return;
@@ -8552,6 +8859,12 @@
         return startFlow({ ...defaultTask(), include: [key] });
       case 'newFlow':
         return startFlow();
+      case 'toggleCockpitSignalFlow':
+        if (!pmic || page !== 'home') break;
+        cockpitSignalFlowOpen = !cockpitSignalFlowOpen;
+        renderCockpit();
+        $('moduleCoverageMap').querySelector('[data-do=toggleCockpitSignalFlow]')?.focus({ preventScroll: true });
+        return;
       case 'retryCockpitArch':
         if (!pmic) break;
         cockpitArchCache = null;
@@ -8612,7 +8925,7 @@
         return zoomArch(b, key);
       case 'setArchEdgeMode': {
         if (!pmic) break;
-        const host = b.closest('.arch-schematic, .archive-architecture, #archPage');
+        const host = b.closest('.arch-schematic, .archive-architecture, .cockpit-signal-flow, #archPage');
         const diagram = host?.querySelector('.arch-diagram-wrap');
         if (!diagram) break;
         diagram.dataset.edgeMode = key === 'all' ? 'all' : 'trunk';
@@ -8629,6 +8942,7 @@
       case 'distillArchBlock':
       case 'distillArchSection':
       case 'distillArchCards': {
+        if (pmic && k === 'selectArchBlock' && b.closest('.cockpit-signal-flow')) return openCockpitModule(key, true);
         const root = $('archPage'), a = root?.architecture;
         if (!pmic || !a || root.getAttribute('aria-busy') === 'true') break;
         if (k === 'clearArchBlock' || (k === 'selectArchBlock' && b.classList.contains('is-active')))
@@ -9021,6 +9335,8 @@
   });
   const assistant = pmic ? window.PmicAssistant({
     pmic, $, h, uid, toast, tell, modal, close, project, state: () => state, refresh, projectReadOnly, isWriting,
+    openSignalFlowSynthesizer: (opts) => openSignalFlowModal(opts),
+    openExternalLibrary: (opts) => openExternalLibraryModal(opts),
     nav: async (key) => !!(await nav(key)), onOpenCard: (id, rev) => openCard(id, rev),
     openCard: async (id, rev) => !!(await openCard(id, rev)),
     reusableTags, smallDate, reviews: () => reviewData, referenceKey, sandboxKey, canSwitch, boundToProject,
@@ -9041,5 +9357,9 @@
       return pid === project() && pane?.dataset?.runid === runId && pane.isConnected;
     },
   }) : null;
+  if (pmic) {
+    window.__awOpenSignalFlow = openSignalFlowModal;
+    window.__awOpenExternalLibrary = openExternalLibraryModal;
+  }
   refresh(firstKey(), true);
 })();
