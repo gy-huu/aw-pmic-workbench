@@ -1,0 +1,69 @@
+{
+  "schema": "aw.design.geometry.v1",
+  "title": "RC 低通 · 双视图教学模板",
+  "warnings": ["合成示例。版图仅演示引脚与互连层，未展开器件内部，不能作为连通或签核证据。"],
+  "sourceMeta": {
+    "libCellView": "AW_DEMO/RC_FILTER/schematic + layout",
+    "designPath": "/example/AW_DEMO/RC_FILTER",
+    "geometryFile": "原理图与版图标准模板.geometry.json",
+    "verifyHint": "示例占位路径。换成实际导出来源后，在原库核对 R1、C1 参数与 VOUT 过孔。"
+  },
+  "schematic": {
+    "unit": "示意格",
+    "bbox": [0, 0, 320, 200],
+    "terminals": [
+      {"name": "VIN", "dir": "input", "net": "VIN"},
+      {"name": "VOUT", "dir": "output", "net": "VOUT"},
+      {"name": "VSS", "dir": "inputOutput", "net": "VSS"}
+    ],
+    "instances": [
+      {
+        "id": "R1", "name": "R1", "master": "resistor", "bbox": [70, 120, 160, 180],
+        "params": {"r": "10k"},
+        "pins": [{"name": "P", "x": 70, "y": 150, "net": "VIN"}, {"name": "N", "x": 160, "y": 150, "net": "VOUT"}]
+      },
+      {
+        "id": "C1", "name": "C1", "master": "capacitor", "bbox": [175, 45, 265, 105],
+        "params": {"c": "10p"},
+        "pins": [{"name": "P", "x": 220, "y": 105, "net": "VOUT"}, {"name": "N", "x": 220, "y": 45, "net": "VSS"}]
+      }
+    ],
+    "shapes": [
+      {"id": "w1", "type": "line", "layer": "wire", "purpose": "drawing", "net": "VIN", "points": [[20, 150], [70, 150]]},
+      {"id": "w2", "type": "line", "layer": "wire", "purpose": "drawing", "net": "VOUT", "points": [[160, 150], [295, 150]]},
+      {"id": "w3", "type": "line", "layer": "wire", "purpose": "drawing", "net": "VOUT", "points": [[220, 150], [220, 105]]},
+      {"id": "w4", "type": "line", "layer": "wire", "purpose": "drawing", "net": "VSS", "points": [[220, 45], [220, 15]]},
+      {"id": "p1", "type": "label", "layer": "pin", "purpose": "label", "net": "VIN", "at": [15, 160], "text": "VIN"},
+      {"id": "p2", "type": "label", "layer": "pin", "purpose": "label", "net": "VOUT", "at": [265, 160], "text": "VOUT"},
+      {"id": "p3", "type": "label", "layer": "pin", "purpose": "label", "net": "VSS", "at": [230, 15], "text": "VSS"}
+    ]
+  },
+  "layout": {
+    "unit": "µm",
+    "bbox": [0, 0, 32, 20],
+    "terminals": [
+      {"name": "VIN", "dir": "input", "net": "VIN"},
+      {"name": "VOUT", "dir": "output", "net": "VOUT"},
+      {"name": "VSS", "dir": "inputOutput", "net": "VSS"}
+    ],
+    "instances": [
+      {
+        "id": "R1", "name": "R1", "master": "resistor", "bbox": [7, 12, 16, 18],
+        "params": {"r": "10k"},
+        "pins": [{"name": "P", "x": 7, "y": 15, "net": "VIN"}, {"name": "N", "x": 16, "y": 15, "net": "VOUT"}]
+      },
+      {
+        "id": "C1", "name": "C1", "master": "capacitor", "bbox": [17, 4, 27, 10],
+        "params": {"c": "10p"},
+        "pins": [{"name": "P", "x": 22, "y": 10, "net": "VOUT"}, {"name": "N", "x": 22, "y": 4, "net": "VSS"}]
+      }
+    ],
+    "shapes": [
+      {"id": "m1_in", "type": "rect", "layer": "M1", "purpose": "drawing", "net": "VIN", "bbox": [2, 14.5, 7.5, 15.5]},
+      {"id": "m1_out", "type": "rect", "layer": "M1", "purpose": "drawing", "net": "VOUT", "bbox": [15.5, 14.5, 30, 15.5]},
+      {"id": "m2_out", "type": "path", "layer": "M2", "purpose": "drawing", "net": "VOUT", "width": 1, "points": [[22, 15.5], [22, 9.5]]},
+      {"id": "v1_out", "type": "rect", "layer": "VIA1", "purpose": "drawing", "net": "VOUT", "bbox": [21.75, 14.75, 22.25, 15.25]},
+      {"id": "m2_gnd", "type": "polygon", "layer": "M2", "purpose": "drawing", "net": "VSS", "points": [[2, 1], [30, 1], [30, 2], [22.5, 2], [22.5, 4.5], [21.5, 4.5], [21.5, 2], [2, 2]]}
+    ]
+  }
+}

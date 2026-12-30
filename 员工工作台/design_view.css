@@ -1,0 +1,986 @@
+:root {
+  --dv-scheme: dark;
+  --dv-paper: #0e1f2d;
+  --dv-line: #2a4457;
+  --dv-ink: #e0edf7;
+  --dv-faint: #a3bacc;
+  --dv-mint: #75eacb;
+  --dv-accent: #63ffcb;
+  --dv-inverse: #082e29;
+  --dv-blue: #9bd3ff;
+  --dv-control: #162e42;
+  --dv-border: #37566e;
+  --dv-hover: #214058;
+  --dv-axis: #668799;
+  --dv-selected: #154040;
+  --dv-glow: #a0ffb055;
+  --dv-edge: #3c827c;
+  --dv-warn: #312b24;
+  --dv-ruler: #ffcc76;
+  --dv-rulerLine: #fff2c2;
+  --dv-rulerEdge: #aa8649;
+  --dv-shadow: #030a1259;
+  --dv-canvas: #071521;
+  --dv-grid: #203a4c;
+  --dv-frame: #97b8d0;
+  --dv-wire: #80caff;
+  --dv-poly: #f68a79;
+  --dv-active: #97d587;
+  --dv-pin: #ffd878;
+  --dv-via: #ebd9a1;
+  --dv-layer1: #73b8ff;
+  --dv-layer2: #e79472;
+  --dv-layer3: #d0a0ff;
+  --dv-layer4: #eed36a;
+  --dv-layer5: #6ad6b4;
+  --dv-layer6: #f89fc6;
+  --dv-layer7: #83d4ec;
+  --dv-layer8: #c3df79;
+}
+html[data-theme="light"] {
+  --dv-scheme: light;
+  --dv-paper: #ffffff;
+  --dv-line: #cad9e5;
+  --dv-ink: #172e41;
+  --dv-faint: #485f71;
+  --dv-mint: #006f58;
+  --dv-accent: #00725e;
+  --dv-inverse: #ffffff;
+  --dv-blue: #145d9b;
+  --dv-control: #edf4fa;
+  --dv-border: #9ab3c6;
+  --dv-hover: #dceafa;
+  --dv-axis: #50728b;
+  --dv-selected: #d9f3ec;
+  --dv-glow: #006f5822;
+  --dv-edge: #508a7e;
+  --dv-warn: #fff2d9;
+  --dv-ruler: #8f4b00;
+  --dv-rulerLine: #653500;
+  --dv-rulerEdge: #b98134;
+  --dv-shadow: #23436122;
+  --dv-canvas: #f8fbff;
+  --dv-grid: #c2d3e3;
+  --dv-frame: #375e7a;
+  --dv-wire: #0366ac;
+  --dv-poly: #b12c37;
+  --dv-active: #366f0b;
+  --dv-pin: #985506;
+  --dv-via: #614800;
+  --dv-layer1: #1759bd;
+  --dv-layer2: #ab4611;
+  --dv-layer3: #7732ae;
+  --dv-layer4: #846200;
+  --dv-layer5: #006a65;
+  --dv-layer6: #aa2362;
+  --dv-layer7: #006589;
+  --dv-layer8: #556c12;
+}
+@media (prefers-color-scheme: light) {
+  body.cr-offline {
+    --dv-scheme: light;
+    --dv-paper: #ffffff;
+    --dv-line: #cad9e5;
+    --dv-ink: #172e41;
+    --dv-faint: #485f71;
+    --dv-mint: #006f58;
+    --dv-accent: #00725e;
+    --dv-inverse: #ffffff;
+    --dv-blue: #145d9b;
+    --dv-control: #edf4fa;
+    --dv-border: #9ab3c6;
+    --dv-hover: #dceafa;
+    --dv-axis: #50728b;
+    --dv-selected: #d9f3ec;
+    --dv-glow: #006f5822;
+    --dv-edge: #508a7e;
+    --dv-warn: #fff2d9;
+    --dv-ruler: #8f4b00;
+    --dv-rulerLine: #653500;
+    --dv-rulerEdge: #b98134;
+    --dv-shadow: #23436122;
+    --dv-canvas: #f8fbff;
+    --dv-grid: #c2d3e3;
+    --dv-frame: #375e7a;
+    --dv-wire: #0366ac;
+    --dv-poly: #b12c37;
+    --dv-active: #366f0b;
+    --dv-pin: #985506;
+    --dv-via: #614800;
+    --dv-layer1: #1759bd;
+    --dv-layer2: #ab4611;
+    --dv-layer3: #7732ae;
+    --dv-layer4: #846200;
+    --dv-layer5: #006a65;
+    --dv-layer6: #aa2362;
+    --dv-layer7: #006589;
+    --dv-layer8: #556c12;
+  }
+}
+
+.dv-root {
+  color-scheme: var(--dv-scheme);
+}
+.dv-root .dv-pinmap {
+  height: calc(clamp(390px, 53vh, 660px) + 34px);
+  overflow: auto;
+  padding: 17px clamp(12px, 2vw, 30px);
+  background:
+    radial-gradient(var(--dv-grid) 1px, transparent 1px) 0 0 / 17px 17px,
+    var(--dv-canvas);
+  scrollbar-width: thin;
+  scrollbar-color: var(--dv-axis) var(--dv-paper);
+}
+.dv-root .dv-wireIntro,
+.dv-root .dv-wireLabel,
+.dv-root .dv-wireSpecs {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.dv-root .dv-wireIntro {
+  font-size: 12px;
+  margin: 2px 0 20px;
+}
+.dv-root .dv-wireIntro b {
+  font-size: 14px;
+  color: var(--dv-ink);
+}
+.dv-root :is(.dv-wireHead, .dv-wireRow) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(88px, 19%, 160px) minmax(0, 1fr);
+  align-items: stretch;
+}
+.dv-root .dv-wireDevice {
+  padding: 12px;
+  border: 1px solid var(--dv-axis);
+  background: var(--dv-control);
+  border-radius: 9px 9px 0 0;
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-wireLabel .dv-btn {
+  font:
+    700 14.5px/1.3 Consolas,
+    monospace;
+  color: var(--dv-blue);
+  border: none;
+  background: transparent;
+  padding: 0;
+}
+.dv-root .dv-wireMaster {
+  color: var(--dv-faint);
+  font-size: 12px;
+}
+.dv-root .dv-wireSpecs {
+  gap: 5px;
+  margin-top: 10px;
+}
+.dv-root .dv-wireSpecs .dv-btn {
+  font:
+    12px Consolas,
+    monospace;
+  color: var(--dv-mint);
+  background: var(--dv-paper);
+  border-color: var(--dv-line);
+  padding: 5px;
+}
+.dv-root .dv-wireCount {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font:
+    12px/1.8 'Microsoft YaHei UI',
+    sans-serif;
+}
+.dv-root .dv-wireCount b {
+  font-size: 16px;
+}
+.dv-root .dv-wireNotes {
+  color: var(--dv-faint);
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 20px;
+}
+.dv-root .dv-wireSide {
+  background: var(--dv-paper);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+  position: relative;
+  padding: 7px 28px 7px 10px;
+  border: 1px solid var(--dv-line);
+  border-top: 0;
+  min-height: 52px;
+}
+.dv-root .dv-wireSide:last-child {
+  justify-content: flex-start;
+  padding: 7px 10px 7px 28px;
+}
+.dv-root .dv-wireHub {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dv-root .dv-btn.dv-wireNet {
+  color: var(--signal);
+  min-width: 50%;
+  max-width: 85%;
+  background: var(--dv-control);
+  font:
+    bold 13px/1.4 Consolas,
+    monospace;
+  border-color: var(--signal);
+  padding: 4px 6px;
+  z-index: 1;
+}
+.dv-root .dv-wireSide:not(.dv-blank)::before,
+.dv-root .dv-wireSide:not(.dv-blank)::after {
+  content: '';
+  background: var(--signal);
+  position: absolute;
+  /* The containing block excludes the row's 1px bottom border. */
+  top: calc(50% + 0.5px);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.dv-root .dv-wireSide:not(.dv-blank)::after {
+  height: 2px;
+  width: calc(26px + 24%);
+  left: calc(100% - 21px);
+}
+.dv-root .dv-wireSide:last-child:not(.dv-blank)::after {
+  right: calc(100% - 21px);
+  left: auto;
+}
+.dv-root .dv-wireSide:not(.dv-blank)::before {
+  border-radius: 9px;
+  width: 7px;
+  height: 7px;
+  right: 16px;
+}
+.dv-root .dv-wireSide:last-child:not(.dv-blank)::before {
+  left: 16px;
+  right: auto;
+}
+.dv-root .dv-wireSide .dv-btn {
+  font:
+    600 14px/1.2 Consolas,
+    monospace;
+  background: var(--dv-control);
+  padding: 5px 9px;
+}
+.dv-root .dv-wireSide .dv-btn[aria-pressed='true'] {
+  color: var(--dv-mint);
+  border-color: var(--dv-accent);
+  background: var(--dv-selected);
+}
+.dv-root .dv-wireRow[data-hot='no'] .dv-wireSide::before,
+.dv-root .dv-wireRow[data-hot='no'] .dv-wireSide::after {
+  opacity: 0.54;
+}
+.dv-root .dv-wireRow[data-hot='yes'] .dv-wireSide {
+  background: var(--dv-hover);
+}
+.dv-root .dv-wireRow:last-child .dv-wireSide {
+  border-radius: 0 0 8px 8px;
+}
+.dv-root .dv-wireChoose {
+  width: 100%;
+  margin-top: 6px;
+  background: var(--dv-control);
+  border: 1px solid var(--dv-border);
+  color: var(--dv-ink);
+  border-radius: 4px;
+  padding: 4px;
+}
+@container (max-width:720px) {
+  .dv-root .dv-wireDevice {
+    padding: 8px;
+  }
+  .dv-root .dv-wireRow .dv-wireSide {
+    padding-inline: 4px 15px;
+  }
+  .dv-root .dv-wireRow .dv-wireSide:last-child {
+    padding-inline: 15px 4px;
+  }
+  .dv-root .dv-wireSide .dv-btn {
+    font-size: 12px;
+    padding: 4px;
+  }
+  .dv-root .dv-wireSide:not(.dv-blank)::after {
+    left: calc(100% - 9px);
+    width: 58px;
+  }
+  .dv-root .dv-wireSide:last-child:not(.dv-blank)::after {
+    right: calc(100% - 9px);
+    left: auto;
+  }
+  .dv-root .dv-wireSide:not(.dv-blank)::before {
+    right: 5px;
+  }
+  .dv-root .dv-wireSide:last-child:not(.dv-blank)::before {
+    left: 5px;
+  }
+}
+
+.dv-root {
+  font:
+    14px/1.55 'Segoe UI',
+    'Microsoft YaHei UI',
+    sans-serif;
+  color: var(--dv-ink);
+  font-variant-numeric: tabular-nums;
+  background: var(--dv-paper);
+  border: 1px solid var(--dv-line);
+  border-radius: 11px;
+  overflow: hidden;
+  container-type: inline-size;
+  min-width: 0;
+  text-align: left;
+}
+.dv-root * {
+  box-sizing: border-box;
+  min-width: 0;
+}
+.dv-root .dv-head,
+.dv-root .dv-tools,
+.dv-root .dv-switch,
+.dv-root .dv-tabs,
+.dv-root .dv-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.dv-root .dv-head {
+  padding: 10px 13px;
+  border-bottom: 1px solid var(--dv-line);
+  gap: 10px;
+}
+.dv-root .dv-title {
+  font-size: 15px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-badge {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  color: var(--dv-mint);
+  background: var(--dv-selected);
+  border-radius: 5px;
+  padding: 3px 7px;
+}
+.dv-root .dv-head .dv-tools {
+  margin-left: auto;
+}
+.dv-root .dv-zoom {
+  text-align: center;
+  min-width: 54px;
+  font:
+    13px Consolas,
+    monospace;
+}
+.dv-root .dv-btn {
+  background: var(--dv-control);
+  color: var(--dv-ink);
+  border: 1px solid var(--dv-border);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 11px;
+  border-radius: 6px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.dv-root .dv-btn:hover:enabled:where(:not(.dv-wireNet)) {
+  color: var(--dv-ink);
+  border-color: var(--dv-axis);
+  background: var(--dv-hover);
+}
+.dv-root .dv-btn[aria-pressed='true']:where(:not(.dv-wireNet)) {
+  background: var(--dv-selected);
+  color: var(--dv-mint);
+  border-color: var(--dv-edge);
+}
+.dv-root .dv-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.dv-root .dv-btn.dv-wireNet:is(:hover, [aria-pressed='true']) {
+  background: color-mix(in srgb, var(--signal) 8%, var(--dv-control));
+}
+.dv-root :focus-visible {
+  outline: 2px solid var(--dv-mint);
+  outline-offset: -2px;
+}
+.dv-root .dv-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(224px, 26%, 308px);
+}
+.dv-root .dv-stage {
+  background: var(--dv-canvas);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.dv-root .dv-btn[data-dv-action='measure'][aria-pressed='true'] {
+  color: var(--dv-ruler);
+  border-color: var(--dv-rulerEdge);
+  background: var(--dv-warn);
+}
+.dv-root .dv-measure {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 1;
+  pointer-events: none;
+  max-width: calc(100% - 24px);
+  padding: 9px 13px;
+  border: 1px solid var(--dv-rulerEdge);
+  border-radius: 7px;
+  background: var(--dv-paper);
+  box-shadow: 0 3px 16px var(--dv-shadow);
+  color: var(--dv-ruler);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-measure.dv-right {
+  left: auto;
+  right: 12px;
+}
+.dv-root .dv-measure.dv-bottom {
+  top: auto;
+  bottom: 56px;
+}
+.dv-root .dv-measureValues:not(:empty) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 16px;
+  margin: 6px 0;
+  color: var(--dv-rulerLine);
+  font: 13px/1.55 Consolas, 'Microsoft YaHei UI', monospace;
+}
+.dv-root .dv-measureHint {
+  display: block;
+  font-size: 12px;
+  color: var(--dv-faint);
+}
+@container (max-width: 440px) {
+  .dv-root .dv-measureValues:not(:empty) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.dv-root .dv-canvas {
+  width: 100%;
+  height: clamp(390px, 53vh, 660px);
+  display: block;
+  touch-action: none;
+  cursor: crosshair;
+}
+.dv-root .dv-canvas:active {
+  cursor: grabbing;
+}
+.dv-root .dv-status {
+  padding: 7px 12px;
+  justify-content: space-between;
+  color: var(--dv-faint);
+  font-size: 12px;
+  border-top: 1px solid var(--dv-line);
+}
+.dv-root .dv-extent {
+  color: var(--dv-blue);
+}
+.dv-root .dv-aside {
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--dv-line);
+  max-height: calc(clamp(390px, 53vh, 660px) + 34px);
+}
+.dv-root .dv-tabs {
+  padding: 9px;
+  border-bottom: 1px solid var(--dv-line);
+}
+.dv-root .dv-tabs .dv-btn {
+  flex: 1 1 auto;
+}
+.dv-root .dv-panel {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+  padding: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--dv-axis) var(--dv-paper);
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-search {
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 10px;
+  color: var(--dv-ink);
+  border: 1px solid var(--dv-border);
+  border-radius: 7px;
+  background: var(--dv-canvas);
+}
+.dv-root .dv-items,
+.dv-root .dv-attributes {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+.dv-root .dv-items .dv-btn,
+.dv-root .dv-attributes .dv-btn,
+.dv-root .dv-terms .dv-btn,
+.dv-root .dv-panel > .dv-btn {
+  width: 100%;
+  display: grid;
+  text-align: left;
+  gap: 2px;
+  padding: 7px 9px;
+}
+.dv-root .dv-panel > .dv-btn {
+  margin-top: 6px;
+}
+.dv-root .dv-dim {
+  font-size: 12px;
+  color: var(--dv-faint);
+  margin: 0;
+}
+.dv-root .dv-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dv-root .dv-layer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--dv-ink);
+  padding: 10px 0;
+  border-bottom: 1px solid var(--dv-line);
+}
+.dv-root .dv-toggle {
+  margin: 0;
+  accent-color: var(--dv-mint);
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+.dv-root .dv-layer .dv-caption {
+  margin: 0;
+}
+.dv-root .dv-chip {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  border-radius: 2px;
+}
+.dv-root .dv-subtitle {
+  display: block;
+  font-size: 14px;
+  margin: 8px 0;
+  color: var(--dv-ink);
+}
+.dv-root .dv-netName {
+  color: var(--dv-mint);
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+.dv-root .dv-terms {
+  padding: 0;
+  margin: 0;
+  background: none;
+}
+.dv-root .dv-terms summary {
+  cursor: pointer;
+  color: var(--dv-blue);
+}
+.dv-root .dv-params {
+  display: grid;
+  grid-template-columns: 4.3em minmax(0, 1fr);
+  gap: 6px 7px;
+  padding: 10px 0;
+  font-size: 13px;
+  margin: 0;
+}
+.dv-root .dv-value {
+  margin: 0;
+  color: var(--dv-ink);
+  white-space: pre-wrap;
+}
+.dv-root .dv-warnings,
+.dv-root .dv-warn {
+  color: var(--dv-ruler);
+  font-size: 12px;
+  margin: 0;
+  background: var(--dv-warn);
+  padding: 8px 13px;
+  overflow-wrap: anywhere;
+}
+.dv-root [hidden] {
+  display: none !important;
+}
+.dv-root .dv-topology {
+  --dv-device-width: clamp(110px, 17cqw, 168px);
+  --dv-pin-width: clamp(64px, 9cqw, 90px);
+  display: flex;
+  flex-direction: column;
+  height: clamp(465px, 62vh, 760px);
+  min-width: 0;
+  background: var(--dv-canvas);
+}
+.dv-root:has(.dv-topology:not([hidden])) .dv-aside {
+  max-height: clamp(465px, 62vh, 760px);
+}
+.dv-root .dv-topIntro,
+.dv-root .dv-topLegend,
+.dv-root .dv-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 14px;
+}
+.dv-root .dv-topLead {
+  display: grid;
+  gap: 3px;
+}
+.dv-root .dv-topTitle {
+  color: var(--dv-mint);
+  font-size: 14px;
+}
+.dv-root .dv-topLegend {
+  font-size: 12px;
+  justify-content: flex-start;
+  gap: 6px 14px;
+  padding-top: 2px;
+}
+.dv-root .dv-netLegend {
+  color: var(--dv-mint);
+}
+.dv-root .dv-absent {
+  color: var(--dv-ruler);
+}
+.dv-root .dv-pager {
+  background: var(--dv-paper);
+  font-size: 12px;
+  border-top: 1px solid var(--dv-line);
+}
+.dv-root .dv-matrixWrap {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  scroll-padding-left: calc(var(--dv-device-width) + var(--dv-pin-width));
+  scrollbar-width: thin;
+  scrollbar-color: var(--dv-border) var(--dv-canvas);
+}
+.dv-root .dv-matrix {
+  width: 100%;
+  border-spacing: 0;
+  table-layout: fixed;
+  border-collapse: separate;
+  font-size: 13px;
+  color: var(--dv-ink);
+}
+.dv-root .dv-matrix th,
+.dv-root .dv-matrix td {
+  line-height: 1.35;
+  border: none;
+  border-bottom: 1px solid var(--dv-line);
+  border-right: 1px solid var(--dv-line);
+  padding: 0;
+  text-align: center;
+  font-weight: 500;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-matrix th {
+  background: var(--dv-paper);
+}
+.dv-root .dv-matrix thead th {
+  background: var(--dv-control);
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  border-top: 1px solid var(--dv-border);
+  font-weight: 650;
+}
+.dv-root .dv-matrix th.dv-deviceHeader,
+.dv-root .dv-matrix th.dv-deviceCell {
+  width: var(--dv-device-width);
+  position: sticky;
+  left: 0;
+  z-index: 2;
+}
+.dv-root .dv-matrix th.dv-pinHeader,
+.dv-root .dv-matrix th.dv-pinCell {
+  width: var(--dv-pin-width);
+  position: sticky;
+  left: var(--dv-device-width);
+  z-index: 2;
+}
+.dv-root .dv-matrix .dv-deviceHeader,
+.dv-root .dv-matrix .dv-pinHeader {
+  padding: 8px 5px;
+}
+.dv-root .dv-matrix thead th:nth-child(-n + 2) {
+  z-index: 4;
+}
+.dv-root .dv-matrix td.dv-unmapped {
+  color: var(--dv-faint);
+  text-align: left;
+  font-size: 12px;
+  padding: 4px 10px;
+}
+.dv-root .dv-matrix .dv-btn {
+  font-size: 13px;
+  line-height: 1.35;
+  width: 100%;
+  margin: 0;
+  min-height: 31px;
+  padding: 5px 6px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  white-space: normal;
+}
+.dv-root .dv-matrix .dv-btn:hover,
+.dv-root .dv-matrix .dv-btn:focus-visible {
+  background: var(--dv-hover);
+  color: var(--dv-ink);
+}
+.dv-root .dv-matrix .dv-deviceCell .dv-btn {
+  display: grid;
+  text-align: left;
+  padding: 7px 10px;
+  gap: 2px;
+}
+/* Keep clamping inside the button padding so a third line cannot peek through. */
+.dv-root .dv-clamp,
+.dv-root .dv-matrixName,
+.dv-root .dv-miniParams {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-clamp {
+  pointer-events: none;
+}
+.dv-root .dv-matrix .dv-matrixName {
+  font-size: 14px;
+  font-weight: 650;
+}
+.dv-root .dv-matrix .dv-miniParams {
+  font:
+    12px/1.5 Consolas,
+    monospace;
+  color: var(--dv-mint);
+}
+.dv-root .dv-matrix .dv-terminalRow th {
+  color: var(--dv-blue);
+  background: var(--dv-control);
+}
+.dv-root .dv-matrix .dv-terminalRow:first-of-type td {
+  border-top: 1px solid var(--dv-axis);
+}
+.dv-root .dv-matrix .dv-netHeader .dv-btn {
+  font-weight: 700;
+  color: var(--dv-ink);
+  font-family: Consolas, 'Microsoft YaHei', monospace;
+}
+.dv-root .dv-matrix .dv-btn.dv-noPins {
+  font-size: 11px;
+  color: var(--dv-ruler);
+}
+.dv-root .dv-matrix [data-dv-action='junction'] {
+  color: var(--dv-mint);
+  font-size: 17px;
+  line-height: 1;
+  padding: 3px;
+}
+.dv-root .dv-matrix tr.dv-deviceOn > td {
+  background: var(--dv-control);
+}
+.dv-root .dv-matrix th.dv-deviceOn {
+  background: var(--dv-selected);
+  color: var(--dv-mint);
+}
+.dv-root .dv-matrix .dv-netOn:not(button) {
+  background: var(--dv-selected);
+  color: var(--dv-mint);
+}
+.dv-root .dv-matrix tr.dv-pinOn > *:not(.dv-deviceCell) {
+  background: var(--dv-selected);
+}
+.dv-root .dv-matrix tr.dv-pinOn > td.dv-netOn {
+  background: var(--dv-accent);
+}
+.dv-root .dv-matrix tr.dv-pinOn > td.dv-netOn button {
+  color: var(--dv-inverse);
+  background: transparent;
+}
+.dv-root .dv-matrix [data-dv-action='junction'].dv-netOn:not(.dv-pinOn) {
+  color: var(--dv-mint);
+  text-shadow: 0 0 5px var(--dv-glow);
+}
+.dv-root .dv-pinInfo {
+  font-size: 12px;
+  color: var(--dv-ruler);
+  margin: 7px 0;
+}
+.dv-root .dv-attributes .dv-btn {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.dv-root .dv-attributes .dv-value {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-attributes .dv-dim {
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-aside .dv-attributes {
+  gap: 4px;
+}
+.dv-root .dv-aside .dv-attributes .dv-btn {
+  padding: 5px 8px;
+}
+.dv-root .dv-aside .dv-attributes .dv-subtitle {
+  margin: 4px 0;
+}
+.dv-root .dv-terms .dv-btn {
+  font-size: 12px;
+}
+.dv-root .dv-terms[open] {
+  margin-bottom: 10px;
+}
+.dv-root .dv-terms[open] .dv-btn {
+  margin-top: 3px;
+}
+.dv-root .dv-params dd,
+.dv-root .dv-params dt {
+  overflow-wrap: anywhere;
+}
+.dv-root .dv-matrix :is(.dv-netHeader, .dv-crossCell).dv-netOn .dv-btn {
+  border: 0;
+}
+.dv-root .dv-matrix tbody tr:hover > td:not(.dv-netOn) {
+  background: var(--dv-control);
+}
+.dv-root .dv-matrix tbody tr:hover > .dv-pinCell {
+  background: var(--dv-hover);
+}
+.dv-root .dv-matrix th.dv-deviceCell .dv-btn .dv-dim {
+  font-size: 11.5px;
+}
+.dv-root .dv-matrix .dv-btn:focus-visible {
+  outline: 2px solid var(--dv-ruler);
+  outline-offset: -2px;
+}
+@container (max-width: 680px) {
+  .dv-root:has(.dv-topology:not([hidden])) .dv-aside {
+    max-height: 340px;
+  }
+  .dv-root .dv-topology {
+    --dv-device-width: 103px;
+    --dv-pin-width: 64px;
+    height: 440px;
+  }
+  .dv-root .dv-matrix .dv-btn {
+    font-size: 12px;
+  }
+  .dv-root .dv-topIntro,
+  .dv-root .dv-topLegend,
+  .dv-root .dv-pager {
+    padding-inline: 10px;
+  }
+  .dv-root .dv-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dv-root .dv-aside {
+    max-height: 340px;
+    border-left: 0;
+    border-top: 1px solid var(--dv-line);
+  }
+  .dv-root .dv-canvas {
+    height: clamp(270px, 43vh, 410px);
+  }
+  .dv-root .dv-head .dv-tools {
+    margin-left: 0;
+    flex-basis: 100%;
+    justify-content: center;
+  }
+  .dv-root .dv-btn {
+    padding-inline: 9px;
+  }
+}
+
+/* Comparison panes reserve the drawing surface even when the tools wrap. */
+.dv-root.dv-compact .dv-content {
+  grid-template-columns: minmax(0, 1fr);
+}
+.dv-root.dv-compact .dv-head {
+  padding: 5px 10px;
+  justify-content: center;
+}
+.dv-root.dv-compact .dv-tools {
+  margin: 0;
+  gap: 4px;
+  justify-content: center;
+}
+.dv-root.dv-compact .dv-btn {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+.dv-root.dv-compact .dv-canvas {
+  height: clamp(220px, 30dvh, 320px);
+  min-height: 220px;
+  cursor: grab;
+}
+.dv-root.dv-compact .dv-canvas:active {
+  cursor: grabbing;
+}
+.dv-root.dv-compact .dv-status {
+  gap: 2px 8px;
+  padding: 6px 10px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.dv-root.dv-compact .dv-status .dv-dim {
+  display: none;
+}
+.dv-root.dv-compact .dv-selection {
+  border-top: 1px solid var(--dv-line);
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--dv-accent);
+  overflow-wrap: anywhere;
+}
+.dv-root.dv-compact .dv-aside {
+  border-left: 0;
+  max-height: 295px;
+}
+.dv-root.dv-compact .dv-warnings {
+  font-size: 11px;
+  padding: 6px 10px;
+  max-height: 4.4em;
+  overflow: auto;
+}

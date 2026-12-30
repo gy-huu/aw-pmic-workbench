@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <title>AW · 研发核心工作台 V1.3</title>
+    <link rel="stylesheet" href="/core.css" />
+    <link rel="stylesheet" href="/design_view.css" />
+    <link rel="stylesheet" href="/core_review.css" />
+    <link rel="stylesheet" href="/core_knowledge.css" />
+    <script src="/access.js" defer></script>
+    <script src="/design_view.js" defer></script>
+    <script src="/core_review.js" defer></script>
+    <script src="/core_knowledge.js" defer></script>
+    <script src="/core_collab.js" defer></script>
+    <script src="/core.js" defer></script>
+  </head>
+  <body class="aw-core">
+    <div class="core-shell" id="shell">
+      <div class="menu-backdrop" data-do="closeMenu" aria-hidden="true"></div>
+      <aside class="core-side" id="workspaceMenu">
+        <div class="core-brand">
+          <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+            <rect width="36" height="36" rx="10" fill="var(--mint)" />
+            <path fill="none" stroke="var(--on-mint)" stroke-width="3.5" d="M5 23h5V12h6v11h6V12h9" />
+          </svg>
+          <div><strong>AW 研发工作台</strong><small>CORE / 1.3</small></div>
+          <button class="plain menu" data-do="closeMenu" aria-label="关闭工作区菜单">✕</button>
+        </div>
+        <div class="project-picker">
+          <select id="project" aria-label="切换项目">
+            <option>未选择项目</option>
+          </select>
+          <button title="新建项目" aria-label="新建项目" data-do="project" class="ghost">＋</button>
+        </div>
+        <nav id="nav" aria-label="工作区"></nav>
+        <section class="side-section" id="knowledgeFunnel" aria-label="知识漏斗">
+          <button class="side-cap" data-do="knowledge" aria-controls="knowledgeDrawer">
+            <span>知识漏斗</span><small>向下更紧急 ↓</small>
+          </button>
+          <div id="knowledgeCounts"></div>
+        </section>
+        <section class="side-section" aria-label="运行中的工作">
+          <div class="side-cap"><span>运行中的工作</span><small id="runCount"></small></div>
+          <div id="roles"></div>
+        </section>
+        <section class="side-section" id="teamSidebar" aria-label="成员在线与四域版本" hidden></section>
+        <div class="bottom-tools">
+          <div id="model"></div>
+          <button class="sideBtn" data-do="nav" data-key="runs">工作记录</button>
+          <button class="sideBtn" data-do="guide">使用说明</button>
+          <button class="sideBtn" data-aw-lock>锁定</button>
+          <button class="sideBtn" data-do="shutdown">停止服务</button>
+        </div>
+      </aside>
+      <section class="core-body" id="workspaceBody">
+        <header class="core-bar">
+          <button class="plain menu" id="menuButton" data-do="menu" aria-label="工作区菜单"
+            aria-controls="workspaceMenu" aria-expanded="false">☰</button>
+          <div id="breadcrumb"></div>
+          <div class="goal-wrap" id="goalWrap" hidden>
+            <button class="ghost" id="goalChip" data-do="goal" aria-describedby="goalInfo" aria-haspopup="dialog"></button>
+            <div role="tooltip" id="goalInfo"></div>
+          </div>
+          <div class="links">
+            <button class="ghost" id="teamBadge" data-do="nav" data-key="team">个人项目 · 邀请同事</button>
+            <button id="routing" class="ghost routing-btn" data-do="modelRouting" aria-label="设置 · 主题与模型路由">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 2h4l.7 2.8 2.1 1.3 2.8-.8 2 3.4-2.1 2.1v2.4l2.1 2.1-2 3.4-2.8-.8-2.1 1.3L14 22h-4l-.7-2.8-2.1-1.3-2.8.8-2-3.4 2.1-2.1v-2.4L2.4 8.7l2-3.4 2.8.8 2.1-1.3Z" />
+                <circle cx="12" cy="12" r="3.5" />
+              </svg>
+            </button>
+            <button id="export" class="secondary" data-do="export" aria-label="导出交接包" title="导出交接包" hidden>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M12 3v11m-5-5 5 5 5-5M4 15v5h16v-5" />
+              </svg><span>导出交接包</span>
+            </button>
+            <button class="ghost" data-do="refresh" aria-label="刷新状态" title="刷新状态">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 10a9 9 0 1 0 0 4M21 4v6h-6" />
+              </svg>
+            </button>
+            <span id="sync" role="status">正在连接</span>
+          </div>
+        </header>
+        <div id="alert" class="alert" role="alert" hidden></div>
+        <main id="content" tabindex="-1"></main>
+      </section>
+    </div>
+    <div id="drawerBackdrop" data-do="closeDrawer" aria-hidden="true" hidden></div>
+    <aside id="knowledgeDrawer" class="aw-drawer" role="dialog" aria-modal="true" aria-label="知识库与设计演进" aria-hidden="true" inert>
+      <button type="button" class="drawer-close" data-do="closeDrawer" aria-label="关闭知识抽屉">✕</button>
+      <div class="drawer-host"></div>
+    </aside>
+    <aside id="inspector" class="aw-drawer" role="dialog" aria-modal="true" aria-label="图纸对照" aria-hidden="true" inert>
+      <button type="button" class="drawer-close" data-do="closeDrawer" aria-label="关闭图纸对照">✕</button>
+      <div class="drawer-host"></div>
+    </aside>
+    <div id="reviewPage" hidden></div>
+    <dialog class="core-dialog" id="panel"><div id="panelBody"></div></dialog>
+    <div id="toast" role="status" hidden></div>
+    <noscript>此本机页面需要启用 JavaScript，启用后请从桌面重新进入。</noscript>
+  </body>
+</html>

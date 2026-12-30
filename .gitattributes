@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+engine/office.js -text
+*.xlsx binary
+*.docx binary
+*.pdf binary

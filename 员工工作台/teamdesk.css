@@ -1,0 +1,135 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  color: #e1ebf5;
+  background: #091725;
+  font:
+    16px/1.85 'Microsoft YaHei',
+    sans-serif;
+}
+header {
+  background: #142739;
+  border-bottom: 1px solid #243948;
+  padding: 12px;
+}
+header > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  align-items: center;
+}
+header > div,
+section {
+  width: min(94%, 1100px);
+  margin: auto;
+}
+section {
+  padding: 40px 4px;
+}
+a,
+small,
+.kicker {
+  color: #66e4c5;
+  text-decoration: none;
+  font-size: 14px;
+}
+h1,
+h2 {
+  line-height: 1.35;
+}
+h2 {
+  font-size: 20px;
+}
+h1 {
+  font-size: clamp(24px, 4vw, 34px);
+}
+.cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(285px, 100%), 1fr));
+  gap: 16px;
+}
+article,
+aside {
+  background: #112333;
+  padding: 22px;
+  border-radius: 10px;
+  border: 1px solid #2c4454;
+}
+aside {
+  margin-top: 20px;
+  font-size: 14px;
+}
+p {
+  color: #adc5da;
+}
+.go {
+  background: #6be5c4;
+  border-radius: 7px;
+  color: #102537;
+  padding: 9px 15px;
+}
+code {
+  overflow-wrap: anywhere;
+}
+
+.entry-page {
+  color-scheme: dark;
+  font-size: 14px;
+  line-height: 1.65;
+}
+.entry-page > header {
+  padding-inline: 0;
+}
+.entry-page > header > div,
+.entry-page > section {
+  width: calc(100% - 32px);
+  max-width: 680px;
+}
+.entry-page > header > div {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.entry-page > section {
+  padding: 10vh 0 40px;
+}
+.entry-page h1 {
+  font-size: clamp(20px, 2.2vw, 24px);
+  margin: 8px 0 21px;
+}
+.entry-page article {
+  padding: 21px;
+}
+.entry-page p {
+  margin: 0 0 13px;
+}
+.entry-page .go {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 4px 13px;
+}
+@media (prefers-color-scheme: light) {
+  .entry-page {
+    color-scheme: light;
+    color: #192e40;
+    background: #f4f7fb;
+  }
+  .entry-page > header,
+  .entry-page article {
+    background: #fff;
+    border-color: #d7e2ec;
+  }
+  .entry-page p {
+    color: #344f66;
+  }
+  .entry-page a,
+  .entry-page .kicker {
+    color: #00755f;
+  }
+  .entry-page .go {
+    color: #fff;
+    background: #00755f;
+  }
+}
