@@ -297,8 +297,17 @@ scp eda_server:/work/export/review.json eda_server:/work/export/tran.csv .
 
 仅 PMIC 版提供这些接口。`GET /api/core?read=state` 返回环境 `cadenceEnv`、当前项目绑定 `projectCadence`、对话记录 `assistantHistory`、咨询模型标签 `assistantModel` 和跨项目作业摘要 `crossProjectRuns`。`POST /api/core` 支持保存环境 `saveCadenceEnv`、测试连接 `testCadenceEnv`、只读扫描 `scanCadenceProject`、新建局部项目 `quickCutInProject`、绑定现有项目 `bindProjectCadence`、问答 `askAssistant` 和清空本项目对话 `clearAssistant`。
 
-### 四级路由
-打开「设置 · 主题与模型路由」。选择本机 Codex CLI 或 Gemini，按**岗位 > 部门 > 中心 > 全局**解析。Gemini 密钥只在专用输入框填写，Windows 使用当前用户 DPAPI 保险箱加密，核对密钥来源及额度。配置变更用于新派工，已入队或重试沿用派工时的配置。禁止把密钥粘进提示、卡片、文件名和截图。
+### 全局默认与芯片研发岗位模型配置
+
+点顶栏「设置 · 主题与模型路由」，打开「设置 · 主题、环境与模型配置」弹窗。在这里统一管理外观主题、Cadence 服务器连接、全局模型技能库、Gemini API Key 和 AI 模型分配。
+
+1. 在「全局默认」中选择通道（本机 Codex CLI 或 Gemini API）、模型和推理强度。使用 Codex 时还可选择服务档位。也可一键选用快捷方案「全程统一继承全局」「架构与独立复核加强」或「Codex 设计 + Gemini 异构复核」。
+2. 下方按芯片研发职能分为四组「架构规划与前期预研」「电路设计与参数预算」「版图实现与寄生评估」「独立复核与经验沉淀」。展开相应分组，为单个岗位指定模型或推理强度。**单岗指定优先于全局默认**。点该行的「全部继承」可恢复该岗位的全局默认设置。
+3. 核对各岗位设置后点「保存模型路由」。配置变更用于新派工，已入队或重试的作业沿用派工时的配置。
+
+PMIC V1.0 不再显示旧版行政中心和部门层级。打开旧配置时，界面会将这两级的覆盖自动折算到对应研发岗位，保存时清空旧层级的覆盖。
+
+Gemini API Key 只填在专用输入框，Windows 使用当前用户的 DPAPI 保险箱加密保存。请核对密钥来源及额度，禁止把密钥粘进提示、卡片、文件名和截图。
 
 ### 先选本轮产出归宿
 

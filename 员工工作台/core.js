@@ -860,11 +860,11 @@
       !compact && profile.effort, !compact && profile.provider === 'codex' ? profile.tier : '',
     ].filter(Boolean).join(' · ');
   }
-  function routeRow(level, key, title, values) {
+  function routeRow(level, key, title, values, brief = '') {
     const global = level === 'global';
     const select = (k, text, choices) =>
       `<label class="form-group"><span>${text}</span><select data-setting="${k}" aria-label="${h(title + ' ' + text)}">
-      ${global ? '' : option('', '继承上级', values[k] || '')}
+      ${global ? '' : option('', pmic ? '继承全局' : '继承上级', values[k] || '')}
       ${choices.map(([v, label]) => option(v, label, values[k])).join('')}</select></label>`;
     const locked = state.modelPresets[values.provider] || Object.values(state.modelPresets).flat();
     const preset = values.model && !locked.includes(values.model) ? 'custom' : values.model;
@@ -873,8 +873,11 @@
       ['custom', '自定义标识…'],
     ];
     const modelSelect = select('model', '模型', models);
+    const subtitle = pmic
+      ? `<small class="route-brief">${global ? '所有未单独指定的芯片研发岗位均使用此配置' : h(brief)}</small>`
+      : global ? '<small>未覆盖的岗位均使用此设置</small>' : '';
     return `<div class="route-row" data-level="${level}" data-route="${h(key)}">
-      <div class="route-name"><b>${h(title)}</b>${global ? '<small>未覆盖的岗位均使用此设置</small>' :
+      <div class="route-name"><b>${h(title)}</b>${subtitle}${global ? '' :
         btn('inheritRoute', '全部继承', '', 'plain mini')}</div>
       ${select('provider', '通道', [['codex', 'Codex CLI'], ['gemini', 'Gemini API']])}
       <div class="route-model">${modelSelect}
@@ -891,7 +894,7 @@
     const global = row.dataset.level === 'global';
     if (changed === 'provider') {
       const items = state.modelPresets[channel.value] || Object.values(state.modelPresets).flat();
-      model.innerHTML = (global ? '' : option('', '继承上级', '')) +
+      model.innerHTML = (global ? '' : option('', pmic ? '继承全局' : '继承上级', '')) +
         items.map((s) => option(s, s === 'default' ? 'CLI 默认模型' : s)).join('') +
         option('custom', '自定义标识…');
       model.value = channel.value ? items[0] : '';
@@ -902,7 +905,9 @@
     }
     custom.hidden = model.value !== 'custom';
     get('tier').disabled = channel.value === 'gemini';
-    if (get('tier').disabled) get('tier').value = global ? 'default' : '';
+    // A saved Codex tier can still apply to a child of a Gemini default.
+    if (get('tier').disabled && (!pmic || changed === 'provider' || changed === 'model'))
+      get('tier').value = global ? 'default' : '';
     row.classList.toggle('is-set', global || [...row.querySelectorAll('select')].some((s) => s.value));
   }
   function keyStatus(status) {
@@ -939,6 +944,10 @@
       $('keyStatus').textContent = keyStatus(result.gemini);
       $('clearProviderKey').disabled = !canClearKey(result.gemini);
       $('keyNotice').textContent = clear ? '已清除本机密钥。' : '已加密保存。仅显示配置状态。';
+      if (pmic) {
+        form.querySelector('[data-gemini-status]').innerHTML = pmicGeminiTag(result.gemini);
+        syncPmicKeyNotice(form);
+      }
       if (!form.dataset.routeDirty) delete form.dataset.unsaved;
       // The key operation has committed. Do not keep the inputs inert while the
       // independent project poll refreshes its cursor.
@@ -1084,6 +1093,126 @@
       form.inert = false;
     }
   }
+  function coreRouteGroups(initialSnapshot) {
+    const groups = [
+      ['centers', '按中心配置', [...new Set([...state.roles.map((r) => r.center), '验证中心', '产品中心', '管理中心', 'AI中心'])]],
+      ['departments', '按部门配置', [...new Set(state.roles.map((r) => r.department))]],
+      ['workers', '展开单个员工岗位', state.roles.map((r) => r.id)],
+    ];
+    return groups.map(([level, title, keys]) => `<details class="route-group" data-group="${level}" ${level === 'centers' ? 'open' : ''}>
+      <summary>${h(title)} · ${keys.length}</summary>${keys.map((k) => routeRow(level, k,
+        level === 'workers' ? role(k).name + ' · ' + role(k).role : k, initialSnapshot[level][k] || {})).join('')}</details>`).join('');
+  }
+  function pmicGeminiTag(key) {
+    return key.configured ? tag('Gemini API 已配置', 'ok') : tag('Gemini API 未配置', 'muted');
+  }
+  function syncPmicKeyNotice(form) {
+    const provider = form.querySelector('[data-route="tech_challenge"] [data-setting=provider]')?.value;
+    const notice = form.querySelector('#keyNotice');
+    const reminder = notice.querySelector('strong');
+    if (provider === 'gemini' && !state.providers.gemini.configured) {
+      if (!reminder) notice.insertAdjacentHTML('afterbegin',
+        '<strong class="amber">请先加密保存 Gemini API Key，再向砚衡派发独立复核。 </strong>');
+    } else reminder?.remove();
+  }
+  function pmicWorkerRoute(snapshot, worker) {
+    // Fold only overrides. Inherited fields must keep following the global row after migration.
+    const center = worker.center === 'AI 中心' ? 'AI中心' : worker.center;
+    const values = {};
+    for (const layer of [snapshot.centers[center], snapshot.departments[worker.department], snapshot.workers[worker.id]]) {
+      if (!layer) continue;
+      if (layer.provider && layer.provider !== (values.provider || snapshot.global.provider)) {
+        // model_router._override resets the model even when a later layer switches back to the global channel.
+        delete values.model;
+        const first = state.modelPresets[layer.provider][0];
+        if (layer.provider === snapshot.global.provider && first !== snapshot.global.model) values.model = first;
+      }
+      Object.assign(values, layer);
+    }
+    return values;
+  }
+  function pmicRouteGroups(snapshot) {
+    const groups = [
+      ['pmic-arch', '架构规划与前期预研', [
+        ['architect', '明澈 · 系统架构', '全芯片架构拓扑、模块预算及「芯助」工程问答基线'],
+        ['research', '鹤归 · 规格与资料调研', '厘清规格事实、待确认假设与边界反例'],
+        ['feasibility', '墨芯 · 拓扑与可行性预研', '候选路线定量对比、损耗估算与最小验证'],
+      ]],
+      ['pmic-circuit', '电路设计与参数预算', [
+        ['design', '昭明 · 电路实现', '子模块电路拓扑、器件参数推导与待验工况'],
+        ['rd_budget', '衡岳 · 误差与功耗预算', '数量级、单位、精度/效率预算与补测判据'],
+        ['rd_interface', '端宁 · 跨模块接口核查', '模块引脚信号、时序电平与上下游版本依赖'],
+      ]],
+      ['pmic-layout', '版图实现与寄生评估', [
+        ['layout', '扶摇 · 版图物理实现', '功率大电流回路、对称匹配、面积与可制造性'],
+        ['rd_floorplan', '疏影 · 布局与隔离规划', '模块摆位、开关噪声/热隔离与功率地回流路径'],
+        ['rd_interconnect', '循迹 · 关键互连与寄生审查', 'SW/敏感走线寄生、过孔电流密度与可靠性检查'],
+      ]],
+      ['pmic-verify', '独立复核与经验沉淀', [
+        ['tech_challenge', '砚衡 · 独立复核与验算', '挑战设计假设、核验 aw-calc 公式与硬边界冲突'],
+        ['knowledge', '逐光 · 模块经验提炼', '汇总可接续结论并提炼待核模块经验草稿卡'],
+      ]],
+    ];
+    const remaining = new Map(state.roles.map((r) => [r.id, r]));
+    const render = (r, title, brief) => routeRow('workers', r.id, title, pmicWorkerRoute(snapshot, r), brief);
+    return groups.map(([id, title, members], index) => {
+      const rows = [];
+      for (const [key, name, brief] of members) {
+        const r = remaining.get(key);
+        if (r) rows.push(render(r, name, brief));
+        remaining.delete(key);
+      }
+      if (index === groups.length - 1) {
+        for (const r of remaining.values()) rows.push(render(r, [r.name, r.role].filter(Boolean).join(' · ') || r.id, r.brief));
+      }
+      return `<details class="route-group pmic-route-group" data-group="${id}">
+        <summary><span>${title} <small>${rows.length} 岗</small></span><span class="route-group-badge" data-group-badge></span></summary>
+        ${rows.join('')}</details>`;
+    }).join('');
+  }
+  function syncPmicGroups(form, expandOverrides = false) {
+    syncPmicKeyNotice(form);
+    const globalProvider = form.querySelector('[data-level=global] [data-setting=provider]').value;
+    for (const row of form.querySelectorAll('[data-level=workers]')) {
+      const provider = row.querySelector('[data-setting=provider]').value;
+      const inherit = row.querySelector('[data-setting=model] option[value=""]');
+      inherit.textContent = provider && provider !== globalProvider ? '通道默认' : '继承全局';
+    }
+    for (const group of form.querySelectorAll('.pmic-route-group')) {
+      const count = group.querySelectorAll('.route-row.is-set').length;
+      const badge = group.querySelector('[data-group-badge]');
+      badge.textContent = count ? `已自定义 ${count} 岗` : '全部继承全局';
+      badge.classList.toggle('active', count > 0);
+      if (expandOverrides) group.open = count > 0;
+    }
+  }
+  const pmicRoutePresets = {
+    all_global: { label: '全程统一继承全局', workers: {} },
+    strict_review: {
+      label: '架构与独立复核加强（推荐）',
+      workers: { architect: { effort: 'high' }, tech_challenge: { effort: 'high' } },
+    },
+    cross_review: {
+      label: 'Codex 设计 + Gemini 异构复核',
+      global: { provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium', tier: 'priority' },
+      workers: { tech_challenge: { provider: 'gemini', model: 'gemini-4-carbon', effort: 'high' } },
+    },
+  };
+  function applyPmicPreset(form, id) {
+    const preset = pmicRoutePresets[id];
+    for (const row of form.querySelectorAll('.route-row')) {
+      const { level, route } = row.dataset;
+      const values = level === 'global' ? preset.global : preset.workers[route] || {};
+      if (values) {
+        row.querySelector('[data-setting=provider]').value = values.provider || '';
+        syncRoute(row, 'provider'); // Rebuild model choices and clear any custom identifier.
+        for (const select of row.querySelectorAll('select')) select.value = values[select.dataset.setting] || '';
+      }
+      syncRoute(row);
+    }
+    syncPmicGroups(form, true);
+    form.dataset.routeDirty = form.dataset.unsaved = '1';
+  }
   function modelRouting() {
     const appearance = `<label class="theme-setting"><span><b>外观主题</b><small>仅在本机保存，选择后立即生效</small></span>
       <select name="theme" aria-label="外观主题">${Object.entries(themes)
@@ -1099,14 +1228,19 @@
     if (!state.modelRouting || offline)
       return bindTheme(modal('设置', appearance + note('连接本机工作台后可设置模型路由。')));
     const initialSnapshot = structuredClone(state.modelRouting);
-    const groups = [
-      ['centers', '按中心配置', [...new Set([...state.roles.map((r) => r.center), '验证中心', '产品中心', '管理中心', 'AI中心'])]],
-      ['departments', '按部门配置', [...new Set(state.roles.map((r) => r.department))]],
-      ['workers', '展开单个员工岗位', state.roles.map((r) => r.id)],
-    ];
     const key = state.providers.gemini;
-    const body = `<div class="route-intro">${tag(state.providers.codex.available ? 'Codex CLI 可用' : '未找到 Codex CLI',
-      state.providers.codex.available ? 'ok' : 'warn')}<span>岗位优先，其次是部门、中心，最后使用全局默认。保存后对下一次预览生效，已派工作不变。</span></div>
+    const codex = tag(state.providers.codex.available ? 'Codex CLI 可用' : '未找到 Codex CLI',
+      state.providers.codex.available ? 'ok' : 'warn');
+    const legacy = pmic && [initialSnapshot.centers, initialSnapshot.departments]
+      .some((level) => Object.values(level).some((entry) => Object.keys(entry).length));
+    const settings = pmic ? `<div class="pmic-route-settings">${appearance}
+      ${skillLibraryButton('🧩 全局模型技能库（' + (state.skills?.length || 0) + '）')}</div>
+      <div class="route-intro pmic-route-status">${codex}<span data-gemini-status>${pmicGeminiTag(key)}</span>
+        <span>芯助顾问：${h(state.assistantModel || state.model || '未就绪')}</span>
+        <span>规格书提炼：${h(state.ingestReady && state.ingestModel ? state.ingestModel : '本机规则模板')}</span>
+        <small>单岗指定优先于全局默认；保存后对下一次预览与派工生效，在途作业不变。</small>
+      </div>` : appearance + `<div class="route-intro">${codex}<span>岗位优先，其次是部门、中心，最后使用全局默认。保存后对下一次预览生效，已派工作不变。</span></div>`;
+    const body = `${settings}
       ${state.warning ? note(state.warning, true) : ''}
       <section class="vault"><div class="row"><h3>Gemini API Key</h3><span id="keyStatus">${h(keyStatus(key))}</span></div>
         <div class="vault-controls"><input type="password" id="providerKey" maxlength="512" autocomplete="off"
@@ -1115,21 +1249,26 @@
         ${btn('clearProviderKey', '清除密钥', '', 'ghost', 'id="clearProviderKey" ' + (canClearKey(key) ? '' : 'disabled'))}</div>
         <small id="keyNotice" role="status">密钥单独保存。Gemini 将收到该岗位的工作包和获准查阅的资料，使用前请确认外发范围。</small>
       </section>
-      ${skillLibraryButton('🧩 全局模型技能库（' + (state.skills?.length || 0) + '）')}
+      ${legacy ? note('检测到旧版中心/部门级路由覆盖，已自动折算至对应芯片研发岗位；保存后将清理旧版中心/部门层级。', true) : ''}
       ${routeRow('global', '', '全局默认', initialSnapshot.global)}
       <p class="notice-text">Gemini Helium 与 3.5 Flash Lite 的极高强度会按 high 执行。实际参数以派工预览为准。</p>
-      ${groups.map(([level, title, keys]) => `<details class="route-group" data-group="${level}" ${level === 'centers' ? 'open' : ''}>
-      <summary>${h(title)} · ${keys.length}</summary>${keys.map((k) => routeRow(level, k,
-        level === 'workers' ? role(k).name + ' · ' + role(k).role : k, initialSnapshot[level][k] || {})).join('')}</details>`).join('')}`;
-    const form = modal('设置 · 模型与部门路由', appearance + body, '保存模型路由', async () => {
+      ${pmic ? `<div class="pmic-route-presets"><b>一键快捷配置</b>
+        ${Object.entries(pmicRoutePresets).map(([id, preset]) =>
+          btn('pmicPreset', preset.label, id, id === 'strict_review' ? 'secondary' : '', `data-pmic-preset="${id}"`)).join('')}
+      </div>${pmicRouteGroups(initialSnapshot)}` : coreRouteGroups(initialSnapshot)}`;
+    const saveRouting = async () => {
       if ($('providerKey').value) throw Error('请先单独加密保存或清空密钥输入框。');
       if (!sameRouting(initialSnapshot, state.modelRouting))
         throw Error('模型路由已在其他窗口修改，请关闭后重新打开并核对最新设置。');
       const routing = structuredClone(initialSnapshot);
+      if (pmic) {
+        routing.centers = {};
+        routing.departments = {};
+      }
       for (const row of form.querySelectorAll('.route-row')) {
         const values = {};
         for (const select of row.querySelectorAll('select')) {
-          if (select.disabled || !select.value) continue;
+          if ((!pmic && select.disabled) || !select.value) continue;
           const setting = select.dataset.setting;
           if (setting === 'model' && select.value === 'custom') {
             const input = row.querySelector('[data-setting=custom]');
@@ -1151,19 +1290,27 @@
       close();
       await refresh(project(), true);
       toast('已保存路由。下一次预览将按新设置分配模型。');
-    }, true);
+    };
+    const form = pmic
+      ? modal('设置 · 主题、环境与模型配置', body, '保存模型配置', saveRouting, true)
+      : modal('设置 · 模型与部门路由', body, '保存模型路由', saveRouting, true);
     bindTheme(form);
+    if (pmic) form.classList.add('pmic-routing');
     for (const row of form.querySelectorAll('.route-row')) {
       const custom = row.querySelector('[data-setting=custom]');
       if (!custom.hidden) row.querySelector('[data-setting=model]').value = 'custom';
       syncRoute(row);
     }
+    if (pmic) syncPmicGroups(form, true);
     form.addEventListener('input', (e) => {
       if (e.target.matches('[data-setting]')) form.dataset.routeDirty = '1';
     });
     form.onchange = (e) => {
       const row = e.target.closest('.route-row');
-      if (row) syncRoute(row, e.target.dataset.setting);
+      if (row) {
+        syncRoute(row, e.target.dataset.setting);
+        if (pmic) syncPmicGroups(form);
+      }
     };
     $('providerKey').onkeydown = (event) => {
       if (event.key === 'Enter') {
@@ -7806,10 +7953,14 @@
       case 'saveProviderKey':
       case 'clearProviderKey':
         return changeProviderKey(k === 'clearProviderKey');
+      case 'pmicPreset':
+        if (pmic) applyPmicPreset(b.form, key);
+        return;
       case 'inheritRoute': {
         const row = b.closest('.route-row');
         for (const select of row.querySelectorAll('select')) select.value = '';
         syncRoute(row, 'provider');
+        if (pmic) syncPmicGroups(b.form);
         $('panelForm').dataset.routeDirty = $('panelForm').dataset.unsaved = '1';
         return;
       }
