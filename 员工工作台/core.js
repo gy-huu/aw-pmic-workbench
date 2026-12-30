@@ -610,6 +610,25 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 20000);
   }
   let companion = null, sheetSource = null;
+  function readerRange(pane) {
+    const selection = window.getSelection();
+    if (!pane || !selection?.rangeCount || selection.isCollapsed) return null;
+    const range = selection.getRangeAt(0);
+    // A textarea's own selected characters are not a selection in the report.
+    return !range.collapsed && range.intersectsNode(pane) && range.toString() ? range : null;
+  }
+  function readerDelivery(stepId) {
+    const pane = $('flowReader');
+    const delivery = pane?.querySelector('.task-block[data-step="' + CSS.escape(stepId) +
+      '"] > pre.word[data-result-step="' + CSS.escape(stepId) + '"][data-result-version]');
+    // A pending poll may have superseded the selected text before the reader can repaint.
+    if (delivery && pane.pendingRun) {
+      const step = pane.pendingRun.steps.find((s) => s.id === stepId);
+      const latest = step?.history.findLast((entry) => entry.kind === 'result');
+      if (latest?.version !== Number(delivery.dataset.resultVersion)) return null;
+    }
+    return delivery;
+  }
   function revealDockContext() {
     if (companion) {
       // Switching to a shorter pane can leave the deliverable below its sticky footer.
@@ -618,7 +637,15 @@
       $('subPanel').querySelector('textarea')?.scrollIntoView({ block: 'nearest' });
     } else if ($('panel').classList.contains('is-docked')) {
       if (pmic && $('panelForm')?.classList.contains('run-companion')) {
-        $('flowReader')?.querySelector('.is-acting > pre.word, .is-acting > summary')?.scrollIntoView({ block: 'nearest' });
+        const pane = $('flowReader'), selection = readerRange(pane);
+        if (selection && pane.contains(selection.commonAncestorContainer)) {
+          const box = pane.getBoundingClientRect(), passage = selection.getBoundingClientRect();
+          if (passage.top < box.top || passage.bottom > box.bottom)
+            pane.scrollTop += passage.top - box.top - Math.max(0, (box.height - passage.height) / 2);
+          return;
+        }
+        const report = pane?.querySelector('.is-acting[open] > pre.word');
+        (report || pane?.querySelector('.is-acting > summary'))?.scrollIntoView({ block: 'nearest' });
         return;
       }
       sheetSource?.scrollIntoView({ block: 'nearest' });
@@ -662,7 +689,7 @@
     toolbar.querySelector('[data-do=quoteSelection]').addEventListener('mousedown', (e) => e.preventDefault());
     (textarea.closest('.form-group') || textarea).before(toolbar);
   }
-  function quoteSelection(target) {
+  function quoteSelection(target, replaceAll = false) {
     const scope = companion ? $('subPanel') : $('panelForm');
     // Proposal forms have several textareas before the review note.
     const textarea = scope.querySelector('textarea[name="' + CSS.escape(target || 'note') + '"]') ||
@@ -672,7 +699,19 @@
     if (!sel) return toast('请先在报告或页面中划选需要引用的文字。');
     const archText = scope.matches('.arch-distill, .run-companion') && textarea.name === 'text';
     const excerpt = textarea.name === 'excerpt' || archText, value = textarea.value;
-    let start = textarea.selectionStart, end = textarea.selectionEnd;
+    let start = replaceAll ? 0 : textarea.selectionStart, end = replaceAll ? value.length : textarea.selectionEnd;
+    let changeVersion = false;
+    if (pmic && scope.classList.contains('run-companion')) {
+      const delivery = readerDelivery(scope.dataset.stepId);
+      if (!delivery?.contains(selection.anchorNode) || !delivery.contains(selection.focusNode))
+        return toast('请仅在当前步骤的交付正文中划选，不能跨步骤或引用历史版本。', true);
+      if (delivery.dataset.resultVersion !== scope.dataset.stepVersion) {
+        // Explicitly replacing the whole excerpt also discards all old source text.
+        if (!archText || (value.trim() && (start !== 0 || end !== value.length)))
+          return toast('交付版本已变化，不能混合引用。请先清空旧摘录或重新打开面板。', true);
+        changeVersion = true;
+      }
+    }
     const append = excerpt && start === end;
     if (append) start = end = value.length;
     const prefix = (!excerpt || append) && start && value[start - 1] !== '\n' ? '\n' : '';
@@ -681,17 +720,19 @@
     if (archText && sel.length > available) return tell('选文超过剩余字数，请缩短选文后再引用。');
     const text = excerpt ? short(sel, Infinity, available, '') : `针对「${short(sel, 320)}」：`;
     if (!text || text.length > available) return tell('剩余字数不足，请缩短选文或精简已填内容。');
-    const step = archText && scope.dataset.stepId && $('flowReader')?.querySelector(
-      '[data-step="' + CSS.escape(scope.dataset.stepId) + '"]');
-    const quotedStep = step && step.contains(selection.anchorNode) && step.contains(selection.focusNode);
+    if (changeVersion) {
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      start = end = 0;
+    }
     textarea.setRangeText(prefix + text, start, end, 'end');
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    if (quotedStep) textarea.dispatchEvent(new Event('quoteSelection'));
     textarea.focus();
   }
   function resetDock(dialog) {
     dialog.classList.remove('is-docked', 'has-subpanel');
     delete dialog.dataset.subdock;
+    $('nav').inert = false;
   }
   function modal(title, body, submitLabel = '', action = null, large = false, opts = {}) {
     setMenu(false);
@@ -734,6 +775,9 @@
       const submit = $('confirmAction');
       submit.disabled = true;
       form.dataset.busy = '1';
+      // The dock leaves the report selectable, but guardSheet would swallow navigation
+      // between confirmation and the save receipt. Expose that busy state to the menu.
+      if (opts.dockable) $('nav').inert = true;
       scope.inert = true;
       $('panelError').textContent = '';
       try {
@@ -741,6 +785,7 @@
       } catch (e) {
         if (serial === modalSerial) tell(e.message || '保存结果不明，请核对记录。');
       } finally {
+        if (opts.dockable && serial === modalSerial) $('nav').inert = false;
         if (form.isConnected) {
           submit.disabled = false;
           scope.inert = false;
@@ -752,6 +797,10 @@
       if (runStep) {
         form.classList.add('run-companion');
         form.dataset.stepId = runStep;
+        form.dataset.stepVersion = readerDelivery(runStep)?.dataset.resultVersion || '';
+        form.querySelectorAll('.dock-pill').forEach((pill) => pill.addEventListener('mousedown', (e) => {
+          if (readerRange($('flowReader'))) e.preventDefault();
+        }));
         $('flowReader').querySelector('[data-step="' + CSS.escape(runStep) + '"]')?.classList.add('is-acting');
       }
       feedbackTools(form, opts.quoteTarget);
@@ -946,7 +995,7 @@
       $('keyNotice').textContent = clear ? '已清除本机密钥。' : '已加密保存。仅显示配置状态。';
       if (pmic) {
         form.querySelector('[data-gemini-status]').innerHTML = pmicGeminiTag(result.gemini);
-        syncPmicKeyNotice(form);
+        syncPmicGroups(form);
       }
       if (!form.dataset.routeDirty) delete form.dataset.unsaved;
       // The key operation has committed. Do not keep the inputs inert while the
@@ -1106,14 +1155,19 @@
   function pmicGeminiTag(key) {
     return key.configured ? tag('Gemini API 已配置', 'ok') : tag('Gemini API 未配置', 'muted');
   }
-  function syncPmicKeyNotice(form) {
-    const provider = form.querySelector('[data-route="tech_challenge"] [data-setting=provider]')?.value;
+  function syncPmicKeyNotice(form, usesGemini) {
+    const configured = state.providers.gemini.configured;
+    form.querySelector('#keyStatus').classList.toggle('is-configured', configured);
     const notice = form.querySelector('#keyNotice');
     const reminder = notice.querySelector('strong');
-    if (provider === 'gemini' && !state.providers.gemini.configured) {
+    if (usesGemini && !configured) {
       if (!reminder) notice.insertAdjacentHTML('afterbegin',
-        '<strong class="amber">请先加密保存 Gemini API Key，再向砚衡派发独立复核。 </strong>');
+        '<strong class="amber">有岗位正在使用 Gemini，请先加密保存 Gemini API Key 再派工。 </strong>');
     } else reminder?.remove();
+  }
+  function legacyKnowledgeXhigh(snapshot, worker) {
+    return worker.id === 'knowledge' && !snapshot.workers.knowledge?.effort &&
+      (snapshot.departments[worker.department]?.effort || snapshot.centers['知识中心']?.effort) === 'xhigh';
   }
   function pmicWorkerRoute(snapshot, worker) {
     // Fold only overrides. Inherited fields must keep following the global row after migration.
@@ -1129,6 +1183,8 @@
       }
       Object.assign(values, layer);
     }
+    // Small-card extraction has a shorter time budget. Respect an explicit worker choice.
+    if (legacyKnowledgeXhigh(snapshot, worker)) values.effort = 'high';
     return values;
   }
   function pmicRouteGroups(snapshot) {
@@ -1166,24 +1222,54 @@
         for (const r of remaining.values()) rows.push(render(r, [r.name, r.role].filter(Boolean).join(' · ') || r.id, r.brief));
       }
       return `<details class="route-group pmic-route-group" data-group="${id}">
-        <summary><span>${title} <small>${rows.length} 岗</small></span><span class="route-group-badge" data-group-badge></span></summary>
+        <summary><span>${title} <small>${rows.length} 岗</small></span>
+          <span class="route-group-dist"></span><span class="route-group-badge" data-group-badge></span></summary>
         ${rows.join('')}</details>`;
     }).join('');
   }
-  function syncPmicGroups(form, expandOverrides = false) {
-    syncPmicKeyNotice(form);
-    const globalProvider = form.querySelector('[data-level=global] [data-setting=provider]').value;
-    for (const row of form.querySelectorAll('[data-level=workers]')) {
-      const provider = row.querySelector('[data-setting=provider]').value;
-      const inherit = row.querySelector('[data-setting=model] option[value=""]');
-      inherit.textContent = provider && provider !== globalProvider ? '通道默认' : '继承全局';
+  // Only routing fields participate in preset comparison and undo. Never capture the key input.
+  function pmicRouteValues(form) {
+    const routes = { workers: {} };
+    for (const row of form.querySelectorAll('.route-row')) {
+      const values = {};
+      for (const select of row.querySelectorAll('select')) {
+        if (select.value) values[select.dataset.setting] = select.value;
+      }
+      if (values.model === 'custom') values.custom = row.querySelector('[data-setting=custom]').value;
+      if (row.dataset.level === 'global') routes.global = values;
+      else if (Object.keys(values).length) routes.workers[row.dataset.route] = values;
     }
+    return routes;
+  }
+  function syncPmicGroups(form, expandOverrides = false) {
+    const routes = pmicRouteValues(form), globalProvider = routes.global.provider;
+    let usesGemini = false;
     for (const group of form.querySelectorAll('.pmic-route-group')) {
+      const distribution = { codex: 0, gemini: 0 };
+      for (const row of group.querySelectorAll('[data-level=workers]')) {
+        const effectiveProvider = routes.workers[row.dataset.route]?.provider || globalProvider;
+        distribution[effectiveProvider]++;
+        row.querySelector('[data-setting=tier]').disabled = effectiveProvider === 'gemini';
+        const inherit = row.querySelector('[data-setting=model] option[value=""]');
+        inherit.textContent = effectiveProvider !== globalProvider ? '通道默认' : '继承全局';
+      }
+      usesGemini ||= distribution.gemini > 0;
+      group.querySelector('.route-group-dist').textContent = [
+        distribution.codex && `Codex × ${distribution.codex}`,
+        distribution.gemini && `Gemini × ${distribution.gemini}`,
+      ].filter(Boolean).join(' · ');
       const count = group.querySelectorAll('.route-row.is-set').length;
       const badge = group.querySelector('[data-group-badge]');
       badge.textContent = count ? `已自定义 ${count} 岗` : '全部继承全局';
       badge.classList.toggle('active', count > 0);
       if (expandOverrides) group.open = count > 0;
+    }
+    syncPmicKeyNotice(form, usesGemini);
+    for (const button of form.querySelectorAll('[data-pmic-preset]')) {
+      const preset = pmicRoutePresets[button.dataset.pmicPreset];
+      const active = sameRouting(routes.workers, preset.workers) && (!preset.global || sameRouting(routes.global, preset.global));
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
     }
   }
   const pmicRoutePresets = {
@@ -1198,8 +1284,7 @@
       workers: { tech_challenge: { provider: 'gemini', model: 'gemini-4-carbon', effort: 'high' } },
     },
   };
-  function applyPmicPreset(form, id) {
-    const preset = pmicRoutePresets[id];
+  function setPmicRoutes(form, preset) {
     for (const row of form.querySelectorAll('.route-row')) {
       const { level, route } = row.dataset;
       const values = level === 'global' ? preset.global : preset.workers[route] || {};
@@ -1207,11 +1292,42 @@
         row.querySelector('[data-setting=provider]').value = values.provider || '';
         syncRoute(row, 'provider'); // Rebuild model choices and clear any custom identifier.
         for (const select of row.querySelectorAll('select')) select.value = values[select.dataset.setting] || '';
+        if (values.model === 'custom') row.querySelector('[data-setting=custom]').value = values.custom;
       }
       syncRoute(row);
     }
     syncPmicGroups(form, true);
+  }
+  function clearPmicPresetUndo(form) {
+    delete form.routeUndo;
+    form.querySelector('.pmic-preset-undo').hidden = true;
+  }
+  function applyPmicPreset(form, id) {
+    const preset = pmicRoutePresets[id], previous = pmicRouteValues(form);
+    const changed = Object.keys(previous.workers).filter((key) =>
+      !sameRouting(previous.workers[key], preset.workers[key])).length;
+    if (changed) {
+      form.routeUndo = {
+        previous, dirty: form.dataset.routeDirty,
+        expanded: [...form.querySelectorAll('.pmic-route-group[open]')].map((group) => group.dataset.group),
+      };
+      const hint = form.querySelector('.pmic-preset-undo');
+      hint.querySelector('span').textContent = `已套用预设（覆盖 ${changed} 岗原配置）`;
+      hint.hidden = false;
+    } else clearPmicPresetUndo(form);
+    setPmicRoutes(form, preset);
     form.dataset.routeDirty = form.dataset.unsaved = '1';
+  }
+  function undoPmicPreset(form) {
+    if (!form.routeUndo) return;
+    const { previous, dirty, expanded } = form.routeUndo;
+    setPmicRoutes(form, previous);
+    for (const group of form.querySelectorAll('.pmic-route-group')) group.open = expanded.includes(group.dataset.group);
+    if (!dirty) {
+      delete form.dataset.routeDirty;
+      if (!$('providerKey').value) delete form.dataset.unsaved;
+    }
+    clearPmicPresetUndo(form);
   }
   function modelRouting() {
     const appearance = `<label class="theme-setting"><span><b>外观主题</b><small>仅在本机保存，选择后立即生效</small></span>
@@ -1234,11 +1350,13 @@
     const legacy = pmic && [initialSnapshot.centers, initialSnapshot.departments]
       .some((level) => Object.values(level).some((entry) => Object.keys(entry).length));
     const settings = pmic ? `<div class="pmic-route-settings">${appearance}
-      ${skillLibraryButton('🧩 全局模型技能库（' + (state.skills?.length || 0) + '）')}</div>
+      <section class="panel route-skills"><h3>模型技能</h3>
+        ${skillLibraryButton('🧩 全局模型技能库（' + (state.skills?.length || 0) + '）')}
+        <small>技能单独保存，立即生效</small></section></div>
       <div class="route-intro pmic-route-status">${codex}<span data-gemini-status>${pmicGeminiTag(key)}</span>
         <span>芯助顾问：${h(state.assistantModel || state.model || '未就绪')}</span>
         <span>规格书提炼：${h(state.ingestReady && state.ingestModel ? state.ingestModel : '本机规则模板')}</span>
-        <small>单岗指定优先于全局默认；保存后对下一次预览与派工生效，在途作业不变。</small>
+        <small>模型配置点击底部保存生效。单岗指定优先于全局默认，适用于下一次预览与派工，在途作业不变。</small>
       </div>` : appearance + `<div class="route-intro">${codex}<span>岗位优先，其次是部门、中心，最后使用全局默认。保存后对下一次预览生效，已派工作不变。</span></div>`;
     const body = `${settings}
       ${state.warning ? note(state.warning, true) : ''}
@@ -1254,8 +1372,9 @@
       <p class="notice-text">Gemini Helium 与 3.5 Flash Lite 的极高强度会按 high 执行。实际参数以派工预览为准。</p>
       ${pmic ? `<div class="pmic-route-presets"><b>一键快捷配置</b>
         ${Object.entries(pmicRoutePresets).map(([id, preset]) =>
-          btn('pmicPreset', preset.label, id, id === 'strict_review' ? 'secondary' : '', `data-pmic-preset="${id}"`)).join('')}
-      </div>${pmicRouteGroups(initialSnapshot)}` : coreRouteGroups(initialSnapshot)}`;
+          btn('pmicPreset', preset.label, id, '', `data-pmic-preset="${id}"`)).join('')}
+      </div><div class="pmic-preset-undo" hidden><span role="status"></span>
+        ${btn('undoPmicPreset', '撤销本次预设', '', 'plain mini')}</div>${pmicRouteGroups(initialSnapshot)}` : coreRouteGroups(initialSnapshot)}`;
     const saveRouting = async () => {
       if ($('providerKey').value) throw Error('请先单独加密保存或清空密钥输入框。');
       if (!sameRouting(initialSnapshot, state.modelRouting))
@@ -1286,7 +1405,10 @@
         else if (Object.keys(values).length) routing[level][route] = values;
         else delete routing[level][route];
       }
-      await post({ action: 'saveModelRouting', routing, expectedRouting: initialSnapshot });
+      const request = { action: 'saveModelRouting', routing, expectedRouting: initialSnapshot };
+      if (pmic && legacyKnowledgeXhigh(initialSnapshot, role('knowledge')) && routing.workers.knowledge?.effort === 'xhigh')
+        request.knowledgeEffortExplicit = true;
+      await post(request);
       close();
       await refresh(project(), true);
       toast('已保存路由。下一次预览将按新设置分配模型。');
@@ -1295,7 +1417,11 @@
       ? modal('设置 · 主题、环境与模型配置', body, '保存模型配置', saveRouting, true)
       : modal('设置 · 模型与部门路由', body, '保存模型路由', saveRouting, true);
     bindTheme(form);
-    if (pmic) form.classList.add('pmic-routing');
+    if (pmic) {
+      form.classList.add('pmic-routing');
+      form.querySelector('.pmic-route-settings .pa-dialog')?.insertAdjacentHTML('beforeend',
+        '<small>环境单独保存，立即生效</small>');
+    }
     for (const row of form.querySelectorAll('.route-row')) {
       const custom = row.querySelector('[data-setting=custom]');
       if (!custom.hidden) row.querySelector('[data-setting=model]').value = 'custom';
@@ -1303,7 +1429,10 @@
     }
     if (pmic) syncPmicGroups(form, true);
     form.addEventListener('input', (e) => {
-      if (e.target.matches('[data-setting]')) form.dataset.routeDirty = '1';
+      if (e.target.matches('[data-setting]')) {
+        form.dataset.routeDirty = '1';
+        if (pmic) clearPmicPresetUndo(form);
+      }
     });
     form.onchange = (e) => {
       const row = e.target.closest('.route-row');
@@ -1852,7 +1981,7 @@
       const attrs = `data-from="${h(flow.from)}" data-to="${h(flow.to)}" data-trunk="${trunk}"`;
       const d = points.map(([x, y], i) => !i ? `M${x} ${y}` : x === points[i - 1][0] ? 'V' + y : 'H' + x).join('');
       paths.push(`<g class="arch-svg-flow" ${attrs} data-kind="${h(flow.kind)}">
-        <title>${h(flow.label)}</title><path d="${d}" marker-end="url(#arch-arrow)"/></g>`);
+        <title>${h(flow.label)}</title><path${/待核/.test(flow.label) ? ' class="arch-wire-inferred"' : ''} d="${d}" marker-end="url(#arch-arrow)"/></g>`);
       labels.push(caption(edge, attrs));
     }
     return paths.join('') + labels.join('');
@@ -1870,11 +1999,29 @@
     }
   }
 
+  function archTopologyKind({ title, blocks, pins }) {
+    // A switch node or switching frequency alone does not specify which side stores energy.
+    const has = (re) => pins.some((pin) => re.test(pin.name) && !/待核|未确认|待确认|未知/.test(pin.desc));
+    const switching = has(/^(SW|LX)$/i), output = has(/^(VOUT|OUT)$/i);
+    if (/电荷泵|充电泵|开关电容|多路|多轨|多输出|多通道|charge[- ]?pump|multi[- ]?(?:rail|output)/i.test(title) ||
+        pins.filter((p) => /^V?OUT[_ -]?\d*$/i.test(p.name)).length > 1) return 'generic';
+    function identify(text) {
+      if (/buck[\s_\/‐‑–—-]*boost|升\/?降压|降\/?升压/i.test(text)) return 'buck_boost';
+      const kinds = [/buck|降压/i.test(text) && 'buck', /boost|升压/i.test(text) && 'boost',
+        /\bldo\b|linear regulator|线性(?:稳压|调整)|低压差稳压/i.test(text) && 'ldo'].filter(Boolean);
+      return kinds.length > 1 ? 'generic' : kinds[0];
+    }
+    const kind = identify(title) || identify(blocks.map((b) => b.name).join(' '));
+    if (kind === 'buck_boost') return kind; // Several incompatible external networks are possible.
+    if (kind === 'ldo' && output && !switching) return kind;
+    if ((kind === 'buck' || kind === 'boost') && switching) return kind;
+    return 'generic';
+  }
+
   function drawArchSvg(clean, interactive, allowEdgeToggle) {
     const { application: app, blocks, flows, pins } = clean;
-    const isLinear = pins.some((p) => /^(VOUT|OUT)$/i.test(p.name)) && !pins.some((p) => /^(SW|LX)$/i.test(p.name))
-      && (!app.inductor || app.inductor === '待核')
-      && !/Buck|Boost|降压|升压|开关电源|开关节点|\b(?:SW|PWM|PFM|DCS|COT)\b/i.test([clean.title, ...blocks.map((b) => b.name)].join(' '));
+    const kind = archTopologyKind(clean);
+    const buck = kind === 'buck', boost = kind === 'boost', neutral = kind === 'generic' || kind === 'buck_boost';
     const layout = archLayout(blocks);
     const { nodes, rows, w, height } = layout;
     const groups = { power: '功率', control: '控制', analog: '模拟', protect: '保护' };
@@ -1892,35 +2039,37 @@
       const shown = used * size <= width ? text : short(text, Math.max(count, width >= size ? 1 : 0));
       return `<text class="${cls}" x="${x}" y="${y}">${shown === text ? '' : `<title>${h(text)}</title>`}${h(shown)}</text>`;
     }
-    const wire = (d) => `<path class="arch-wire" d="${d}"/>`;
-    const ground = (x, y) => wire(`M${x - 14} ${y}h28m-23 5h18m-13 5h8`) + label(x, y + 28, pgnd.name || 'PGND', 68);
+    const wire = (d, inferred = false) => `<path class="arch-wire${inferred ? ' arch-wire-inferred' : ''}" d="${d}"/>`;
+    const ground = (x, y) => wire(`M${x - 14} ${y}h28m-23 5h18m-13 5h8`, !pgnd) + label(x, y + 28, pgnd?.name || '地 · 待核', 68);
     const terminal = (x, y) => `<circle class="arch-terminal" cx="${x}" cy="${y}" r="4"/>`;
     const dot = (x, y) => `<circle class="arch-junction" cx="${x}" cy="${y}" r="3.5"/>`;
-    const pad = (x, y, pin = {}) => `<rect class="arch-pad" x="${x - 6}" y="${y - 6}" width="12" height="12" rx="2">
-      <title>${h([pin.name, pin.desc].filter(Boolean).join(' · '))}</title></rect>`;
+    const pad = (x, y, pin) => pin ? `<rect class="arch-pad" x="${x - 6}" y="${y - 6}" width="12" height="12" rx="2">
+      <title>${h([pin.name, pin.desc].filter(Boolean).join(' · '))}</title></rect>` : '';
 
     // Reserve the application nets, then space the remaining package pads by side.
     const spare = new Set(pins);
-    function net(pattern, name) {
-      const pin = pins.find((p) => pattern.test(p.name)) || { name };
+    function net(pattern) {
+      if (neutral) return;
+      const pin = pins.find((p) => pattern.test(p.name));
       spare.delete(pin);
       return pin;
     }
-    const vin = net(/^VIN$/i, 'VIN');
-    const outPad = isLinear ? net(/^(VOUT|OUT)$/i, 'VOUT') : net(/^(SW|LX)$/i, 'SW');
-    const fb = net(/^(FB|VOS|FB\s*\/\s*VOS)$/i, 'FB / VOS'), pg = net(/^(PG|PGOOD)$/i, 'PG');
-    const pgnd = net(/^(P?GND|AGND|VSS)$/i, 'PGND');
-    const inputs = [net(/^EN$/i, 'EN'), net(/^MODE\b/i, 'MODE')];
-    const sides = { left: inputs, right: [], top: [], bottom: [pgnd] };
-    for (const pin of spare) if (Object.hasOwn(sides, pin.side)) sides[pin.side].push(pin);
+    const vin = net(/^(VIN|IN)$/i), sw = net(/^(SW|LX)$/i);
+    const outPad = buck ? sw : net(/^(VOUT|OUT)$/i);
+    const fb = net(/^(FB|VOS|FB\s*\/\s*VOS)$/i), pg = net(/^(PG|PGOOD)$/i);
+    const pgnd = net(/^(P?GND|AGND|VSS)$/i);
+    const inputs = [net(/^EN$/i), net(/^MODE\b/i)].filter(Boolean);
+    const sides = { left: inputs, right: [], top: [], bottom: pgnd ? [pgnd] : [] };
+    for (const pin of spare) (Object.hasOwn(sides, pin.side) ? sides[pin.side] : sides.left).push(pin);
     const dieH = Math.max(layout.dieH, 183 + Math.max(sides.left.length, sides.right.length) * 24);
     for (const node of nodes) node.y += (dieH - layout.dieH) / 2;
     layout.dieH = dieH;
     const dieBottom = 62 + dieH, fbY = dieBottom - 66, pgY = dieBottom - 25;
     const sidePads = (side, left) => sides[side].map((pin, i, list) => {
       const x = left ? 160 : 768, end = left ? 66 : 842;
-      const y = (left ? 221 : 133) + (i + .5) * (dieH - 183) / list.length;
-      return wire(`M${x} ${y}H${end}`) + terminal(end, y) + pad(x, y, pin)
+      const y = neutral ? 85 + (i + .5) * (dieH - 46) / list.length
+        : (left ? 221 : 133) + (i + .5) * (dieH - 183) / list.length;
+      return wire(`M${x} ${y}H${end}`, !Object.hasOwn(sides, pin.side)) + terminal(end, y) + pad(x, y, pin)
         + label((end + x) / 2, y - 7, pin.name, Math.abs(end - x) - 6);
     }).join('');
     const railPads = (side, top) => sides[side].map((pin, i, list) => {
@@ -1966,8 +2115,50 @@
       return `<g class="arch-legend" data-group="${group}"><circle cx="${x}" cy="${y}" r="4"/>
         ${label(x + 23, y + 4, name, 40)}</g>`;
     }).join('');
-    return `${interactive ? `<div class="row"><h2>${h(title)}</h2>${modes}</div>` : modes}
-    <div class="arch-diagram-wrap" data-edge-mode="${interactive || modes ? 'trunk' : 'all'}">
+    const coil = 'a9 9 0 0 1 18 0'.repeat(4);
+    const unsureL = !app.inductor || /待核|待定|未知/.test(app.inductor);
+    const inductor = app.inductor && !/^L\b/i.test(app.inductor) ? 'L · ' + app.inductor : app.inductor || 'L · 待核';
+    const input = boost ? `
+        ${wire('M22 112H64' + coil + 'H160', unsureL)}
+        ${wire('M32 112V147M18 147H46M18 155H46M32 155V179', true)}
+        ${terminal(22, 112)}${dot(32, 112)}${ground(32, 179)}${label(80, 155, 'CIN', 50)}
+        ${vin ? wire('M54 112V185H160') + dot(54, 112) + pad(160, 185, vin) : ''}
+        ${pad(160, 112, sw)}${label(142, 97, sw.name, 36, 'arch-net')}${label(34, 97, 'VIN', 56, 'arch-net')}
+        ${label(82, 50, app.vin, 151)}${label(82, 73, inductor, 151)}` : `
+        ${wire('M22 112H160', !vin)}${wire('M62 112V147M48 147H76M48 155H76M62 155V179', true)}
+        ${terminal(22, 112)}${dot(62, 112)}${pad(160, 112, vin)}${ground(62, 179)}
+        ${label(119, 100, vin?.name || 'VIN · 待核', 80, 'arch-net')}${label(82, 71, app.vin, 151)}
+        ${label(102, 155, 'CIN', 50)}`;
+    const missing = kind === 'ldo' ? [!fb && 'FB / VOS', !pg && 'PG'].filter(Boolean) : [];
+    const application = neutral ? label(900, dieBottom + 32,
+      kind === 'buck_boost' ? '升降压 · 外部接法待核' : '拓扑或引脚待核 · 仅列已声明引脚', 254, 'arch-pending') : `
+        ${input}
+        ${buck ? wire('M768 112H780' + coil + 'H1018', unsureL) : wire('M768 112H1018', !outPad)}
+        ${pad(768, 112, outPad)}${terminal(1018, 112)}${label(788, 94, outPad?.name, 48, 'arch-net')}
+        ${buck ? label(901, 74, inductor, 252) : ''}
+        ${label(963, 94, outPad ? 'VOUT' : 'VOUT · 待核', 100, 'arch-net')}${label(901, 51, app.vout, 252)}
+        ${wire('M900 112V174M886 174H914M886 182H914M900 182V232', !app.cout || /待核/.test(app.cout))}
+        ${wire('M982 112V151l-8 5 16 9 -16 9 16 9 -16 9 16 9 -8 5V232', true)}
+        ${dot(900, 112)}${dot(982, 112)}${ground(900, 232)}${ground(982, 232)}
+        ${label(939, 168, 'COUT', 58)}
+        ${String(app.cout || '').replace(/^COUT\s*=?\s*/i, '').split(/[，,](.*)/, 2)
+          .map((part, i) => i ? label(951, 280, part, 150) : label(941, 220, part, 74)).join('')}
+        ${label(1009, 145, 'RLOAD', 52)}
+        ${fb ? `<path class="arch-feedback arch-wire-inferred" d="M868 112V${fbY}H774" marker-end="url(#arch-arrow)"/>
+          ${dot(868, 112)}${pad(768, fbY, fb)}${label(816, fbY - 12, fb.name, 100, 'arch-net')}` : ''}
+        ${String(app.feedback || '').split(/[，,](.*)/, 2)
+          .map((part, i) => label(952, fbY + 4 + i * 18, part, 156)).join('')}
+        ${pg ? wire(`M768 ${pgY}H842`) + terminal(842, pgY) + pad(768, pgY, pg) + label(805, pgY - 9, pg.name, 76, 'arch-net') : ''}
+        ${missing.length ? label(828, dieBottom + 36, '引脚未声明 · 待核', 118, 'arch-pending') +
+          missing.map((pin, i) => label(922 + i * 75, dieBottom + 36, pin, 74, 'arch-pending')).join('') : ''}
+        ${buck || boost ? label(898, dieBottom + 36, app.fsw && 'fSW · ' + app.fsw, 244) : ''}`;
+    const zoom = pmic ? `<div class="arch-edge-modes arch-zoom" role="group" aria-label="架构图缩放">
+      ${btn('zoomArch', '适配宽度', 'fit', 'mini', 'aria-pressed="true"')}
+      ${btn('zoomArch', '100%', 'actual', 'mini', 'aria-pressed="false"')}
+      ${btn('zoomArch', '－', 'out', 'mini', 'aria-label="缩小"')}
+      ${btn('zoomArch', '＋', 'in', 'mini', 'aria-label="放大"')}</div>` : '';
+    return `<div class="row">${interactive ? `<h2>${h(title)}</h2>` : ''}${modes}${zoom}</div>
+    <div class="arch-diagram-wrap" data-topology="${kind}" data-edge-mode="${interactive || modes ? 'trunk' : 'all'}">
       <svg viewBox="0 0 1040 ${dieH + 124}" role="group" aria-label="${h(title)}">
         <title>${h(title)}</title>
         <defs>
@@ -1978,44 +2169,87 @@
             <path d="M0 0L8 4 0 8Z"/>
           </marker>
         </defs>
-        ${label(85, 24, '输入电路', 150, 'arch-zone')}
+        ${label(85, 24, neutral ? '封装引脚' : '输入电路', 150, 'arch-zone')}
         ${label(463, 24, '芯片内部功能模块与信号流框图', 540, 'arch-zone')}
-        ${label(898, 24, '输出功率级', 210, 'arch-zone')}
+        ${label(898, 24, neutral ? '封装引脚' : '输出功率级', 210, 'arch-zone')}
         <rect class="arch-die" x="160" y="62" width="608" height="${dieH}" rx="13"/>
         <rect fill="url(#arch-grid)" x="160" y="62" width="608" height="${dieH}" rx="13"/>
         ${railPads('top', true)}
         ${railPads('bottom', false)}${sidePads('left', true)}${sidePads('right', false)}
-        ${wire('M22 112H160M62 112V147M48 147H76M48 155H76M62 155V179')}
-        ${terminal(22, 112)}${dot(62, 112)}${pad(160, 112, vin)}${ground(62, 179)}
-        ${label(119, 100, 'VIN', 80, 'arch-net')}${label(82, 71, app.vin, 151)}
-        ${label(102, 155, 'CIN', 50)}
-        ${wire(isLinear ? 'M768 112H1018' : 'M768 112H780a9 9 0 0 1 18 0a9 9 0 0 1 18 0a9 9 0 0 1 18 0a9 9 0 0 1 18 0H1018')}
-        ${pad(768, 112, outPad)}${terminal(1018, 112)}${label(788, 94, outPad.name, 48, 'arch-net')}
-        ${isLinear ? '' : label(901, 74, app.inductor && !/^L\b/i.test(app.inductor) ? 'L · ' + app.inductor : app.inductor || 'L', 252)}
-        ${label(963, 94, 'VOUT', 100, 'arch-net')}${label(901, 51, app.vout, 252)}
-        ${wire('M900 112V174M886 174H914M886 182H914M900 182V232M982 112V151l-8 5 16 9 -16 9 16 9 -16 9 16 9 -8 5V232')}
-        ${dot(900, 112)}${dot(982, 112)}${ground(900, 232)}${ground(982, 232)}
-        ${label(939, 168, 'COUT', 58)}
-        ${String(app.cout || '').replace(/^COUT\s*=?\s*/i, '').split(/[，,](.*)/, 2)
-          .map((part, i) => i ? label(951, 280, part, 150) : label(941, 220, part, 74)).join('')}
-        ${label(1009, 145, 'RLOAD', 52)}
-        <path class="arch-feedback" d="M868 112V${fbY}H774" marker-end="url(#arch-arrow)"/>
-        ${dot(868, 112)}${pad(768, fbY, fb)}${label(816, fbY - 12, 'FB / VOS', 100, 'arch-net')}
-        ${String(app.feedback || '').split(/[，,](.*)/, 2)
-          .map((part, i) => label(952, fbY + 4 + i * 18, part, 156)).join('')}
-        ${wire(`M768 ${pgY}H842`)}${terminal(842, pgY)}${pad(768, pgY, pg)}${label(805, pgY - 9, pg.name, 76, 'arch-net')}
-        ${isLinear ? '' : label(898, dieBottom + 36, app.fsw && 'fSW · ' + app.fsw, 244)}${legend}
+        ${application}${legend}
         ${routes}${diagram}
-      </svg></div>`;
+      </svg></div>
+      <div class="arch-diagram-note"><span>虚线为推断，连接与参数待核</span>
+        <output aria-live="polite">适配宽度</output></div>`;
   }
+  function zoomArch(button, action) {
+    const wrap = button.closest('.arch-schematic, .archive-architecture')?.querySelector('.arch-diagram-wrap');
+    if (!wrap) return;
+    const svg = wrap.querySelector('svg'), width = svg.viewBox.baseVal.width;
+    const fit = action === 'fit', before = svg.getBoundingClientRect();
+    const scale = action === 'actual' ? 1 :
+      Math.max(.2, Math.min(4, before.width / width * (action === 'in' ? 1.25 : .8)));
+    const centerX = (wrap.scrollLeft + Math.min(before.width, wrap.clientWidth) / 2) / before.width;
+    const centerY = (wrap.scrollTop + wrap.clientHeight / 2) / before.height;
+    wrap.classList.toggle('is-zoomed', !fit);
+    wrap.style.setProperty('--arch-width', fit ? '' : width * scale + 'px');
+    const after = svg.getBoundingClientRect();
+    wrap.scrollLeft = fit ? 0 : centerX * after.width - wrap.clientWidth / 2;
+    wrap.scrollTop = fit ? 0 : centerY * after.height - wrap.clientHeight / 2;
+    wrap.nextElementSibling.querySelector('output').textContent = fit ? '适配宽度' :
+      Math.round(scale * 100) + '%' + (wrap.scrollWidth > wrap.clientWidth || wrap.scrollHeight > wrap.clientHeight ? ' · 拖动平移' : '');
+    for (const item of button.parentElement.querySelectorAll('[aria-pressed]'))
+      item.setAttribute('aria-pressed', String(item.dataset.key === (fit ? 'fit' : scale === 1 ? 'actual' : '')));
+    if (!wrap.onpointerdown) wrap.onpointerdown = (event) => {
+      if (event.button !== 0 || !event.isPrimary || !wrap.matches('.is-zoomed') ||
+          wrap.scrollWidth <= wrap.clientWidth && wrap.scrollHeight <= wrap.clientHeight) return;
+      const { pointerId, clientX, clientY } = event, { scrollLeft, scrollTop } = wrap;
+      // Capture only after a drag starts so a tap can still select a module.
+      wrap.onpointermove = (move) => {
+        if (move.pointerId !== pointerId) return;
+        const x = clientX - move.clientX, y = clientY - move.clientY;
+        if (!wrap.hasPointerCapture(pointerId)) {
+          if (Math.hypot(x, y) < 4) return;
+          wrap.setPointerCapture(pointerId);
+          wrap.classList.add('is-panning');
+        }
+        wrap.scrollLeft = scrollLeft + x;
+        wrap.scrollTop = scrollTop + y;
+      };
+      wrap.onpointerup = wrap.onpointercancel = wrap.onpointerleave = () => {
+        wrap.classList.remove('is-panning');
+        wrap.onpointermove = wrap.onpointerup = wrap.onpointercancel = wrap.onpointerleave = null;
+      };
+    };
+  }
+  function syncProjectPicker() {
+    const picker = $('project');
+    if (document.activeElement === picker) return;
+    const selected = state.project?.id || '';
+    const options = state.projects.length ? state.projects : [{ id: '', name: '创建第一个项目' }];
+    const same = picker.options.length === options.length && options.every(({ id, name }, i) =>
+      picker.options[i].value === id && picker.options[i].textContent === name);
+    if (!same) picker.innerHTML = options.map((item) => option(item.id, item.name, selected)).join('');
+    if (picker.value !== selected) picker.value = selected;
+    picker.disabled = !state.project;
+  }
+  $('project').addEventListener('blur', syncProjectPicker);
   function bar() {
     const p = state.project;
-    $('project').innerHTML = state.projects.length
-      ? state.projects.map((item) => option(item.id, item.name, p?.id)).join('')
-      : option('', '创建第一个项目', '');
-    $('project').disabled = !p;
+    syncProjectPicker();
     $('export').hidden = !p;
-    $('model').textContent = state.enabled ? state.model : '知识可用 · 模型未启用';
+    const model = state.enabled ? state.model : '知识可用 · 模型未启用';
+    if (pmic) {
+      const chip = $('modelChip');
+      chip.hidden = false;
+      if (chip.title !== model || !chip.childElementCount) {
+        chip.title = model;
+        chip.setAttribute('aria-label', '设置模型 · ' + model);
+        const parts = String(model || '模型未启用').split(/\s*·\s*/);
+        const name = parts.splice(0, parts.length > 2 ? 2 : 1).join(' · ');
+        chip.innerHTML = `<b>${h(name)}</b><span>${h(parts.join(' · ') || '配置模型与岗位')}</span>`;
+      }
+    } else $('model').textContent = model;
     $('routing').title = '设置 · 主题与模型路由' + (state.model ? ' · ' + state.model : '');
     $('breadcrumb').innerHTML = `<b title="${h(p?.name)}">${h(p?.name || '本机工作区')}</b>` +
       (page === 'home' ? '' : `<span>/</span><span>${h(names[page])}</span>`);
@@ -2037,7 +2271,7 @@
       team: team.pendingCount(state.collab),
       ...(pmic ? {
         specs: state.cards.filter(isSpecBaselineCard).length,
-        flow: activeRuns().length || state.runs.length,
+        flow: activeRuns().length || (state.runs.length ? '—' : 0),
         arch: state.architectures?.length ? 'V' + h(state.architectures[0].rev) : 0,
         memory: state.cards.filter(isKnowledgeBaseCard).length,
       } : { memory: state.cards.length }),
@@ -2650,13 +2884,19 @@
       ? `<section class="archive-entry"><strong>${icon('archive')} 已结项知识可随时查阅</strong>
         ${btn('nav', '打开本机知识存档 · ' + state.archiveStats.archiveCount + ' 个已结项项目', 'archive', 'secondary')}</section>` : '';
     return `<div class="intro">${archiveEntry}<section class="welcome panel"><div class="kicker">AW　/　${pmic ? 'PMIC辅助工作台' : '研发核心工作区'}</div><h1>从一条设计判断开始</h1><p class="introline">随时记下你的想法。让技术与研发岗位沿着同一套依据工作，交付时看图、核参数、留意见。</p>${pmic ? btn('openCutIn', '⚡ 已有项目局部切入（直连 Cadence 库 · 跳过立项架构）', 'new', 'secondary pa-cut-in') : ''}<form id="firstProject">${newProjectForm()}<button class="primary" type="submit">建立项目　→</button></form><p class="subtext">${creationNotice}</p></section>
- <section class="panel stack"><div><div class="panel-head"><h2>三中心怎样协作</h2>${tag('流程预览')}</div>${graph(
+ <section class="panel stack">${pmic ? `<div class="pmic-welcome-steps">
+   <div class="panel-head"><h2>芯片研发 4 步闭环</h2></div>
+   <div class="workflow-row"><b>① 规格与架构定界</b><p>从规格书提取硬边界，核对输入范围、负载工况和模块接口。</p></div>
+   <div class="workflow-row"><b>② 电路与版图参数推导</b><p>拆分模块指标，推导器件尺寸、匹配要求与寄生预算。</p></div>
+   <div class="workflow-row"><b>③ 独立验算与反例挑战</b><p>换一条路径复算关键指标，检查工艺角、温度和负载极限。</p></div>
+   <div class="workflow-row"><b>④ Virtuoso / Spectre 原件回验沉淀</b><p>对照同版图纸和波形复核结论，把适用条件与例外记入待核经验卡。</p></div>
+ </div>` : `<div><div class="panel-head"><h2>三中心怎样协作</h2>${tag('流程预览')}</div>${graph(
    ['research', 'design', 'tech_challenge', 'knowledge'].map((worker) => ({ worker })),
    true,
  )}</div>
  <div><div class="workflow-row"><b>知识中心 · 留住依据</b><p>保留例外、失败原因和改版经过。让下一次工作接得上。</p></div>
  <div class="workflow-row"><b>技术与研发 · 分工执行</b><p>先选依据，再让技术预研和研发岗位按前置关系工作。</p></div>
- <div class="workflow-row"><b>工程师 · 审阅留版</b><p>核对参数、图纸和验证记录。小修覆盖候选，接收后留下关键版本。</p></div></div>
+ <div class="workflow-row"><b>工程师 · 审阅留版</b><p>核对参数、图纸和验证记录。小修覆盖候选，接收后留下关键版本。</p></div></div>`}
  ${state.hasTrial ? '<div class="lineage"><b>本机有已核对的隔离图纸</b><p>原理图、版图、端口与连接表。仅供审阅，不改动原工程。</p><div class="hero-act">' + btn('trial', '查看双视图网页 ↗', '', 'primary') + btn('trialDownload', '下载只读版') + '</div></div>' : ''}
  </section></div>`;
   }
@@ -2794,6 +3034,7 @@
         const res = await mutation({ action: 'archiveAndDeleteProject', confirmName, summary: fd.get('summary') || '',
           ...(data.previewDigest ? { previewDigest: data.previewDigest } : {}),
           categoryOverrides, promotePersonalIds: fd.getAll('promotePersonal') }, (f.dataset.rid ||= uid()));
+        if (pmic) assistant?.dropProject?.(pid);
         for (const [id, job] of activeBgImports) {
           if (job.pid !== pid) continue;
           job.controller.abort();
@@ -3389,9 +3630,15 @@
     const currentSpecs = state.cards.filter((c) => isSpecBaselineCard(c) && c.state === 'active' && !c.stale);
     const baselines = reviewData.items.filter((d) => d.isCurrent && d.state === 'approved');
     const experience = state.cards.filter((c) => isProjectExperience(c) && c.state !== 'retired');
+    const latest = state.architectures?.[0];
+    const risks = latest?.riskCount || latest?.openRisks?.length || 0;
+    const attention = risks || latest?.goalOutdated || latest?.staleRefCount ||
+      ['needs_verify', 'needs_decision'].includes(latest?.status);
+    const archState = attention ? 'risk' : latest?.status === 'verified' ? 'verified' : 'neutral';
     return [
       ['specs', '目标 R' + state.project.rev],
-      ['arch', '项目架构 ' + archVersion()],
+      ['arch', '项目架构 ' + archVersion() + (risks ? ' · ' + risks + ' 项风险' : ''),
+        'data-status="' + archState + '"'],
       ['specs', '现行规格 ' + currentSpecs.length + ' 条', 'data-status="active"'],
       ['review', '图纸基线 ' + baselines.length + ' 份'],
       ['flow', 'AI 作业 ' + state.runs.length + ' 轮'],
@@ -3439,10 +3686,20 @@
     return first ? short(first, 54, Infinity, '') : deliveryTarget === 'architecture' ? '项目架构规划' : flows[flow] || 'AI 作业';
   }
   const milestoneTitle = (r) => r.milestoneTitle || formatMilestoneTitle(r.task, r.flow, r.deliveryTarget);
-  function matchModuleProgress(block) {
+  function modulePhraseMatches(text, phrase) {
+    // An ASCII identifier must end at a boundary even inside a mixed-language label.
+    if (!phrase) return false;
+    for (let i = text.indexOf(phrase); i !== -1; i = text.indexOf(phrase, i + 1)) {
+      if (/^[a-z0-9]/.test(phrase) && i && /[a-z0-9]/.test(text[i - 1])) continue;
+      if (/[a-z0-9]$/.test(phrase) && /[a-z0-9]/.test(text.charAt(i + phrase.length))) continue;
+      return true;
+    }
+    return false;
+  }
+  function moduleMatcher(label) {
     // Keep meaningful CJK stems and whole abbreviations, so e.g. HS Driver
     // doesn't also light up LS Driver, and a single pin letter is never enough.
-    const name = block.name.normalize('NFKC');
+    const name = label.normalize('NFKC');
     const stem = name.replace(/\([^)]*\)/g, '').trim();
     // A multi-word alias is a phrase, not independent words such as "side" or "amplifier".
     const parts = name.split(/[与和及、/()·+]+/).map((s) => s.trim());
@@ -3455,15 +3712,26 @@
       const phrases = lower.filter((s) => !words.has(s));
       return (value) => {
         const text = String(value || '').normalize('NFKC').toLowerCase();
-        return phrases.some((s) => text.includes(s)) ||
+        return phrases.some((s) => modulePhraseMatches(text, s)) ||
           (words.size && text.match(/[a-z0-9]+/g)?.some((word) => words.has(word)));
       };
     };
     const mentions = matcher(tokens);
     // A summary can mention adjacent circuits. Require a full name, stem or acronym there.
     const inExcerpt = matcher(tokens.filter((s) => s === name || s === stem || /^[A-Z]{3,}$/.test(s)));
-    const drawing = (d) => !['returned', 'rejected'].includes(d.state) && (mentions(d.subject) || mentions(d.title));
-    const verified = reviewData.items.some(drawing) || reviewData.sandboxes?.some(drawing);
+    return { mentions, inExcerpt };
+  }
+  function matchModuleProgress(block) {
+    const { mentions, inExcerpt } = moduleMatcher(block.name);
+    const drawing = (d) => mentions(d.subject) || mentions(d.title);
+    const material = reviewData.items.find((d) =>
+      (d.state === 'proposed' || (d.state === 'approved' && d.isCurrent)) && drawing(d)) ||
+      reviewData.sandboxes?.find(drawing);
+    if (material) {
+      const tier = material.sourceCurrent === false || material.stale ? 'recheck' :
+        material.state === 'approved' && material.isCurrent ? 'accepted' : 'verified';
+      return { block, tier, evidence: `图纸 ${material.code || material.id} · r${material.rev}` };
+    }
     const matchedRun = state.runs.find((r) => {
       if (['failed', 'stopped'].includes(r.state)) return false;
       // The generated signal boundary lists adjacent modules as context.
@@ -3471,9 +3739,19 @@
       return (r.deliveryTarget !== 'architecture' || /开展「[^」]+」子模块设计/.test(task)) &&
         (mentions(task) || mentions(r.milestoneTitle));
     });
-    const designed = matchedRun || (!verified && state.cards.some((c) => c.state !== 'retired' && isProjectExperience(c) &&
-      (mentions(c.title) || mentions(c.tags) || inExcerpt(c.excerpt))));
-    return { block, matchedRun, tier: verified ? 'verified' : designed ? 'designed' : 'pending' };
+    if (matchedRun) {
+      const delivered = matchedRun.steps?.find((s) => s.resultVersion > 0 || s.resultHash ||
+        s.history?.some((entry) => entry.kind === 'result' && entry.text?.trim()));
+      const tier = matchedRun.stale || ['stale', 'blocked'].includes(matchedRun.state) ? 'recheck' :
+        delivered || matchedRun.state === 'done' ? 'designed' : 'designing';
+      const evidence = ['作业 ' + matchedRun.id, delivered?.id].filter(Boolean).join(' · ');
+      return { block, matchedRun, tier, evidence };
+    }
+    const experience = state.cards.find((c) => c.state !== 'retired' && isProjectExperience(c) &&
+      (mentions(c.title) || mentions(c.tags) || inExcerpt(c.excerpt)));
+    if (!experience) return { block, tier: 'pending' };
+    return { block, tier: experience.stale || experience.state === 'draft' ? 'recheck' : 'designed',
+      evidence: `经验卡 ${experience.code || experience.id} · R${experience.rev}` };
   }
   function moduleCoverageMap(a, modules, covered) {
     if (!a) return `<div class="panel-head"><h2 id="coverageTitle">芯片模块覆盖地图 · 待建立系统架构</h2></div>
@@ -3486,15 +3764,16 @@
     if (a.failed) return heading + note('暂时无法读取片内模块。') + btn('retryCockpitArch', '重新读取', '', 'mini');
     if (!modules.length) return heading + '<p class="cockpit-guidance">本版架构尚无片内模块，请在项目架构中核对模块划分与信号边界。</p>';
     const dot = (tier) => `<i class="tier-dot" data-tier="${tier}" aria-hidden="true"></i>`;
-    const pills = modules.map(({ block: b, tier }) => {
-      const label = { pending: '待设计 →', designed: '已沉淀', verified: '已进验证' }[tier];
-      const title = [b.name, b.summary, b.signals.join(' · ')].filter(Boolean).join(' · ');
+    // Preserve the established designed / verified DOM keys for delivery and entry into verification.
+    const labels = { pending: '待设计', designing: '设计中', designed: '已交付', verified: '验证中', accepted: '已接收', recheck: '需复查' };
+    const pills = modules.map(({ block: b, tier, evidence }) => {
+      const label = labels[tier];
+      const title = [b.name, label, evidence, b.summary, b.signals.join(' · ')].filter(Boolean).join(' · ');
       return `<button type="button" class="module-pill" data-tier="${tier}" data-group="${h(b.group)}"
         data-do="cockpitModule" data-key="${h(b.id)}" title="${h(title)}">${dot(tier)}<b>${h(b.name)}</b><small>${label}</small></button>`;
     });
     return heading + `<div class="cockpit-legend">
-      <span>${dot('verified')}已进图纸/验证</span><span>${dot('designed')}已做设计/沉淀</span>
-      <span>${dot('pending')}待开展设计${projectReadOnly() ? '' : '（点击一键发起设计）'}</span></div>
+      ${Object.entries(labels).map(([tier, label]) => `<span>${dot(tier)}${label}</span>`).join('')}</div>
       <div class="module-coverage-grid">${pills.join('')}</div>`;
   }
   function runMilestones() {
@@ -3565,7 +3844,7 @@
   function renderCockpit() {
     const a = cockpitArchitecture();
     const modules = (a?.topology?.blocks || []).map(matchModuleProgress);
-    const covered = modules.filter((m) => m.tier !== 'pending').length;
+    const covered = modules.filter((m) => ['designed', 'verified', 'accepted'].includes(m.tier)).length;
     $('moduleCoverageMap').innerHTML = moduleCoverageMap(a, modules, covered);
     $('runMilestones').innerHTML = runMilestones();
     $('nextStepRelays').innerHTML = buildRelayCards(a, modules, covered);
@@ -3621,7 +3900,10 @@
     renderChanges();
   }
   function cockpitOverview() {
-    return `<nav class="pmic-lifecycle-strip" id="lifecycleStrip" aria-label="芯片正向研发进度总览"></nav>
+    const binding = state.projectCadence;
+    const context = [binding?.lib, binding?.cell, binding?.view].filter(Boolean).join(' / ');
+    return `${context ? `<div class="cadence-context"><span>Cadence · 当前模块</span><b>${h(context)}</b></div>` : ''}
+      <nav class="pmic-lifecycle-strip" id="lifecycleStrip" aria-label="芯片正向研发进度总览"></nav>
       <div class="pmic-cockpit-grid">
         <div class="stack cockpit-col" id="cockpitLeft">
           <section id="liveRunPanel" class="panel strong" hidden>
@@ -3632,8 +3914,8 @@
         </div>
         <section class="panel cockpit-action-panel" id="agentBoard" aria-labelledby="agentTitle">
           <div class="dash-heading"><h2 id="agentTitle">待办与下一步推进</h2>
-            ${btn('openCutIn', '⚡ 已有项目局部切入', '', 'secondary mini pa-cut-in')}
-            ${btn('knowledge', '依据与变更影响', 'evolution', 'plain mini')}${btn('newFlow', '＋ 发起 AI 设计 / 复核', '', 'primary')}</div>
+            <div class="cockpit-actions">${btn('openCutIn', '⚡ 已有项目局部切入', '', 'secondary mini pa-cut-in')}
+            ${btn('knowledge', '依据与变更影响', 'evolution', 'plain mini')}${btn('newFlow', '＋ 发起 AI 设计 / 复核', '', 'primary')}</div></div>
           <section id="inbox" class="cockpit-inbox" aria-labelledby="inboxTitle">
             <div class="row cockpit-subhead"><h3 id="inboxTitle">待你处理</h3><span class="chip" id="inboxCount" aria-live="polite"></span></div>
             <div class="inbox-list" id="inboxList"><div id="choiceSpot"></div><div id="inboxRows"></div></div>
@@ -3958,24 +4240,26 @@
       <small>现有架构保留，仅复查受影响的模块和接口。待核、需复查或已撤回的条目不作为现行依据。</small>
     </aside>`;
   }
-  function archSectionBlock(topology, name) {
-    const blocks = cleanArchTopology(topology).blocks;
-    const exact = blocks.find((b) => b.name === name);
-    if (exact) return exact;
-    const normalize = (text) => text.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
-    const stem = (text) => text.replace(/\([^)]*\)/g, '').replace(/(?:模块|单元|电路|设计)+$/, '');
-    const title = normalize(name), topic = stem(title);
-    // Prefer a specific module and leave ambiguous boundaries to the engineer.
-    let match, best = 1;
-    for (const b of blocks) {
-      const label = normalize(b.name), key = stem(label);
-      if (label === title) return b;
-      const score = title.includes(label) ? label.length : label.includes(title) ? title.length :
-        topic.includes(key) || key.includes(topic) ? Math.min(key.length, topic.length) : 0;
-      if (score > best) { best = score; match = b; }
-      else if (score === best) match = undefined;
-    }
-    return match;
+  function archSectionMatcher(topology) {
+    const normalize = (text) => text.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+    const stem = (text) => text.replace(/\([^)]*\)/g, '').replace(/(?:模块|单元|电路|设计)+$/, '').trim();
+    const modules = cleanArchTopology(topology).blocks.map((block) => {
+      const label = normalize(block.name);
+      return { block, label, key: stem(label), ...moduleMatcher(block.name) };
+    });
+    // Use one heading → module mapping for both directions. Avoid links on ties.
+    return (name) => {
+      const title = normalize(archSectionName(name)), topic = stem(title);
+      let match, best = 0;
+      for (const { block, label, key, inExcerpt } of modules) {
+        const score = label === title ? 4 : key && key === topic ? 3 :
+          label.length > 1 && modulePhraseMatches(title, label) ? 2 :
+          inExcerpt(title) || (topic.length > 1 && modulePhraseMatches(key, topic)) ? 1 : 0;
+        if (score > best) { best = score; match = block; }
+        else if (score === best) match = undefined;
+      }
+      return { match, score: best };
+    };
   }
   function startArchTask(action, a, block, section) {
     const source = '项目架构 V' + a.rev;
@@ -3990,7 +4274,7 @@
     const bySection = action === 'designArchSection';
     if (bySection ? !section : !block) return tell('请重新选择要设计的模块或章节。');
     const name = bySection ? archSectionName(section.split('\n')[0].replace(/^\s*##\s+|\s+#+\s*$/g, '')) : block.name;
-    const module = bySection ? archSectionBlock(a.topology, name) : block;
+    const module = bySection ? archSectionMatcher(a.topology)(name).match : block;
     const boundary = [module?.summary, module?.signals?.join(' · '),
       ...(module ? archConnections(a.topology, module) : []), bySection && section].filter(Boolean).join('\n');
     return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', workers: ['design', 'rd_budget'],
@@ -3998,15 +4282,19 @@
       accept: '给出可复核的电路方案、参数推导和输入输出约束，提炼可复用的模块设计经验。' });
   }
   const archInspectorHint = '<small class="muted">点击模块查看信号与对应章节。元件参数及连接需对照原理图与仿真结果复核。</small>';
-  function archReport(a, versions, report) {
+  function archReport(a, versions, report, latestRev) {
     const title = archStatuses[a.status] || '待复核架构', risks = a.openRisks || [];
     const hasTopology = a.topology?.blocks?.length || a.topology?.pins?.length || a.topology?.application;
+    const archViewingRev = Number(a.rev);
     const options = versions.map((v, i) =>
       option(v.rev, 'V' + v.rev + ' · ' + (i ? short(v.reason || v.title || smallDate(v.at), 24) : '最新'), a.rev));
     return `<header class="arch-heading stack compact">
       <div class="row">
         <div class="hgroup"><h1>项目架构</h1>
           <select id="archRevSel" aria-label="切换架构版本">${options.join('')}</select>
+          ${pmic && archViewingRev && latestRev && archViewingRev !== Number(latestRev)
+            ? `<span class="arch-history-notice" role="status">正在查看 V${archViewingRev} · 历史版
+                ${btn('latestArch', '返回最新', '', 'mini')}</span>` : ''}
           ${tag(title, a.status === 'verified' ? 'ok' : a.status === 'manual' ? 'info' : 'warn')}
           ${tag(report.markdown.length.toLocaleString('zh-CN') + ' 字')}</div>
         ${a.runId ? btn('run', '源自运行 · 查看各岗推导', a.runId, 'plain mini') : ''}
@@ -4043,7 +4331,7 @@
       if (data.projectId !== project() || (rev && String(a?.rev) !== rev)) throw Error(projectHint);
       const versions = data.versions?.length ? data.versions : state.architectures;
       const report = a && renderArchMarkdown(a.cleanMarkdown || a.markdown);
-      root.innerHTML = a ? archReport(a, versions?.length ? versions : [a], report) : emptyArch();
+      root.innerHTML = a ? archReport(a, versions?.length ? versions : [a], report, data.currentRev || versions?.[0]?.rev) : emptyArch();
       root.architecture = a;
       root.report = report;
       if (a) {
@@ -4094,7 +4382,15 @@
       return;
     }
     const connections = archConnections(root.architecture.topology, block);
-    const match = headings.find((el) => el.firstElementChild.textContent.includes(block.name));
+    const resolve = archSectionMatcher(root.architecture.topology);
+    let match, best = 0;
+    for (const heading of headings) {
+      const target = resolve(heading.firstElementChild.textContent);
+      if (target.match?.id === block.id && target.score > best) {
+        match = heading;
+        best = target.score;
+      }
+    }
     $('archBlockInspector').innerHTML = `<div class="row">
       <h3>${h(block.name)}</h3><div class="buttonbar">
         ${btn('clearArchBlock', '取消选中', '', 'plain mini')}
@@ -4139,8 +4435,7 @@
   }
   function distillCards(source, text = '') {
     const fromRun = !!source.jobId;
-    const displayedVersion = () => Number($('flowReader')?.querySelector(
-      '[data-step="' + CSS.escape(source.jobId) + '"] [data-do=distillJobCards]')?.dataset.rev);
+    const displayedVersion = () => Number(readerDelivery(source.jobId)?.dataset.resultVersion);
     const label = () => fromRun ? 'AI 作业 · ' + source.jobId + ' V' + source.stepVersion : source.sourceLabel;
     const hint = ' · 划选段落或表格，保留工况和适用范围。提炼结果只存入本项目待核区。';
     $('toast').hidden = true;
@@ -4153,7 +4448,7 @@
         if (fromRun && source.stepVersion !== displayedVersion())
           throw Error('交付版本已变化，请核对当前版本并重新选取原文。');
         const current = guardUI(), pid = project();
-        const provenance = fromRun ? { jobId: source.jobId, sourceLabel: label() } : source;
+        const provenance = fromRun ? { jobId: source.jobId, jobVersion: source.stepVersion, sourceLabel: label() } : source;
         const result = await mutation({ action: 'distillArchitectureCards', text: excerpt, ...provenance },
           (f.dataset.rid ||= uid()));
         if (!current()) return;
@@ -4164,16 +4459,38 @@
     if (!fromRun) form.classList.add('arch-distill');
     else {
       // A poll may advance the reader while the engineer is editing an older excerpt.
-      const useDisplayedVersion = () => {
+      const input = form.elements.text;
+      const reset = document.createElement('button');
+      reset.type = 'button';
+      reset.hidden = true;
+      reset.className = 'secondary mini';
+      reset.textContent = '清空并改引新版';
+      form.querySelector('.quote-tools').append(reset);
+      const syncVersion = () => {
         const version = displayedVersion();
-        if (!Number.isInteger(version) || version === source.stepVersion) return;
+        const changed = Number.isInteger(version) && version > 0 && version !== source.stepVersion;
+        reset.hidden = !(changed && input.value.trim());
+        if (!changed || input.value.trim()) return;
         source.stepVersion = version;
+        form.dataset.stepVersion = String(version);
+        delete form.dataset.rid;
+        $('panelError').textContent = '';
         form.querySelector('.hint').textContent = label() + hint;
       };
-      form.elements.text.addEventListener('quoteSelection', useDisplayedVersion);
-      form.elements.text.addEventListener('input', (event) => {
-        if (event.target.value === '') useDisplayedVersion();
+      form.dataset.stepVersion = String(source.stepVersion);
+      form.addEventListener('readerUpdated', syncVersion);
+      input.addEventListener('input', syncVersion);
+      reset.addEventListener('mousedown', (event) => event.preventDefault());
+      reset.addEventListener('click', () => {
+        const delivery = readerDelivery(source.jobId), selection = window.getSelection();
+        if (selection?.toString().trim() && delivery?.contains(selection.anchorNode) && delivery.contains(selection.focusNode))
+          return quoteSelection('text', true);
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+        revealDockContext();
       });
+      syncVersion();
     }
     form.elements.text.setSelectionRange(text.length, text.length);
   }
@@ -4217,9 +4534,12 @@
   function statusFilters(candidates, selected, action) {
     const flags = { all: '全部', active: '现行', draft: '待核', stale: '需复查', retired: '已撤回' };
     return Object.entries(flags).map(([k, n]) =>
-      btn(action, n + ' ' + candidates.filter((x) => matchesStatus(x, k)).length, k, k === selected ? 'sel' : '',
-        'aria-pressed="' + (k === selected) + '"'),
+      filterChip(action, n, candidates.filter((x) => matchesStatus(x, k)).length, k, selected),
     ).join('');
+  }
+  function filterChip(action, label, count, key, selected) {
+    return btn(action, label + ' ' + count, key, key === selected ? 'sel' : '',
+      'aria-pressed="' + (key === selected) + '"' + (pmic && !count ? ' data-empty="true"' : ''));
   }
   // PMIC audits are tied to a project, a partition and the exact revisions that were checked.
   const batchPart = (c) => isSpecBaselineCard(c) ? 'specs' : 'memory:' + cardLibrary(c);
@@ -4228,14 +4548,20 @@
     { pmicModule: 'memory', library: key.split(':')[1] };
   const pendingAudit = (c) => c && c.state !== 'retired' && (c.state === 'draft' || c.stale);
   const batchReadOnly = (library) => library !== 'personal' && projectReadOnly();
+  const batchPinSignature = (c) => JSON.stringify((c.refs || []).map(({ id, rev }) => {
+    const target = card(id);
+    return [id, rev, target?.rev, target?.state, !!target?.stale];
+  }));
+  const staleBatchPin = (c) => (c.refs || []).some((ref) => {
+    const target = card(ref.id);
+    return !target || target.state !== 'active' || target.stale || target.rev !== ref.rev;
+  });
   const canBatchAdopt = (c, item) => c && item?.verdict === 'clean' && item.adoptable &&
-    cardWritable(c) && (cardLibrary(c) === 'personal' || canApproveKnowledge());
+    !staleBatchPin(c) && cardWritable(c) && (cardLibrary(c) === 'personal' || canApproveKnowledge());
   function batchItemValid(c, item, key) {
     if (!pendingAudit(c) || batchPart(c) !== key || c.rev !== item.rev || Boolean(c.stale) !== item.stale) return false;
-    if ((c.refs || []).some((ref) => {
-      const target = card(ref.id);
-      return !target || target.state !== 'active' || target.stale || target.rev !== ref.rev;
-    })) return false;
+    // A stale upstream reference may itself be the diagnostic returned by the analyzer.
+    if (item.pins !== batchPinSignature(c) || (item.verdict !== 'needs_detail' && staleBatchPin(c))) return false;
     if (item.verdict === 'merge') {
       const merge = item.combined, target = merge?.targetId && card(merge.targetId);
       if (!target || target.state !== 'active' || target.stale || batchPart(target) !== key ||
@@ -4270,10 +4596,11 @@
     return tag('查重通过', 'ok batch-verdict') + (label ? tag('建议 ' + label, 'info') : '');
   }
   function batchCheckbox(c, item) {
-    if (!canBatchAdopt(c, item)) return '';
+    if (!item) return '';
+    const eligible = canBatchAdopt(c, item);
     const batch = batchAudits.get(batchPart(c));
     return `<label class="batch-check-cell"><input type="checkbox" class="batch-card-check" data-batch-select="${h(c.id)}"
-      aria-label="勾选批量采纳 ${h(c.code)}" ${batch.selected.has(c.id) ? 'checked' : ''} ${batch.busy || batch.adopting ? 'disabled' : ''}></label>`;
+      aria-label="勾选批量采纳 ${h(c.code)}" ${eligible && batch.selected.has(c.id) ? 'checked' : ''} ${!eligible || batch.busy || batch.adopting ? 'disabled' : ''}></label>`;
   }
   function batchDetail(c, item) {
     const label = batchKindChange(c, item);
@@ -4281,6 +4608,7 @@
     const merge = item.verdict === 'merge' && item.combined?.targetId && !batchReadOnly(cardLibrary(c));
     return `<div class="batch-audit-detail">
       <div>${h(item.summary)}</div>
+      ${staleBatchPin(c) ? note('引用的上游卡片已更新、缺失或非现行。请重新核对引用版次后再验核，当前无法批量采纳。', true) : ''}
       ${label ? '<div>建议分类　' + h(label) + '</div>' : ''}
       ${extra.length ? '<div>补充标签　' + h(extra.join(' · ')) + '</div>' : ''}
       ${auditQuestions(item)}
@@ -4324,8 +4652,12 @@
     const prefix = key === 'specs' ? 'specBatch' : 'memBatch';
     const n = pendingBatchCards(key).length, local = library === 'personal';
     const label = batch?.busy ? '正在批量分类与查重…' :
-      (local ? '⚡ 本机' : '🤖 AI ') + '批量分类与查重验核（' + (n > 24 ? '前 24 / 共 ' : '') + n + ' 条）';
-    $(prefix + 'Trigger').innerHTML = n || batch?.busy ? btn('batchAnalyzeCards', label, pmicModule, 'mini secondary',
+      (local ? '⚡ 本机' : '✦ AI ') + '批量分类与查重验核（' + (n > 24 ? '前 24 / 共 ' : '') + n + ' 条）';
+    const trigger = $(prefix + 'Trigger');
+    if (!trigger) return;
+    const filtered = $(key === 'specs' ? 'specTiles' : 'tiles').dataset.filteredCount || 0;
+    const scope = `<span class="batch-scope" title="验核覆盖本区待核卡，每批最多 24 条，优先处理当前列表">当前筛选 ${h(filtered)} 条 / 本区待核 ${n} 条</span>`;
+    trigger.innerHTML = n || batch?.busy ? scope + btn('batchAnalyzeCards', label, pmicModule, 'mini secondary',
       (local ? 'title="100% 本机离线查重，不调用模型，内容不外发" ' : '') +
       (batch?.busy || batch?.adopting ? 'disabled' : '')) : '';
     const bar = $(prefix + 'Bar');
@@ -4347,8 +4679,10 @@
       previous.forEach((node) => node.remove());
     } else bar.replaceChildren(next.content);
     for (const input of document.querySelectorAll('#content [data-batch-select]')) {
-      input.disabled = !!(batch?.busy || batch?.adopting);
-      input.checked = !!batch?.selected.has(input.dataset.batchSelect);
+      const id = input.dataset.batchSelect, c = card(id);
+      const eligible = canBatchAdopt(c, currentBatchItem(c));
+      input.disabled = !eligible || !!(batch?.busy || batch?.adopting);
+      input.checked = !!(eligible && batch?.selected.has(id));
     }
   }
   function refreshBatchDeck(key) {
@@ -4368,8 +4702,10 @@
       const visible = new Set([...document.querySelectorAll('#content .spec-index-card')].map((el) => el.dataset.card));
       pending.sort((a, b) => Number(visible.has(b.id)) - Number(visible.has(a.id)));
     }
-    const staleAtRequest = new Map(pending.slice(0, 24).map((c) => [c.id, Boolean(c.stale)]));
-    const cardIds = [...staleAtRequest.keys()];
+    const atRequest = new Map(pending.slice(0, 24).map((c) => [c.id, {
+      stale: Boolean(c.stale), pins: batchPinSignature(c),
+    }]));
+    const cardIds = [...atRequest.keys()];
     batch.busy = true;
     batchAudits.set(key, batch);
     renderBatchTools(key);
@@ -4383,7 +4719,7 @@
         throw Error('批量验核结果不完整，请重新验核。');
       batch.engine = result.engine;
       batch.source = result.source;
-      batch.byId = new Map(result.items.map((item) => [item.id, { ...item, stale: staleAtRequest.get(item.id) }]));
+      batch.byId = new Map(result.items.map((item) => [item.id, { ...item, ...atRequest.get(item.id) }]));
       pruneBatch(key, batch);
       batch.selected = new Set(batchChoices(batch));
       // The engineer may have switched libraries while the analysis was running.
@@ -4397,7 +4733,11 @@
       if (!batch.byId.size && activeBatchPart() === key) toast('待核卡已变化，请重新验核。', true);
     } finally {
       batch.busy = false;
-      if (batchAudits.get(key) === batch) await refreshBatchDeck(key);
+      if (batchAudits.get(key) === batch && key === activeBatchPart()) {
+        // Release the toolbar before a filtered search which can fail or be superseded.
+        renderBatchTools(key);
+        await refreshBatchDeck(key);
+      }
     }
   }
   function updateBatchSelection(key, id, checked) {
@@ -4466,13 +4806,21 @@
     rows.forEach((c, i) => columns[i % columns.length].push(renderTile(c, i)));
     return `<div class="spec-deck-cols">${columns.map((col) => `<div class="spec-deck-col">${col.join('')}</div>`).join('')}</div>`;
   }
+  function cardPreview(c) {
+    const excerpt = c.excerpt !== c.title ? c.excerpt : '';
+    const parts = [c.scope, excerpt].filter(Boolean).flatMap((text) => text.split(/[。；\n]+/))
+      .map((text) => text.trim()).filter(Boolean);
+    return parts.find((text) => /\d\s*(?:[μµmunpkMG]?(?:V|A|W|F|Hz|Ω|s)|℃|°|%|~|～|±)|[≤≥<>]/i.test(text)) || parts[0] || '';
+  }
   function indexHeader(c, { action, key = c.id, bodyId, open, category, badges, checkbox = '' }) {
+    const preview = pmic && action !== 'toggleArchiveCard' ? cardPreview(c) : '';
     return `<div class="spec-index-top">${checkbox}
       <button type="button" class="spec-index-head" data-do="${action}" data-key="${h(key)}"
           aria-expanded="${open}" aria-controls="${h(bodyId)}">
         <span class="spec-file-no mono">${h(c.code)} · R${h(c.rev)}</span>
         ${tag(category, 'spec-kind')}
-        <span class="spec-index-title">${h(c.title)}</span>
+        <span class="spec-index-copy"><span class="spec-index-title">${h(c.title)}</span>
+          ${preview ? `<span class="spec-index-preview" title="${h(preview)}">${h(preview)}</span>` : ''}</span>
         <span class="spec-index-status">${badges}<i class="spec-chevron" aria-hidden="true">▾</i></span>
       </button></div>`;
   }
@@ -4575,7 +4923,7 @@
     if (specKind === 'note' || relevant.some((c) => c.kind === 'note')) categories.note = specKinds.note;
     $('specCatFilters').innerHTML = Object.entries(categories).map(([k, label]) => {
       const count = k ? relevant.filter((c) => c.kind === k).length : relevant.length;
-      return btn('specKindFilter', label + ' ' + count, k, k === specKind ? 'sel' : '', 'aria-pressed="' + (k === specKind) + '"');
+      return filterChip('specKindFilter', label, count, k, specKind);
     }).join('');
     if (specKind) candidates = candidates.filter((c) => c.kind === specKind);
     $('specFilters').innerHTML = statusFilters(candidates, specFilter, 'specFilter');
@@ -4585,6 +4933,7 @@
     target.innerHTML = shown.length
       ? deckColumns(shown.slice(0, specLimit), specTile)
       : empty('没有符合条件的规格或硬边界', '调整筛选，或新增条目、从规格书提炼指标。');
+    target.dataset.filteredCount = shown.length;
     renderBatchTools('specs');
     if (shown.length > specLimit) target.insertAdjacentHTML('beforeend', btn('specMore', '再显示 32 条'));
   }
@@ -4593,8 +4942,7 @@
     for (const c of state.cards) if (isKnowledgeBaseCard(c)) counts[cardLibrary(c)]++;
     const labels = { project: '本项目模块经验', personal: '本人跨项目知识', archive: '历史结项存档' };
     const buttons = Object.entries(labels).map(([key, label]) =>
-      btn('libFilter', label + ' ' + counts[key], key, key === libraryFilter ? 'sel' : '',
-        'aria-pressed="' + (key === libraryFilter) + '"')).join('');
+      filterChip('libFilter', label, counts[key], key, libraryFilter)).join('');
     return `<div class="filters" id="libraryFilters" role="group" aria-label="知识分区">${buttons}</div>`;
   }
   function memoryPage() {
@@ -4669,7 +5017,7 @@
       const relevant = candidates.filter((c) => matchesStatus(c, filter));
       $('memCatFilters').innerHTML = Object.entries({ '': '全部', ...knowledgeKinds }).map(([k, label]) => {
         const count = k ? relevant.filter((c) => c.kind === k).length : relevant.length;
-        return btn('memKindFilter', label + ' ' + count, k, k === kind ? 'sel' : '', 'aria-pressed="' + (k === kind) + '"');
+        return filterChip('memKindFilter', label, count, k, kind);
       }).join('');
       if (kind) candidates = candidates.filter((c) => c.kind === kind);
     }
@@ -4682,7 +5030,10 @@
     target.innerHTML =
       (pmic && shown.length ? deckColumns(shown.slice(0, limit), memTile) : shown.slice(0, limit).map(tile).join('')) ||
       empty('没有符合条件的卡片', '调整筛选，或从工作现场留下一条想法。');
-    if (pmic) renderBatchTools('memory:' + libraryFilter);
+    if (pmic) {
+      target.dataset.filteredCount = shown.length;
+      renderBatchTools('memory:' + libraryFilter);
+    }
     if (shown.length > limit) target.insertAdjacentHTML('beforeend', btn('more', '再显示 32 条'));
   }
   function references(c) {
@@ -5170,7 +5521,10 @@
     if (prior.length <= 2000 && prior.endsWith(provenance)) return prior;
     return [short(prior, 2000, 1999 - provenance.length, '').trim(), provenance].filter(Boolean).join('\n');
   }
-  async function openCard(id, edit = false) {
+  function openCard(id, citedRev) {
+    return showCard(id, false, pmic ? Number(citedRev) : 0);
+  }
+  async function showCard(id, edit, citedRev = 0) {
     const current = guardUI(true), data = await get('history', { id });
     if (!current()) return;
     const c = data.history.at(-1);
@@ -5215,7 +5569,10 @@
       )
       .join('');
     const blocked = c.state === 'retired' || !cardWritable(c);
-    const desc = `<div class="row"><div class="cardline">${libraryBadge(c)}${tag(kindLabel(c))}${statusCard(c)}${team.cardFlag(c)}${c.pinned ? tag('固定') : ''}</div><span class="mono">R${h(c.rev)} · ${h(smallDate(c.at))}</span></div>
+    const historical = Number.isSafeInteger(citedRev) && citedRev > 0 && citedRev !== c.rev;
+    const notice = historical ? note(`引用版本 R${citedRev} · 当前版本 R${c.rev}` +
+      (data.history.some((v) => v.rev === citedRev) ? '，下方修订记录已标出引用原文。' : '，当前记录缺少所引版本，请核对来源。'), true) : '';
+    const desc = `${notice}<div class="row"><div class="cardline">${libraryBadge(c)}${tag(kindLabel(c))}${statusCard(c)}${team.cardFlag(c)}${c.pinned ? tag('固定') : ''}</div><span class="mono">R${h(c.rev)} · ${h(smallDate(c.at))}</span></div>
  ${c.stale ? note(c.staleReasons.map((s) => short(s, 200)).join(' / '), true) : ''}
  ${c.revalidatedRev ? note('R' + c.revalidatedRev + ' 起由工程师重验，原回执仅供追溯。') : ''}
  ${clamp(c.body, 'card:' + id + ':' + c.rev, 6)}
@@ -5227,16 +5584,16 @@
  ]
    .map(([k, s]) => (s ? `<div><h3>${k}</h3>${clamp(s, 'card:' + id + ':' + k, 4, 'div', 'muted wrap')}</div>` : ''))
    .join('')}
- <section><h3>引用了什么</h3><div class="hero-act">${c.refs.map((x) => btn('card', code(x.id) + ' · R' + x.rev, x.id, 'mini')).join('') || '<span class="muted">无显式上游引用</span>'}
+ <section><h3>引用了什么</h3><div class="hero-act">${c.refs.map((x) => btn('card', code(x.id) + ' · R' + x.rev, x.id, 'mini', pmic ? 'data-rev="' + h(x.rev) + '"' : '')).join('') || '<span class="muted">无显式上游引用</span>'}
  ${c.sourceKey?.startsWith('review|') ? btn('reviewOpen', '回看工程材料与历次意见', c.sourceKey.split('|')[1], 'mini') : ''}${c.sourceJob || c.sourceKey?.startsWith('job|') ? '<span class="mono">' + h(c.sourceKey?.split('|')[1] || c.sourceJob) + '</span>' : ''}</div></section>
  <section><h3>改动后需要复查 · ${data.impact.length} 张卡 / ${data.affected.length} 轮工作</h3><ol>${paths}</ol>
  ${data.affected.map((row) => `<div class="lineage">${row.direct ? '直接引用' : '关联依据'} · ${btn('run', short(row.task, 70), row.id, 'textlink')} ${row.stale ? tag('需复查', 'warn') : ''}</div>`).join('')}
  ${!paths && !data.affected.length ? '<p class="muted">目前没有登记的下游引用。</p>' : ''}</section>
- <details><summary>完整修订记录 · ${data.history.length} 版</summary>${[...data.history]
+ <details${historical ? ' open' : ''}><summary>完整修订记录 · ${data.history.length} 版</summary>${[...data.history]
    .reverse()
    .map(
      (v) =>
-       `<div class="lineage"><b>R${h(v.rev)}</b> · ${h(smallDate(v.at))} · ${h(labels[v.state])}<p>${h(v.reason || '首记')}</p><p class="wrap">${h(v.body)}</p><p>${h(v.scope)}　${h(v.source)}</p></div>`,
+       `<div class="lineage${historical && v.rev === citedRev ? ' cited-revision' : ''}"><b>R${h(v.rev)}</b> · ${h(smallDate(v.at))} · ${h(labels[v.state])}<p>${h(v.reason || '首记')}</p><p class="wrap">${h(v.body)}</p><p>${h(v.scope)}　${h(v.source)}</p></div>`,
    )
    .join('')}</details>
  <div class="buttonbar">
@@ -5486,7 +5843,7 @@
     return inferDeliveryTarget({ flow: flow.value, task: task.value, workers }, roughIdea.value);
   }
   function updateDeliveryTarget(f, suggested) {
-    if (!pmic || planDraft.targetCustom) return;
+    if (!pmic || planDraft.targetCustom || f.elements.flow.value === 'distill') return;
     const preferred = suggested ?? (planDraft.aiSuggestedTarget === 'analysis' ? 'analysis' : undefined);
     f.elements.deliveryTarget.value = formDeliveryTarget(f, preferred);
   }
@@ -5506,28 +5863,32 @@
       flow = val('flow');
     const policies = [...f.querySelectorAll('[data-policy]')];
     const rule = (mode) => policies.filter((x) => x.value === mode && !x.disabled).map((x) => x.dataset.policy);
+    const personal = pmic ? policies.filter((el) => !el.disabled && el.value === 'include' && el.dataset.personalRev) : [];
+    const keepHidden = pmic && draft;
+    const withMaterials = keepHidden || flow !== 'distill';
     return {
       flow,
       task: val('task'),
       accept: val('accept'),
       budget: Number(val('budget')),
-      researcher: val('researcher'),
-      workers: flow === 'design' ? picks('workers') : [],
+      ...(!pmic || withMaterials ? { researcher: val('researcher') } : {}),
+      workers: keepHidden || flow === 'design' ? picks('workers') : [],
       tags: listText(val('tags')),
       include: rule('include'),
       exclude: rule('exclude'),
-      ...(pmic && draft ? { personalIncludeRevs: new Map(policies
-        .filter((x) => x.value === 'include' && x.dataset.personalRev)
-        .map((x) => [x.dataset.policy, x.dataset.personalRev])) } : {}),
+      ...(keepHidden ? { personalIncludeRevs: new Map(personal.map((el) => [el.dataset.policy, el.dataset.personalRev])) } : {}),
+      ...(!draft && personal.length ? {
+        includeRevs: Object.fromEntries(personal.map((el) => [el.dataset.policy, Number(el.dataset.personalRev)])),
+      } : {}),
       notes: picks('notes'),
       ...(pmic && (draft || flow !== 'distill') ? skillPolicies(f) : {}),
-      ...(pmic ? { deliveryTarget: formDeliveryTarget(f, f.elements.deliveryTarget?.value) } : {}),
-      ...(taskDraft?.demandId && flow !== 'distill' ? { demandId: taskDraft.demandId } : {}),
-      ...(pmic && draft && flow !== 'distill' ? { draftSystemRoots: val('systemRoots') } : {}),
-      ...(flow !== 'distill' && f.elements.authorizeSystem.checked
+      ...(pmic ? { deliveryTarget: keepHidden ? val('deliveryTarget') : formDeliveryTarget(f, val('deliveryTarget')) } : {}),
+      ...(taskDraft?.demandId && withMaterials ? { demandId: taskDraft.demandId } : {}),
+      ...(keepHidden ? { draftSystemRoots: val('systemRoots') } : {}),
+      ...(withMaterials && f.elements.authorizeSystem.checked
         ? { systemRoots: val('systemRoots').split(/\r?\n/).map((s) => s.trim()).filter(Boolean) }
         : {}),
-      ...(flow !== 'distill' && val('basis') ? { basis: val('basis') } : {}),
+      ...(withMaterials && val('basis') ? { basis: val('basis') } : {}),
     };
   }
   function referenceKey(d) {
@@ -5578,8 +5939,8 @@
   }
   function planComposer() {
     return `<section id="planComposer" class="panel strong stack" aria-labelledby="planHeading">
-      <h2 id="planHeading"><label for="roughIdea">先说大概想法 · AI 整理细节方案</label></h2>
-      <textarea id="roughIdea" name="roughIdea" maxlength="4000" rows="3" placeholder="用几句话说个大概即可，例如：版图完成后 40~60V 输入、48V 输出做后仿发现启动过冲偏大，想结合当前电路与寄生排查原因并给出微调方案…">${h(planDraft.idea)}</textarea>
+      <h2 id="planHeading"><label for="roughIdea">${pmic ? '① 设计任务' : '先说大概想法 · AI 整理细节方案'}</label></h2>
+      <textarea id="roughIdea" name="roughIdea" maxlength="4000" rows="3" placeholder="${pmic ? '例如 4.5~18V 输入、1.2V/3A 同步 Buck 环路补偿与效率预算' : '用几句话说个大概即可，例如：版图完成后 40~60V 输入、48V 输出做后仿发现启动过冲偏大，想结合当前电路与寄生排查原因并给出微调方案…'}">${h(planDraft.idea)}</textarea>
       <label class="form-group"><span>补充修补意见 · 可选</span>
         <input type="text" id="planTweak" maxlength="2000" value="${h(planDraft.tweak)}" placeholder="对下方方案还有补充要求？例如：加上版图岗，验收增加 -40~125°C 相位裕度 ≥ 55°"></label>
       <div class="row"><small class="muted">也可直接填写下方方案。预览并确认后才会派工。</small>
@@ -5604,7 +5965,7 @@
   function syncPersonalPolicies() {
     // The form can remain mounted while the engineer types through a background refresh.
     const policies = document.querySelectorAll('#flowForm [data-personal-rev]');
-    if (!policies.length) return;
+    if (!policies.length) return updatePackageSummary();
     const live = new Map(state.cards.filter((c) => cardLibrary(c) === 'personal' &&
       c.state === 'active' && !c.stale).map((c) => [c.id, c]));
     for (const policy of policies) {
@@ -5617,6 +5978,7 @@
         policy.previousElementSibling.textContent = basisLabel(c);
       }
     }
+    updatePackageSummary();
   }
   function basisPicker(d, cards, title, personal = false) {
     const open = pmic ? d.include.some((id) => cards.some((c) => c.id === id)) : d.include.length;
@@ -5665,6 +6027,11 @@
         ${choice('analysis', '专项分析与核算 → 仅交付结论（不自动建卡）', '省去知识岗摘卡等待，执行岗 + 独立论证直接交付报告，后续按需提取')}
       </div></fieldset>`;
   }
+  const pmicFlowOptions = {
+    design: ['电路/版图设计与复核', '推导器件与寄生参数，独立验算设计裕量'],
+    technical: ['架构与课题预研', '比较拓扑、指标分配与可行性风险'],
+    distill: ['评审纪要与规格提炼', '归纳评审记录，提取待核条件与结论'],
+  };
   function flowPage() {
     if (projectReadOnly()) return heading('新一轮工作', readOnlyHint);
     const d = taskDraft || defaultTask();
@@ -5673,23 +6040,25 @@
     return (
       heading(pmic ? '新建作业' : '技术与研发', '整理想法，确认任务与验收条件，再预览各岗工作包。') +
       `${pmic ? '' : '<div class="grid">'}<form id="flowForm" class="stack">${pmic ? warning : ''}
+ ${pmic ? '<div id="workPackageSummary" aria-label="工作包摘要" role="status"></div>' : ''}
  ${planComposer()}
- <section class="panel" id="flowDetailPanel"><div class="panel-head"><h2>本轮细节方案 · 确认与修补</h2><small>${h(state.project.name)} · 目标 R${state.project.rev}</small></div>
+ <section class="panel" id="flowDetailPanel"><div class="panel-head"><h2>${pmic ? '任务边界与验收' : '本轮细节方案 · 确认与修补'}</h2><small>${h(state.project.name)} · 目标 R${state.project.rev}</small></div>
  <div class="checks">${Object.entries(flows)
    .map(
      ([id, n]) =>
-       `<label class="choice"><input type="radio" name="flow" value="${id}" ${id === d.flow ? 'checked' : ''}><span><b>${n}</b><small>${id === 'design' ? '预研、研发与复核' : id === 'technical' ? '研究与独立论证' : '单次归纳为草稿'}</small></span></label>`,
+       `<label class="choice"><input type="radio" name="flow" value="${id}" ${id === d.flow ? 'checked' : ''}><span><b>${pmic ? pmicFlowOptions[id][0] : n}</b><small>${pmic ? pmicFlowOptions[id][1] : id === 'design' ? '预研、研发与复核' : id === 'technical' ? '研究与独立论证' : '单次归纳为草稿'}</small></span></label>`,
    )
    .join('')}</div>
  ${d.demandId ? '<div id="linkedDemand">' + note('已关联接单任务 · ' + (state.collab.demands.find((v) => v.id === d.demandId)?.code || d.demandId)) + '</div>' : ''}
  <div class="stack compact">${field('本次要得到什么', 'task', d.task, 4000, '说明要解决的问题、约束、希望比较的方案和交付物。', 5, true)}
  ${field('怎样才算完成', 'accept', d.accept, 1500, '给出判断依据、适用条件及能推翻结论的试验。', 2)}</div>
- ${pmic ? deliveryTargetPicker(d) : ''}${drawingPicker(d)}</section>
- <section class="panel"><div class="panel-head"><h2>分工与顺序</h2><small id="sequenceInfo"></small></div>
- <div class="stack compact"><label id="researchRow" class="form-group"><span>技术中心 · 先形成依据</span><select name="researcher">${['research', 'feasibility'].map((id) => option(id, role(id).name + ' · ' + role(id).role + '　' + short(role(id).brief, 43), d.researcher)).join('')}</select></label>
- <div id="rdRow"><h3>研发中心 · 同一版研究结果并行，选 1–3 岗</h3><div class="cols">${roleIds.map((id) => flowChoice('workers', id, d.workers.includes(id), role(id).name + ' · ' + role(id).role)).join('')}</div></div>
+ ${pmic ? '<div class="row flow-step-title"><h2>② 分工与产出</h2><small id="sequenceInfo"></small></div>' + deliveryTargetPicker(d)
+    : drawingPicker(d) + '</section><section class="panel"><div class="panel-head"><h2>分工与顺序</h2><small id="sequenceInfo"></small></div>'}
+ <div class="stack compact"><label id="researchRow" class="form-group"><span>${pmic ? '预研岗 · 核对设计依据' : '技术中心 · 先形成依据'}</span><select name="researcher">${['research', 'feasibility'].map((id) => option(id, role(id).name + ' · ' + role(id).role + '　' + short(role(id).brief, 43), d.researcher)).join('')}</select></label>
+ <div id="rdRow"><h3>${pmic ? '设计岗 · 按同版依据并行推导，选 1–3 岗' : '研发中心 · 同一版研究结果并行，选 1–3 岗'}</h3><div class="cols">${roleIds.map((id) => flowChoice('workers', id, d.workers.includes(id), role(id).name + ' · ' + role(id).role)).join('')}</div></div>
  <div id="graphPreview"></div></div></section>
- <section class="panel stack compact"><div class="panel-head"><h2>哪些内容可以交给 AI</h2><small>${pmic ? '项目与本人知识' : '限当前项目'}</small></div>
+ <section class="panel stack compact"><div class="panel-head"><h2>${pmic ? '③ 工作包与授权' : '哪些内容可以交给 AI'}</h2><small>${pmic ? '项目与本人知识' : '限当前项目'}</small></div>
+ ${pmic ? drawingPicker(d) : ''}
  <div class="cols">${field('检索标签', 'tags', d.tags.join('，'), 840, '用逗号分隔')}<label class="form-group"><span>每岗知识预算 · 字符</span><input type="number" id="budget" name="budget" min="${MIN_CONTEXT_BUDGET}" max="${MAX_CONTEXT_BUDGET}" value="${d.budget}" required></label></div>
  <p class="notice-text">${pmic ? '项目目标、现行硬边界规则与固定卡均预设自动带入。固定卡仅限本项目，其他项目条目按相关性选取。本人知识默认不外发，须手动选择。派发前请核对工作包。' :
    '预算包含首轮目标、规则和检索正文，岗位指令、前置成果与中途查阅另计。模型可二次检索本项目的现行卡，本次手动排除的条目不会返回。'}</p>
@@ -5738,7 +6107,8 @@
     if (!boundToProject(f)) return tell(projectHint);
     if ($('preview').disabled) return toast('请等工作包预览结束后再整理方案。');
     const epoch = projectEpoch, button = $('draftPlanBtn'), ideaBox = $('roughIdea'), tweakBox = $('planTweak');
-    const { flow, task, accept, researcher, workers, basis, include, exclude } = getSpec();
+    const { flow, task, accept, researcher, workers, basis, include, includeRevs, exclude } = getSpec();
+    const planInclude = pmic ? include.slice(0, 64) : include;
     const idea = ideaBox.value.trim() || short(task.trim(), 4000, 4000, ''), tweak = tweakBox.value.trim();
     if (!idea) {
       ideaBox.focus();
@@ -5755,7 +6125,9 @@
         action: 'planTask', projectId: project(), idea,
         ...(tweak ? { tweak } : {}),
         ...(basis ? { basis } : {}),
-        ...(include.length ? { include: pmic ? include.slice(0, 64) : include } : {}),
+        ...(planInclude.length ? { include: planInclude } : {}),
+        ...(includeRevs ? { includeRevs: Object.fromEntries(
+          Object.entries(includeRevs).filter(([id]) => planInclude.includes(id))) } : {}),
         ...(exclude.length ? { exclude: pmic ? exclude.slice(0, 64) : exclude } : {}),
         ...(task.trim() ? { current: { flow, task, accept, researcher, workers } } : {}),
       });
@@ -5770,8 +6142,10 @@
       fields.flow.value = plan.flow;
       fields.task.value = plan.task;
       fields.accept.value = plan.accept || '';
-      fields.researcher.value = plan.researcher || researcher;
-      for (const box of f.querySelectorAll('[name=workers]')) box.checked = (plan.workers || []).includes(box.value);
+      if (plan.researcher || researcher) fields.researcher.value = plan.researcher || researcher;
+      if (!pmic || plan.flow === 'design') {
+        for (const box of f.querySelectorAll('[name=workers]')) box.checked = (plan.workers || []).includes(box.value);
+      }
       fields.tags.value = (plan.tags || []).join('，');
       for (const policy of f.querySelectorAll('[data-policy]')) {
         if (policy.value === 'exclude' || (pmic && cardLibrary(card(policy.dataset.policy)) === 'personal')) continue;
@@ -5797,6 +6171,22 @@
         button.textContent = planButtonLabel(f.elements.task.value);
       }
     }
+  }
+  function packageWorkers(d) {
+    if (d.flow === 'distill') return ['knowledge'];
+    return [d.researcher, ...d.workers, 'tech_challenge', ...(d.deliveryTarget === 'analysis' ? [] : ['knowledge'])];
+  }
+  function updatePackageSummary(d = getSpec()) {
+    const summary = $('workPackageSummary');
+    if (!summary) return;
+    const personal = Object.keys(d.includeRevs || {}).length;
+    const included = new Set(d.include);
+    const projectCards = state.cards.filter((c) => cardLibrary(c) === 'project' && c.state === 'active' && !c.stale &&
+      (fixedBasis(c) || included.has(c.id))).length;
+    const items = [packageWorkers(d).length + ' 岗', targetName(d), '项目卡 ' + projectCards, '本人卡 ' + personal,
+      d.basis ? '附图纸 1 份' : '未附图纸', '授权目录 ' + (d.systemRoots?.length || 0)];
+    summary.title = '项目卡含常驻和手动指定的现行依据。按相关性检索的结果以预览为准。';
+    summary.innerHTML = items.map((item) => `<span>${h(item)}</span>`).join('');
   }
   function initFlow() {
     if (projectReadOnly()) return;
@@ -5825,13 +6215,14 @@
       $('materialRow').hidden = dis;
       $('systemRead').hidden = dis;
       if ($('skillPolicies')) $('skillPolicies').hidden = dis;
-      if (dis) f.elements.authorizeSystem.checked = false;
+      if (dis && !pmic) f.elements.authorizeSystem.checked = false;
       $('directoryFields').hidden = dis || !f.elements.authorizeSystem.checked;
       f.elements.systemRoots.disabled = $('directoryFields').hidden;
       f.elements.systemRoots.required = !$('directoryFields').hidden;
       $('rdRow').hidden = !design;
       const analysis = pmic && d.deliveryTarget === 'analysis' && !dis;
-      const rows = dis ? ['knowledge'] : [d.researcher, ...d.workers, 'tech_challenge', ...(analysis ? [] : ['knowledge'])];
+      const rows = packageWorkers(d);
+      if (pmic) updatePackageSummary(d);
       $('graphPreview').innerHTML = graph(
         rows.map((worker) => ({ worker })),
         true,
@@ -5839,7 +6230,7 @@
       $('sequenceInfo').textContent = rows.length + (analysis ? ' 岗 · 省去自动建卡汇总' : ' 岗 · 每岗每轮至多 6 步');
       for (const box of f.querySelectorAll('[name=workers]'))
         box.disabled = !box.checked && d.workers.length >= 3;
-      if (dis) f.querySelector('details').open = true;
+      if (dis) $('flowNotes').open = true;
     }
     f.autoFitFormBudget = () => {
       const d = getSpec();
@@ -5882,6 +6273,8 @@
     f.oninput = (e) => {
       if (!boundToProject(f)) return;
       if (e.target === task || e.target.id === 'roughIdea') updateDeliveryTarget(f);
+      if (pmic && (e.target === task || e.target.id === 'roughIdea' || e.target.name === 'systemRoots'))
+        updatePackageSummary();
       if (e.target.id === 'budget') planDraft.budgetCustom = true;
       if (e.target.id === 'roughIdea' || e.target.id === 'planTweak') {
         planDraft.idea = $('roughIdea').value;
@@ -6025,7 +6418,7 @@
        <span class="flow-run-label">${h(r.task)}</span>
        <span class="flow-run-meta">${r.summaryPaused ? tag('汇总暂停', 'warn') : status(r.stale ? 'stale' : r.state)}
        ${tag(targetName(r), 'info')}<small>${h(r.done)} / ${r.steps.length} 步</small></span></button>`;
-    return compose + skillLibraryButton('🧩 模型技能库', 'ghost') + (state.runs.length ? Object.entries(groups).filter(([, list]) => list.length)
+    return `<div class="flow-count">AI 作业 · 共 ${state.runs.length} 轮</div>` + compose + skillLibraryButton('🧩 模型技能库', 'ghost') + (state.runs.length ? Object.entries(groups).filter(([, list]) => list.length)
       .map(([label, list]) => `<section><h3>${label} · ${list.length}</h3>${list.map(row).join('')}</section>`).join('')
       : '<p class="muted">暂无作业记录</p>');
   }
@@ -6100,7 +6493,7 @@
  ${s.coreDynamicRefs?.length ? `<div class="lineage">运行中绑定的依据　${s.coreDynamicRefs.map((v) => tag((card(v.id)?.code || '知识') + ' · r' + v.rev, 'info')).join(' ')}</div>` : ''}
  ${auditTable(s.sysReadAudit)}
  <details><summary>冻结的知识包 · ${s.coreRefs.length} 条引用　${[...s.context].length} 字</summary><pre class="word">${h(s.context)}</pre><div class="mono">${h(s.coreDigest)}</div></details>
- ${result ? pmic ? `<pre class="word">${h(result.text)}</pre>` :
+ ${result ? pmic ? `<pre class="word" data-result-step="${h(s.id)}" data-result-version="${h(result.version)}">${h(result.text)}</pre>` :
     clamp(result.text, 'result:' + s.id + ':' + result.version, 6, 'pre', 'word') : ''}
  ${checks.length ? `<details class="calc-summary" ${s.mathPending ? 'open' : ''}><summary>本机算术复算 · ${checks.length} 项 · 工程验证需另行核实</summary>
  ${checks.map((c) => `<div class="lineage">${tag(c.status === 'pass' ? '一致' : '需复核', c.status === 'pass' ? 'ok' : 'issue')} ${h(c.label)}<p class="wrap">${h(c.message)}${c.unit ? ' · ' + h(c.unit) : ''}</p></div>`).join('')}</details>` : ''}
@@ -6139,46 +6532,80 @@
  <div class="row"><span class="muted tight">${r.done}/${r.steps.length} 步已交付 · ${pmic && r.deliveryTarget === 'analysis' ?
     '交付分析报告，不自动建卡' : pmic && r.deliveryTarget === 'architecture' ? '汇总稿归入项目架构' : '知识稿进入待核区'}</span>
  ${btn('resume', '带入下一轮', r.id, 'mini')}</div>
- <div>${r.steps.map((s) => stepHtml(s, r, publishable)).join('')}</div>`;
+ <div${pmic ? ' data-run-steps' : ''}>${r.steps.map((s) => stepHtml(s, r, publishable)).join('')}</div>`;
   }
+  // Patch siblings only. Even a temporary move into a template blurs a focused editor.
+  function patchAround(kept, replacement) {
+    while (kept.previousSibling) kept.previousSibling.remove();
+    while (kept.nextSibling) kept.nextSibling.remove();
+    while (replacement.previousSibling) kept.before(replacement.parentNode.firstChild);
+    while (replacement.nextSibling) kept.after(replacement.parentNode.lastChild);
+  }
+  function patchRunReader(pane, r) {
+    const body = runContent(r);
+    if (pane.lastBody === body) return;
+    const scroll = pane.scrollTop, focused = document.activeElement;
+    const steps = new Map([...pane.querySelectorAll('.task-block')].map((step) => [step.dataset.step, step]));
+    const next = document.createElement('template');
+    next.innerHTML = body;
+    const acting = $('panel').open && $('panelForm')?.dataset.stepId;
+    const previousList = pane.querySelector('[data-run-steps]'), nextList = next.content.querySelector('[data-run-steps]');
+    const sameSteps = previousList && previousList.children.length === nextList.children.length &&
+      [...nextList.children].every((step, i) => previousList.children[i].dataset.step === step.dataset.step);
+    for (const step of [...nextList.children]) {
+      const prior = steps.get(step.dataset.step);
+      if (step.dataset.step === acting) step.classList.add('is-acting');
+      if (!prior) continue;
+      step.open = prior.open;
+      const nested = prior.querySelectorAll('details');
+      step.querySelectorAll('details').forEach((el, i) => {
+        if (nested[i]) el.open = nested[i].open;
+      });
+      if (sameSteps && prior.isEqualNode(step)) continue;
+      const edit = prior.querySelector('[data-choice]'), choice = step.querySelector('[data-choice]');
+      if (edit && choice?.dataset.choice === edit.dataset.choice && choice.querySelector('textarea') && edit.querySelector('textarea')) {
+        if (sameSteps) patchAround(edit, choice);
+        else choice.replaceWith(edit);
+      } else if (sameSteps) prior.replaceWith(step);
+    }
+    if (sameSteps) patchAround(previousList, nextList);
+    else {
+      pane.replaceChildren(next.content);
+      if (focused?.isConnected && pane.contains(focused)) focused.focus({ preventScroll: true });
+    }
+    pane.lastBody = body;
+    pane.scrollTop = scroll;
+    if (acting) $('panelForm').dispatchEvent(new Event('readerUpdated'));
+  }
+  if (pmic) document.addEventListener('selectionchange', () => $('flowReader')?.applyPending?.());
   // The reader belongs to the project page, independently of the open feedback sheet.
   // A late response cannot overwrite a newly selected run, even after a project switch.
   async function refreshRunReader(id) {
     const pane = $('flowReader'), epoch = projectEpoch;
     if (page !== 'flow' || flowView !== 'run' || id !== selectedRunId || pane?.dataset.runid !== id) return;
+    if (!pane.request) {
+      pane.addEventListener('compositionstart', () => { pane.composing = true; });
+      pane.addEventListener('compositionend', () => {
+        pane.composing = false;
+        requestAnimationFrame(() => pane.applyPending?.());
+      });
+    }
     const request = pane.request = (pane.request || 0) + 1;
-    const live = () => pane.isConnected && request === pane.request && epoch === projectEpoch && !stopped &&
+    const active = () => pane.isConnected && epoch === projectEpoch && !stopped &&
       page === 'flow' && flowView === 'run' && selectedRunId === id;
+    const live = () => request === pane.request && active();
     try {
       const r = await get('run', { id });
       if (!live()) return;
       if (r.id !== id) throw Error('作业已变化，请重新选择。');
-      const body = runContent(r);
-      if (pane.lastBody === body) return pane;
-      const scroll = pane.scrollTop;
-      const focused = document.activeElement;
-      const edit = focused?.closest('#flowReader [data-choice]');
-      const steps = new Map([...pane.querySelectorAll('.task-block')].map((step) => [step.dataset.step, step]));
-      const next = document.createElement('template');
-      next.innerHTML = body;
-      const acting = $('panel').open && $('panelForm')?.dataset.stepId;
-      for (const step of next.content.querySelectorAll('.task-block')) {
-        const prior = steps.get(step.dataset.step);
-        if (step.dataset.step === acting) step.classList.add('is-acting');
-        if (!prior) continue;
-        step.open = prior.open;
-        const nested = prior.querySelectorAll('details');
-        step.querySelectorAll('details').forEach((el, i) => {
-          if (nested[i]) el.open = nested[i].open;
-        });
-        // Keep the live inputs (including caret and in-progress composition) for this exact question revision.
-        const choice = step.querySelector('[data-choice]');
-        if (edit && choice?.dataset.choice === edit.dataset.choice && choice.querySelector('textarea')) choice.replaceWith(edit);
-      }
-      pane.replaceChildren(next.content);
-      pane.lastBody = body;
-      if (edit && focused.isConnected) focused.focus({ preventScroll: true });
-      pane.scrollTop = scroll;
+      pane.pendingRun = r;
+      pane.applyPending = () => {
+        if (pane.composing || readerRange(pane)) return;
+        delete pane.applyPending;
+        delete pane.pendingRun;
+        if (active()) patchRunReader(pane, r);
+      };
+      pane.applyPending();
       return pane;
     } catch (error) {
       if (!live()) return;
@@ -6361,6 +6788,14 @@
       s = reviewData.scratch,
       accepted = items.filter((d) => d.state === 'approved'),
       pending = items.filter((d) => d.state !== 'approved');
+    const compact = pmic && !pending.length && !accepted.length && sandboxes.length > 0;
+    const section = (title, count, body, strong = false) => {
+      const summary = `<h2>${title}</h2>${count}`;
+      const list = `<div class="cv-list">${body}</div>`;
+      return `<section class="panel${strong ? ' strong' : ''}${compact ? ' review-empty' : ''}">` +
+        (compact ? `<details><summary class="panel-head">${summary}</summary>${list}</details>` :
+          `<div class="panel-head">${summary}</div>${list}`) + '</section>';
+    };
     const receipt = (s.units || [])
       .slice(0, 10)
       .map(
@@ -6375,13 +6810,15 @@
         btn('newSandbox', '＋ 本机跨模块沙盒', '', 'secondary') +
         btn('newReview', '＋ 提交候选版', '', 'primary'),
       ) +
-      `${pmic ? '' : '<div class="grid">'}<div class="stack"><section class="panel strong"><div class="panel-head"><h2>修订与待审阅</h2>${tag(pending.length + ' 项', pending.length ? 'warn' : '')}</div>
- <div class="cv-list">${pending.map(reviewTile).join('') || empty('还没有候选稿', '从' + (pmic ? '「AI 作业」' : '工作记录') + '提报，或直接提交同版的图纸、波形和参数。')}</div></section>
+      `${pmic ? '' : '<div class="grid">'}<div class="stack">
+ ${section('修订与待审阅', tag(pending.length + ' 项', pending.length ? 'warn' : ''),
+    pending.map(reviewTile).join('') || empty('还没有候选稿', '从' + (pmic ? '「AI 作业」' : '工作记录') + '提报，或直接提交同版的图纸、波形和参数。'), true)}
  <section class="panel sandbox-panel"><div class="panel-head"><h2>本机独立验证与跨模块微调（仅本机可见 · 暂不同步项目主线）</h2>${tag(sandboxes.length + ' 份')}</div>
  <p class="subtext">${pmic ? '在本机核对波形、微调参数。核实后可起草工程候选版，或向团队负责人发送沙盒示意稿与协同需求。' :
     '版图后仿自验、前仿波形对比与电路参数微调可随时在此独立开展，不受团队「验证与测试 / 电路设计」席位锁定；确认效果后再同步给对应负责人审批合入主体。'}</p>
  <div class="cv-list">${sandboxes.map(sandboxTile).join('') || empty('暂无本机沙盒稿', '可从任意职责域开始推演，或从' + (pmic ? '「AI 作业」带入交付。' : '工作记录带入 AI 交付。'))}</div></section>
- <section class="panel"><div class="panel-head"><h2>已接收的关键版本</h2>${tag(accepted.length + ' 版')}</div><div class="cv-list">${accepted.map(reviewTile).join('') || empty('尚未留版', '接收后保留同版材料、网页、依据指纹和审阅意见。')}</div></section>` +
+ ${section('已接收的关键版本', tag(accepted.length + ' 版'),
+    accepted.map(reviewTile).join('') || empty('尚未留版', '接收后保留同版材料、网页、依据指纹和审阅意见。'))}` +
       (pmic ? `<details class="panel pmic-maint-drawer">
  <summary class="row"><span>验证缓存与本机隔离副本维护</span>${tag('已释放 ' + bytes(s.releasedBytes), 'ok')}</summary>
  <div class="stack compact">${testTip()}<section id="validationCache">` : `</div>
@@ -6923,11 +7360,11 @@
     plan();
     const callbacks = {
       onCard: drawerAction(active, (id) => openCard(id)),
-      onAbsorb: drawerAction(active, (id) => openCard(id, 'absorb')),
-      onPromote: projectReadOnly() ? undefined : drawerAction(active, (id) => openCard(id, 'promote')),
+      onAbsorb: drawerAction(active, (id) => showCard(id, 'absorb')),
+      onPromote: projectReadOnly() ? undefined : drawerAction(active, (id) => showCard(id, 'promote')),
       onRun: drawerAction(active, (id) => openRun(id)),
       onInspect: drawerAction(active, inspect),
-      onVerify: projectReadOnly() ? undefined : drawerAction(active, (id) => openCard(id, true)),
+      onVerify: projectReadOnly() ? undefined : drawerAction(active, (id) => showCard(id, true)),
       onClose: drawerAction(active, () => closeDrawer()),
     };
     const update = () => ({
@@ -7712,7 +8149,7 @@
   }
   function drawingOptionsSignature(data) {
     return JSON.stringify([data.items, data.sandboxes || []].map((rows) =>
-      rows.map(({ id, rev, sha, state, isCurrent }) => [id, rev, sha, state, isCurrent])));
+      rows.map((item) => [item.id, item.rev, item.sha, item.state, item.isCurrent, item.localSourceDigest || ''])));
   }
   function sameFlowInputs(prev, prevReviews) {
     return prev.version === state.version && prev.project?.rev === state.project?.rev &&
@@ -7894,7 +8331,7 @@
     if (companion && b.closest('.dialog-main') &&
         !['close', 'toggleClamp', 'worker', 'jobPage', 'operate', 'collect', 'retire', 'proposeCardRetire'].includes(k) &&
         !closeSubPanel()) return;
-    if ($('firstProject')?.dataset.busy && ['project', 'modelRouting'].includes(k))
+    if ($('firstProject')?.dataset.busy && ['project', 'modelRouting', 'routing'].includes(k))
       return toast('正在建立项目，请稍候再操作。');
     if (projectWriteActions.has(k) && projectReadOnly()) return tell(readOnlyHint);
     if (k === 'teamAdoptSketch' || k === 'teamSketch') openIntent++;
@@ -7929,6 +8366,7 @@
         return closeDrawer();
       case 'answerChoice':
         return answerChoice(key, b);
+      case 'routing':
       case 'modelRouting':
         return modelRouting();
       case 'openCutIn':
@@ -7956,11 +8394,17 @@
       case 'pmicPreset':
         if (pmic) applyPmicPreset(b.form, key);
         return;
+      case 'undoPmicPreset':
+        if (pmic) undoPmicPreset(b.form);
+        return;
       case 'inheritRoute': {
         const row = b.closest('.route-row');
         for (const select of row.querySelectorAll('select')) select.value = '';
         syncRoute(row, 'provider');
-        if (pmic) syncPmicGroups(b.form);
+        if (pmic) {
+          clearPmicPresetUndo(b.form);
+          syncPmicGroups(b.form);
+        }
         $('panelForm').dataset.routeDirty = $('panelForm').dataset.unsaved = '1';
         return;
       }
@@ -8059,17 +8503,17 @@
       case 'newPersonalCard':
         return cardEditor({ library: 'personal' });
       case 'promoteCard':
-        return openCard(key, 'promote');
+        return showCard(key, 'promote');
       case 'absorbCard':
-        return openCard(key, 'absorb');
+        return showCard(key, 'absorb');
       case 'proposeCardEdit':
-        return openCard(key, 'propose');
+        return showCard(key, 'propose');
       case 'proposeCardRetire':
         return retire(key, Number(b.dataset.rev), true);
       case 'card':
-        return openCard(key);
+        return openCard(key, b.dataset.rev);
       case 'edit':
-        return openCard(key, true);
+        return showCard(key, true);
       case 'retire':
         return retire(key, Number(b.dataset.rev));
       case 'organize':
@@ -8158,6 +8602,14 @@
         if (!pmic) break;
         resetMemoryFilters('draft');
         return nav('memory');
+      case 'latestArch':
+        if (!pmic || !$('archPage')) break;
+        selectedArchRev = '';
+        archDraftCount = 0;
+        return initArch();
+      case 'zoomArch':
+        if (!pmic) break;
+        return zoomArch(b, key);
       case 'setArchEdgeMode': {
         if (!pmic) break;
         const host = b.closest('.arch-schematic, .archive-architecture, #archPage');
@@ -8463,6 +8915,8 @@
     ev.target.value = project();
     if (!canSwitch()) return;
     await refresh(next, true);
+    // A completed, user-requested switch can leave focus on the native picker.
+    ev.target.value = project();
   };
   $('panel').addEventListener('cancel', (ev) => {
     ev.preventDefault();
@@ -8567,7 +9021,8 @@
   });
   const assistant = pmic ? window.PmicAssistant({
     pmic, $, h, uid, toast, tell, modal, close, project, state: () => state, refresh, projectReadOnly, isWriting,
-    nav: async (key) => !!(await nav(key)), openCard: async (id) => !!(await openCard(id)),
+    nav: async (key) => !!(await nav(key)), onOpenCard: (id, rev) => openCard(id, rev),
+    openCard: async (id, rev) => !!(await openCard(id, rev)),
     reusableTags, smallDate, reviews: () => reviewData, referenceKey, sandboxKey, canSwitch, boundToProject,
     api: ({ action, previewDigest, ...args }) => action === 'dispatch'
       ? post({ action, ...args, digest: previewDigest, confirmed: true }) : post({ action, ...args }),

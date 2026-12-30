@@ -12,6 +12,7 @@ import json
 import re
 
 import core_intake
+from core_store import _match as fresh
 from team import ROLES
 
 
@@ -101,6 +102,18 @@ def _need(test, message):
 
 def _valid_positive(value):
     return type(value) is int and 0 < value < 2**53
+
+
+def validate_include_revs(lookup, revisions):
+    """Check consent against the actual prompt snapshot. A pin never selects a card."""
+    if not (type(revisions) is dict and len(revisions) <= 64 and all(
+            type(cid) is str and _CARD.fullmatch(cid) and type(rev) is int and rev > 0
+            for cid, rev in revisions.items())):
+        raise ValueError("请提供最多 64 张知识卡的完整编号与正整数版次。")
+    for cid, rev in revisions.items():
+        card = lookup.get(cid)
+        fresh(card and card["rev"] == rev and card["state"] == "active" and not card.get("stale"),
+              f"所选知识卡 {card['code'] if card else cid} 已更新或非现行，请重新核对勾选。")
 
 
 def _string(value, limit, required=False):
@@ -609,7 +622,8 @@ def _envelope(project, version, task, role):
 
 
 def build_context(
-    view, *, task, role, budget=3200, tags=None, include=None, exclude=None, notes=None, auto=True, pmic_only=False
+    view, *, task, role, budget=3200, tags=None, include=None, include_revs=None, exclude=None, notes=None,
+    auto=True, pmic_only=False
 ):
     """Build a bounded, auditable context. A blocked result never contains a partial prompt."""
     result = dict(
@@ -624,6 +638,8 @@ def build_context(
     )
     try:
         project, cards, older, foreign = _latest(view)
+        if include_revs is not None:
+            validate_include_revs(cards, include_revs)
         _need(
             type(budget) is int and MIN_BUDGET <= budget <= MAX_BUDGET,
             f"请设置 {MIN_BUDGET} 至 {MAX_BUDGET} 个 Unicode 字符的预算。",

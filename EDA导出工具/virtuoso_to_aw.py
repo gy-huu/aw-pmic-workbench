@@ -345,7 +345,8 @@ def statements(text, dialect, start_line=1):
             statement_line = number
         # Group a braced Spectre control as a single statement. A subckt
         # definition has its own body, whose devices must stay separate.
-        if stack == ["}"] and line.endswith("{") and SUBCKT.match(pending[0] if pending else line):
+        if (dialect == "spectre" and stack == ["}"] and line.endswith("{")
+                and SUBCKT.match(pending[0] if pending else line)):
             stack.clear()
             line = line[:-1].rstrip()
         backslash = line.endswith("\\")
@@ -356,7 +357,9 @@ def statements(text, dialect, start_line=1):
     if stack:
         raise ValueError(f"网表第 {delimiter_line} 行起的分隔符未闭合，缺少 {stack[-1]}")
     if pending:
-        yield dialect, " ".join(pending), statement_line
+        statement = " ".join(pending)
+        if not LANGUAGE.match(statement):
+            yield dialect, statement, statement_line
 
 
 def assignments(line, *, dialect="spice", allow_off=False):
@@ -447,6 +450,12 @@ def spice_title(first):
     if not line or line.startswith((".", "*", ";", "$", "//")) or LANGUAGE.match(line) or SUBCKT.match(line):
         return False
     parts = words(line)
+    # A named diode or voltage-controlled switch can lack both a numeric
+    # suffix and a numeric value, e.g. DC OUT VDD DCLAMP.
+    if parts and line[0].lower() in "ds":
+        model = 3 if line[0].lower() == "d" else 5
+        if len(parts) > model and ("0" in parts[1:model] or parts[model].lower().startswith(line[0].lower())):
+            return False
     if parts and line[0].lower() in "xmqrclvidj":
         if any(c.isdigit() for c in parts[0]):
             return False
@@ -475,14 +484,19 @@ def sections(text, dialect):
             text = rest
             skipped_title = True
     for dialect, line, number in statements(text, dialect, start_line=2 if skipped_title else 1):
-        line = re.sub(r"^inline\s+subckt\s+", "subckt ", line, flags=re.I)
+        if dialect == "spectre":
+            line = re.sub(r"^inline\s+subckt\s+", "subckt ", line, flags=re.I)
         head, *tail = line.split(maxsplit=1)
-        tag = head.lower().lstrip(".")
         if head.lower() in (".control", ".endc"):
-            control = tag == "control"
+            control = head.lower() == ".control"
             continue
         if control:
             continue
+        # Bare SPICE names, even DC, IC and SAVE, denote instances.
+        if dialect == "spice" and not head.startswith("."):
+            current.body.append((dialect, line))
+            continue
+        tag = head.lower().lstrip(".")
         if tag == "subckt":
             header, _, _ = assignments(tail[0] if tail else "", dialect=dialect)
             group = pin_list(header, dialect)
@@ -505,7 +519,7 @@ def sections(text, dialect):
             break
         elif dialect == "spectre" and (tag in SPECTRE_CONTROLS or line.startswith("{")):
             continue
-        elif not line.startswith(".") and tag not in DIRECTIVES:
+        elif not line.startswith("."):
             current.body.append((dialect, line))
     require(current is top, f"网表第 {subckt_line} 行的子电路 {current.name} 未闭合，缺少 ends 或 .ends")
     return top, cells, skipped_title
@@ -562,6 +576,14 @@ def spice_device(name, args, params, *, pin_count=None, diagnostics=None):
         return model, args[:pin_count]
     if k == "x" and len(args) >= 2:
         return args[-1], args[:-1]
+    if k == "s" and len(args) >= (4 if model else 5):
+        # Sname n+ n- nc+ nc- model [ON|OFF]
+        rest = args[4:] if model else args[5:]
+        if rest:
+            if len(rest) != 1 or rest[0].lower() not in ("on", "off"):
+                return None, []
+            params[rest[0].lower()] = rest[0].upper()
+        return model or args[4], args[:4]
     if k in ("q", "d"):
         # Both devices accept model [area] [OFF]. A parenthesized pin list
         # settles the BJT substrate ambiguity, even for numeric model names.
@@ -646,6 +668,7 @@ def device(line, cells, dialect, diagnostics=None):
         name, nets, parts = match
         if dialect == "spice" and ((kind in TWO_PIN and len(nets) == 2)
                                    or (kind in PASSIVE and len(nets) == 3)
+                                   or (kind == "s" and len(nets) == 4)
                                    or (kind in "qm" and len(nets) in (3, 4))
                                    or (kind == "m" and len(nets) == 5)
                                    or (kind == "j" and len(nets) == 3)):
@@ -731,6 +754,8 @@ def device(line, cells, dialect, diagnostics=None):
         require(len(pins) == len(nets), f"{name} 的接线数和 {master} 端口数不同")
     elif dialect == "spectre" and model in SPECTRE_CONTROLS:
         return None
+    elif spice_kind == "s" and len(nets) == 4:
+        pins = ["P", "N", "CP", "CN"]
     elif spice_kind in PASSIVE and len(nets) == 3:
         pins = ["P", "N", "SUB"]
     elif model in TWO_PIN.values() or (spice_kind in TWO_PIN and len(nets) == 2):

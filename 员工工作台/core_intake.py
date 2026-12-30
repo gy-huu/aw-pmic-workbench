@@ -276,7 +276,7 @@ def _unit_key(unit):
 
 
 def _scaled(num, unit):
-    dim, power = _UNIT_SCALE[_unit_key(unit)]
+    dim, power = _UNIT_SCALE[_unit_key(unit)] if unit else ("", 0)
     mantissa, _, exponent = num.replace("−", "-").lower().partition("e")
     integer, _, fraction = mantissa.partition(".")
     # Integer coefficient paired with its decimal exponent avoids binary rounding.
@@ -662,6 +662,7 @@ _QUALIFIERS = {
     for alias in aliases
 }
 _QUALIFIER = "(?:" + "|".join(_QUALIFIERS) + ")"
+_COLUMN_QUALIFIER = re.compile(rf"^({_QUALIFIER})(?![a-z])")
 _METRIC_TARGET = (
     rf"(?:\s*(?:上升|下降|峰值|稳态|目标值?|阈值|指标|必须|要求|电压|范围|值|:|({_QUALIFIER})\.?)){{0,3}}"
     r"(?:[ \t]*\|)?"  # Imported table rows keep the separator between parameter and quantity.
@@ -755,11 +756,11 @@ def _metric_key(label):
         return _metric_symbol(match[0])
 
 
-def _entry(qualifier, op, lo, lo_unit, hi, unit, tolerance, tolerance_unit, suffix):
+def _entry(qualifier, op, lo, lo_unit, hi, unit, tolerance, tolerance_unit, suffix, *, column=None):
     first = _scaled(lo, lo_unit or unit)
     entry = ("区间", first, _scaled(hi, unit)) if hi else (_OPERATOR.get(op, op or "="), first)
-    if qualifier or suffix:
-        entry += (_QUALIFIERS[qualifier or suffix],)
+    if qualifier or suffix or column:
+        entry += (_QUALIFIERS[qualifier or suffix or column],)
     if tolerance:
         entry += ("±", _scaled(tolerance, tolerance_unit))
     return entry
@@ -773,6 +774,7 @@ def _series(entries):
 def _target_cells(cells, header=()):
     """Pair only target cells with the first column. A condition is not a bare quantity."""
     targets = []
+    qualifiers = {i: m[1] for i, label in enumerate(header[1:], 1) if (m := _COLUMN_QUALIFIER.match(label))}
     shared = _COLUMN_UNIT.search(cells[0]) or (header and _COLUMN_UNIT.search(header[0]))
     unit = shared[1] if shared else ""
     if header and (separate := _COLUMN_UNIT.fullmatch(header[-1])):
@@ -788,14 +790,22 @@ def _target_cells(cells, header=()):
         match = _TARGET_CELL.fullmatch(cell)
         if match and not unit:
             unit = match["unit"]
-        targets.append((cell, match, column[1] if column else ""))
-    entries = []
-    for cell, match, column in targets:
+        targets.append((i, cell, match, column[1] if column else ""))
+    matches = {}
+    for i, cell, match, column in targets:
         if not match and (column or unit):
             match = _TARGET_CELL.fullmatch(cell + " " + (column or unit))
         if match:
-            entries.append(_entry(*match.groups()))
-    return _series(entries)
+            matches[i] = match
+    if not matches and qualifiers:
+        # Even an incomplete export can identify the column. Never infer a physical unit.
+        return _series([("=", _scaled(cell, None), _QUALIFIERS[qualifiers[i]])
+                        for i, cell, _, _ in targets if i in qualifiers and re.fullmatch(_NUMBER, cell)])
+    # Dense rows use the same ordered series as headerless tables. In a sparse
+    # row, dropping empty cells would otherwise turn Typ and Max into the same limit.
+    if len(matches) > 1 and qualifiers.keys() <= matches.keys():
+        qualifiers = {}
+    return _series([_entry(*match.groups(), column=qualifiers.get(i)) for i, match in matches.items()])
 
 
 def _table_metrics(text, values):

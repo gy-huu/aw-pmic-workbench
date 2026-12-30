@@ -173,7 +173,7 @@ def _manual_script_hash(html):
     return "".join(f" 'sha256-{digest}'" for digest in parser.hashes)
 
 
-class EngineeringConflict(Exception):
+class EngineeringConflict(ValueError):
     """Only controlled public messages are sent back to the browser."""
 
 
@@ -397,11 +397,11 @@ class Local(ThreadingHTTPServer):
             with self._gate:
                 self._advisory_busy -= 1
 
-    def work_busy(self):
+    def work_busy(self, *, include_book=True):
         with self._gate:
             return (self._advisory_busy > 0 or ATTACH.busy or self.exports.busy
                     or _desk_busy(self.desk)
-                    or (self._book is not None and self._book.is_busy())
+                    or (include_book and self._book is not None and self._book.is_busy())
                     or (self._core is not None and bool(getattr(self._core, "_closing_projects", ()))))
 
     def attach_tray(self, event_id):
@@ -425,17 +425,20 @@ class Local(ThreadingHTTPServer):
             if api.WaitForSingleObject(event, 0) == 0:
                 try:
                     self.begin_shutdown()
-                except (EngineeringConflict, ValueError):
+                except ValueError:
                     return
                 threading.Thread(target=self.shutdown, daemon=False).start()
 
-    def core(self):
+    def core(self, *, defer_archive_recovery=False):
         with self._gate:
             if self._closing:
                 raise ValueError("正在关闭服务，请勿提交。")
             if self._core is None:
                 from core_service import CoreService
-                self._core = CoreService(self.desk, allow_loopback=self._isolated, pmic_only=self.pmic_only)
+                options = dict(allow_loopback=self._isolated, pmic_only=self.pmic_only)
+                if defer_archive_recovery:
+                    options["recover"] = False
+                self._core = CoreService(self.desk, **options)
             self._core.pmic_only = bool(self.pmic_only)
             return self._core
 
@@ -494,8 +497,9 @@ class Local(ThreadingHTTPServer):
         with self._gate, self.desk.lock:
             if self._closing:
                 raise EngineeringConflict("服务正在关闭。")
+            # _stop_book checks EDA work under this same gate and reports a 409 conflict.
             jobs.need(
-                not self.work_busy(),
+                not self.work_busy(include_book=False),
                 "还有排队或执行中的工作，请先处理这些任务。",
             )
             self._stop_book()
@@ -1167,7 +1171,8 @@ def run():
         srv.reserve_root(home)
         srv.desk = jobs.Desk(home, resume_report=args.resume_report, enabled=True if core_only else None)
         if core_only or srv.desk._core_groups or (home / "core" / "core.sqlite3").is_file():
-            srv.core().recover()
+            # Recover archives once, after removing closed projects and replaying local receipts.
+            srv.core(defer_archive_recovery=True).recover()
         dispatcher = threading.Thread(target=srv.desk.serve, name="dispatcher", daemon=True)
         dispatcher.start()
         print(srv.origin, flush=True)
@@ -1180,7 +1185,7 @@ def run():
                 except KeyboardInterrupt:
                     try:
                         srv.begin_shutdown()
-                    except (EngineeringConflict, ValueError) as exc:
+                    except ValueError as exc:
                         print(str(exc), flush=True)
                         continue
                 break

@@ -164,6 +164,24 @@ def build_runtime(runtime):
     print(report)
 
 
+def _default_tag(source, entries):
+    if (Path(source) / ".git").exists():
+        try:
+            git = subprocess.run(["git", "-C", str(source), "rev-parse", "--short", "HEAD"],
+                                 capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+            if not git.returncode and re.fullmatch(r"[0-9a-f]{4,64}", git.stdout.strip()):
+                return git.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # Preserve reproducible tags for exported sources or unavailable Git.
+    digest = hashlib.sha256()
+    for data in entries.values():
+        digest.update(hashlib.sha256(data).digest())
+    for filename in (*PROGRAMS.values(), "PmicSetup.cs", "build_icon.py"):
+        digest.update((NATIVE / filename).read_bytes())
+    return digest.hexdigest()[:12]
+
+
 def build(source, out_dir, tag=None):
     if sys.platform != "win32" or sys.version_info[:2] != (3, 12) or sys.maxsize <= 2**32:
         raise ValueError("请在 Windows 下使用 64 位 Python 3.12")
@@ -171,13 +189,7 @@ def build(source, out_dir, tag=None):
         raise FileNotFoundError(CSC)
     entries = audited_files(base.local(source))
     if tag is None:
-        # Works for a clean source export without .git, too.
-        digest = hashlib.sha256()
-        for data in entries.values():
-            digest.update(hashlib.sha256(data).digest())
-        for filename in (*PROGRAMS.values(), "PmicSetup.cs", "build_icon.py"):
-            digest.update((NATIVE / filename).read_bytes())
-        tag = digest.hexdigest()[:12]
+        tag = _default_tag(source, entries)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", tag):
         raise ValueError("tag 应为 1 至 64 个安全的文件名字符")
     portable = f"{PRODUCT}-Portable-{tag}"

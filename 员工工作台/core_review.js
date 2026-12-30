@@ -158,7 +158,9 @@
       const keep = !form.elements.removeDrawings?.checked && (!record.geometry || form.elements.keepDrawings?.checked);
       return keep ? initial : null;
     }
-    let defaults = attachmentSource(), geometryLoaded = false;
+    const drawingKeys = new Set(['designPath', 'libCellView']);
+    const waveKeys = new Set(['wavePath', 'simCondition']);
+    let defaults = attachmentSource(), geometrySource, companionCSV;
     const fields = sourceInputs(defaults), status = make('p', 'importStatus');
     status.setAttribute('role', 'status');
     geometryFile.closest('.inputline').after(downloadTools(), status, fields);
@@ -167,23 +169,46 @@
       input.dataset.sourceOrigin = 'initial';
       input.addEventListener('input', () => { input.dataset.sourceOrigin = 'manual'; });
     }
-    // Mask only inherited annotations. Manual edits (including blanks) and
-    // metadata supplied by the selected JSON take precedence over defaults.
+    // A JSON replaces the package, while a CSV replaces only its waveform.
+    // Keep JSON annotations cached so removing the CSV restores the right source.
     function refreshInitialSource() {
+      const drawing = geometryFile.files[0], csv = waveFile.files[0];
+      let filled = 0, manualWave = false;
       for (const [key] of sourceFields) {
         const input = form.elements[key];
-        if (input.dataset.sourceOrigin !== 'initial') continue;
-        const replaced = (geometryLoaded && (key === 'designPath' || key === 'libCellView')) ||
-          (waveFile.files.length && (key === 'wavePath' || key === 'simCondition'));
-        input.value = replaced ? '' : sourceText(defaults?.[key]);
+        const wave = waveKeys.has(key);
+        if (input.dataset.sourceOrigin === 'manual') {
+          if (wave) manualWave = true;
+          continue;
+        }
+        const replaced = (drawing && (drawingKeys.has(key) || wave)) || (csv && wave);
+        // A CSV chosen first always owns its slot. A later matching companion
+        // can keep an existing annotation but must never introduce one.
+        const paired = csv && companionCSV === csv.name && input.dataset.sourceOrigin === 'auto-geometry';
+        if (geometrySource?.[key] != null && (!wave || !csv || paired)) {
+          input.value = geometrySource[key];
+          input.dataset.sourceOrigin = 'auto-geometry';
+          filled++;
+        } else {
+          input.value = replaced ? '' : sourceText(defaults?.[key]);
+          input.dataset.sourceOrigin = 'initial';
+        }
       }
+      if (status.dataset.tone === 'danger') return;
+      status.textContent = manualWave && (csv || drawing)
+        ? '已保留波形标注的手动修改，请核对波形路径和仿真工况。'
+        : filled ? '已从图纸填入 ' + filled + ' 项本机信息，请核对。' : '';
     }
     // Preloaded checks refer to the proposed sketch or the current record,
     // even before the engineer opts in to that attachment's local paths.
     let originalChecksFor = form.elements.adoptSketchGeometry ? 'adoptSketchGeometry' : 'keepDrawings';
-    // Core 1.3 starts a new fork with blank checks. Its first independent CSV
-    // can accompany a newly entered reading. Later uploads replace evidence.
-    let firstForkUpload = document.body.dataset.edition !== 'pmic' && !record.id && !!record.basisSha;
+    // In a blank Core 1.3 form, checks can be entered before the initial files.
+    // A fork may start with a new independent CSV alongside its own reading.
+    const newCore = document.body.dataset.edition !== 'pmic' && !record.id &&
+      !sandboxSource && !form.elements.adoptSketchGeometry;
+    const firstUploads = new Set();
+    if (newCore && !record.geometry) firstUploads.add(geometryFile).add(waveFile);
+    else if (newCore && record.basisSha) firstUploads.add(waveFile);
     const checkSelector = '[data-row="checks"] select[name="status"]';
     let reverified;
     // Checkbox exclusivity is resolved in the proposal form's preceding input event.
@@ -198,10 +223,9 @@
         refreshInitialSource();
         if (target.checked && target.name === originalChecksFor) return;
       } else if (target === geometryFile || target === waveFile) {
-        const firstReading = firstForkUpload && target === waveFile;
-        firstForkUpload = false;
-        if (firstReading) return;
+        if (firstUploads.delete(target) && target.files.length) return;
       } else return;
+      firstUploads.clear();
       originalChecksFor = null;
       // Keep the engineer's notes, but never transfer a verdict to different evidence.
       const checks = form.querySelectorAll(checkSelector);
@@ -225,18 +249,19 @@
       const { sourceMeta, localSource, ...geometry } = parsed;
       const fromFile = (key) => localSource?.[key] ?? sourceMeta?.[key];
       if (geometryFile.files[0] !== file) return;
-      const filled = sourceFields.flatMap(([key, caption, limit]) => {
-        const input = form.elements[key], value = fromFile(key);
-        if (input.dataset.sourceOrigin === 'manual' || value == null) return [];
-        return [[input, sourceValue(value, caption, limit)]];
-      });
-      for (const [input, value] of filled) {
-        input.value = value;
-        input.dataset.sourceOrigin = 'auto';
+      const metadata = {};
+      for (const [key, caption, limit] of sourceFields) {
+        const value = fromFile(key);
+        if (form.elements[key].dataset.sourceOrigin !== 'manual' && value != null)
+          metadata[key] = sourceValue(value, caption, limit);
       }
-      geometryLoaded = true;
+      geometrySource = metadata;
+      // A drawing-only JSON may explicitly name its companion CSV. Never
+      // transfer annotations from an embedded wave, even on a filename match.
+      const filename = metadata.wavePath?.split(/[\\/]/).at(-1);
+      if (!geometry.wave && /\.csv$/i.test(filename) && (!fromFile('waveFile') || fromFile('waveFile') === filename))
+        companionCSV = filename;
       refreshInitialSource();
-      status.textContent = filled.length ? '已从图纸填入 ' + filled.length + ' 项本机信息，请核对。' : '';
       return { geometry, waveFile: geometry.wave && fromFile('waveFile') };
     }
     function filePicker(input, action, caption, changed) {
@@ -259,18 +284,13 @@
       };
     }
     filePicker(geometryFile, 'clearGeometryFile', '图纸 JSON', () => {
-      geometryLoaded = false;
-      for (const [key] of sourceFields) {
-        const input = form.elements[key];
-        if (input.dataset.sourceOrigin === 'auto') input.dataset.sourceOrigin = 'initial';
-      }
-      refreshInitialSource();
+      geometrySource = companionCSV = undefined;
       const error = form.querySelector('#panelError');
       if (error && error.textContent === status.textContent) error.textContent = '';
-      status.textContent = '';
       const file = geometryFile.files[0];
       selected = file;
       delete status.dataset.tone;
+      refreshInitialSource();
       pending = file && load(file).catch((error) => {
         if (file === geometryFile.files[0]) {
           status.textContent = error.message;
@@ -306,6 +326,7 @@
 
   function copyPath(path, label) {
     const button = btn('复制路径', 'copyPath');
+    button.dataset.action = 'copyPath';
     button.title = '复制' + label;
     button.onclick = async () => {
       try {
@@ -328,10 +349,14 @@
   const canMark = (record, update) => record && record.origin !== 'peer' && record.id !== 'TEST' && typeof update === 'function';
   function sourceDetails(record, waveOnly = false) {
     const source = record.origin === 'peer' ? {} : record.localSource || {};
-    const dl = make('dl', 'localDetails');
+    const dl = make('dl', 'localRows');
+    const summary = [hasSource(record) ? '🔒 仅本机' : '附件指纹', !waveOnly && sourceText(source.libCellView), sourceText(source.simCondition)]
+      .filter(Boolean).join(' · ');
+    let compact = summary.length <= 88;
     function row(label, key, digest) {
       const value = sourceText(source[key]);
       if (!value && !digest) return;
+      if (value.length > 48) compact = false;
       const dd = make('dd');
       if (value) {
         const path = key.endsWith('Path'), content = make(path ? 'code' : 'span', '', value);
@@ -342,15 +367,20 @@
       dl.append(make('dt', '', label), dd);
     }
     if (!waveOnly) {
-      row('库 / 单元 / 视图', 'libCellView');
       row('原始图纸', 'designPath');
       row('图纸 JSON', 'geometryFile', record.geometry && record.geometryHash);
     }
     row('波形 / PSF', 'wavePath');
-    row('仿真工况', 'simCondition');
     row('波形 CSV', 'waveFile', record.geometry?.wave?.digest);
     if (!waveOnly) row('复核提示', 'verifyHint');
-    return dl;
+    if (!dl.childElementCount)
+      return hasSource(record) ? make('p', 'localSummary', summary) : make('p', 'muted', '尚未标注原始位置。');
+    const details = make('details', 'localDetails'), bar = make('summary', 'localSummary', summary);
+    bar.title = summary + ' · 展开或收起原始位置';
+    // Keep short paths directly copyable. Long paths and notes start folded.
+    details.open = compact;
+    details.append(bar, dl);
+    return details;
   }
   function localPanel(record, title, update, onSaved) {
     const section = make('section', 'localSource'), info = make('div'), status = make('p', 'localStatus');
@@ -360,8 +390,7 @@
     section.append(heading, info, status);
     let dirty = false, discard;
     function render() {
-      const details = sourceDetails(record);
-      info.replaceChildren(details.childElementCount ? details : make('p', 'muted', '尚未标注原始位置。'));
+      info.replaceChildren(sourceDetails(record));
     }
     render();
     if (canMark(record, update)) {
@@ -542,10 +571,12 @@
     channels.forEach((s, i) => sel.add(new Option(title(s), String(i))));
     const minus = btn('−', 'waveOut'),
       plus = btn('＋', 'waveIn'),
-      reset = btn('全时段', 'waveFit');
+      reset = btn('全时段', 'waveFit'),
+      jump = btn('定位峰值', 'jumpPeak');
+    jump.classList.add('cr-jump-peak');
     minus.title = '缩小时间轴';
     plus.title = '放大时间轴';
-    controls.append(sel, minus, plus, reset);
+    controls.append(sel, minus, plus, reset, jump);
     const count = Number.isSafeInteger(wave.count) && wave.count >= t.length ? wave.count : null;
     const hint =
       (count ? '原始 ' + count + ' 点，' : '') +
@@ -569,13 +600,14 @@
     if (!locate) point.hidden = true;
     const foot = make('div', 'line');
     foot.append(read, point);
-    const values = make('div', 'extremes');
-    board.append(graph, slider, foot);
+    const values = make('div', 'extremes'), multi = make('div', 'multi-readout');
+    board.append(graph, slider, foot, multi);
     section.append(values, board);
     if (wave.digest) section.append(make('p', 'hash', 'CSV SHA-256　' + text(wave.digest)));
     const ctx = graph.getContext('2d');
     if (!ctx) throw Error('无法创建波形画布，请检查浏览器的 Canvas 2D 支持。');
-    let channel,
+    let channel, shared,
+      initialized = false,
       index = 0,
       first = 0,
       last = t.length - 1,
@@ -583,6 +615,15 @@
     const unit = () => (text(channel.unit) ? ' ' + text(channel.unit) : '');
     const sampleText = () => title(channel) + '　t = ' + t[index] + ' s　' + channel.values[index] + unit();
     function update() {
+      slider.value = String(index);
+      slider.setAttribute('aria-valuetext', sampleText());
+      read.textContent = 't = ' + number(t[index]) + ' s　' + number(channel.values[index]) + unit();
+      read.title = sampleText();
+      multi.textContent = shared.map((s) =>
+        [text(s.name) || '未命名通道', number(s.values[index]), text(s.unit)].filter(Boolean).join(' ')
+      ).join(' · ');
+      minus.disabled = reset.disabled = first === 0 && last === t.length - 1;
+      plus.disabled = last - first <= 1;
       let low = Infinity,
         high = -Infinity;
       for (let i = first; i <= last; i++) {
@@ -594,12 +635,6 @@
       axes.trace(t, channel.values, axes.ink('trace'), false, first, last);
       axes.cursor(t[index]);
       axes.point(t[index], channel.values[index], axes.ink('cursor'));
-      slider.value = String(index);
-      slider.setAttribute('aria-valuetext', sampleText());
-      read.textContent = 't = ' + number(t[index]) + ' s　' + number(channel.values[index]) + unit();
-      read.title = sampleText();
-      minus.disabled = reset.disabled = first === 0 && last === t.length - 1;
-      plus.disabled = last - first <= 1;
     }
     function shift(requested) {
       const length = Math.min(t.length - 1, Math.max(1, requested));
@@ -618,6 +653,8 @@
     }
     function choose() {
       channel = channels[Number(sel.value)];
+      shared = channels.slice(0, 6);
+      if (!shared.includes(channel)) shared[5] = channel;
       values.replaceChildren();
       let peak = -1;
       for (const [title, kind, key] of [
@@ -651,8 +688,14 @@
         values.append(b);
         if (kind === 'max') peak = i;
       }
-      index = peak < 0 ? 0 : peak;
-      shift(t.length - 1);
+      jump.disabled = peak < 0;
+      jump.title = peak < 0 ? '当前视图无此原始采样点' : '定位当前通道的最大值';
+      jump.onclick = () => position(peak);
+      if (!initialized) {
+        index = peak < 0 ? 0 : peak;
+        initialized = true;
+      }
+      update();
     }
     sel.onchange = choose;
     slider.oninput = () => position(Number(slider.value));
@@ -716,34 +759,48 @@
     return values[a - 1] * (1 - u) + values[a] * u;
   }
 
-  function compareWave(parent, records, signal) {
-    const data = records.map(({ record, side }) => {
-      const wave = waveData(record.geometry?.wave);
+  function comparisonWaves(records) {
+    return records.map(({ record, side }) => {
+      const { t, channels, timeUnit } = waveData(record.geometry?.wave);
+      const signals = new Map();
+      for (const channel of channels) {
+        if (!channel.name) continue;
+        // Neither the selector nor the plot may silently pick one of two namesakes.
+        signals.set(channel.name, signals.has(channel.name) ? null : { ...channel, unit: text(channel.unit), timeUnit });
+      }
       const label = record.state === 'sandbox' ? '沙盒 r' + text(record.rev) : version(record);
-      return { ...wave, side, label: label || (side === 'base' ? '基线' : '本版') };
+      return { t, signals, side, label: label || (side === 'base' ? '基线' : '本版') };
     });
-    const current = data.at(-1);
-    const common = current.channels.find((s) => data[0].channels.some((b) => b.name === s.name));
-    const name = signal || common?.name || current.channels[0]?.name || data[0].channels[0]?.name;
+  }
+  function differentUnits(base, current) {
+    if (base.unit !== current.unit) return [base.unit || '未标', current.unit || '未标'];
+    if (base.timeUnit !== current.timeUnit) return [base.timeUnit, current.timeUnit];
+  }
+  function compareWave(parent, data, signal, sandbox = false) {
+    const current = data.at(-1).signals, base = data[0].signals;
+    const name = signal || [...current.keys()].find((s) => current.get(s) && base.get(s)) ||
+      current.keys().next().value || base.keys().next().value;
     const traces = [];
-    for (const { t, channels, timeUnit, side, label } of data) {
-      const matches = channels.filter((s) => s.name === name);
-      if (matches.length !== 1 || !name) continue;
-      const channel = matches[0], values = channel.values;
+    for (const { t, signals, side, label } of data) {
+      const channel = signals.get(name);
+      if (!channel) continue;
+      const { values, unit, timeUnit } = channel;
+      const min = Number.isFinite(channel.min) ? channel.min : values.reduce((a, b) => Math.min(a, b));
+      const atMin = Number.isFinite(channel.atMin) ? channel.atMin : t[values.indexOf(min)];
       const max = Number.isFinite(channel.max) ? channel.max : values.reduce((a, b) => Math.max(a, b));
       const atMax = Number.isFinite(channel.atMax) ? channel.atMax : t[values.indexOf(max)];
       const final = Number.isFinite(channel.final) ? channel.final : values.at(-1);
-      traces.push({ t, values, timeUnit, unit: text(channel.unit), max, atMax, final, side, label });
+      traces.push({ t, values, timeUnit, unit, min, atMin, max, atMax, final, side, label });
     }
     if (!traces.length) {
       parent.append(ci('p', 'fallback', '没有可唯一匹配的有效波形，请核对信号名和原始数据。'));
       return;
     }
     const { unit, timeUnit } = traces.at(-1);
-    if (traces.length === 2 && (unit !== traces[0].unit || timeUnit !== traces[0].timeUnit)) {
+    if (traces.length === 2 && differentUnits(...traces)) {
       traces.shift();
       parent.append(ci('p', 'notice', '两版单位不一致，仅显示本版，未换算差值。'));
-    } else if (records.length === 2 && traces.length === 1) {
+    } else if (data.length === 2 && traces.length === 1) {
       parent.append(ci('p', 'notice', '缺少可配对的同名波形，仅显示' +
         (traces[0].side === 'base' ? '基线' : '本版') + '。'));
     }
@@ -764,19 +821,22 @@
     readout.textContent = hint;
     box.append(legend, canvas, readout);
     parent.append(box);
-    const stats = ci('div', 'stats');
-    for (const [key, title] of [['max', '● 峰值'], ['final', '■ 末值']]) {
+    function metric(key, title, at) {
       const row = ci('div', 'stat');
       row.append(ci('span', 'metric', title));
       for (const trace of traces) {
-        const time = key === 'max' ? trace.atMax : trace.t.at(-1);
+        const time = at ? trace[at] : trace.t.at(-1);
         const cell = ci('span', trace.side, trace.label + '  ' + reading(number(trace[key]), unit));
         if (Number.isFinite(time)) cell.append(ci('small', 'time', timestamp(time)));
         row.append(cell);
       }
       if (traces.length === 2) row.append(ci('b', 'delta', delta(traces[0][key], traces[1][key], unit)));
-      stats.append(row);
+      return row;
     }
+    // The sandbox also compares minima. Only peaks and final values have plot markers.
+    if (sandbox && traces.length === 2) parent.append(metric('min', '最小值', 'atMin'));
+    const stats = ci('div', 'stats');
+    stats.append(metric('max', '● 峰值', 'atMax'), metric('final', '■ 末值'));
     parent.append(stats);
     let low = Infinity, high = -Infinity;
     for (const trace of traces) {
@@ -888,12 +948,12 @@
     return (row) => {
       const name = text(row.name ?? row.label);
       const group = [row.group, row.mode, row.view, row.kind].map(text).join(' ');
+      if (row.kind === 'check' || /核验记录/.test(group)) return { group: '核验记录' };
       const key = name.split(' · ')[0].replace(/^(?:name|id)\((?:str|int)\) /, '');
       let mode = /版图|layout/i.test(group) ? 'layout' : /原理图|schematic/i.test(group) ? 'schematic' : '';
       const signal = text(row.signal) || (channels.has(key) ? key : [...channels].find((s) => name.startsWith(s + ' ')));
       if (row.signal || /波形|wave/i.test(group) || (signal && !mode && row.objectId == null))
         return { mode: 'wave', signal: signal || (name.includes(' · ') ? key : '') };
-      if (/核验记录/.test(group)) return {};
       const parts = key.split('/');
       const candidates = row.objectId != null ? [text(row.objectId)] :
         [key, /图形/.test(group) && parts.at(-1), parts[0], key.split(/[\s.:：]/)[0]];
@@ -973,10 +1033,18 @@
         return;
       }
       const records = [{ side: 'base', record: base }, { side: 'current', record: current }];
-      const signals = new Set(waveData(base.geometry?.wave).channels.map((s) => s.name));
-      const views = waveData(current.geometry.wave).channels
-        .filter((s) => s.name && signals.has(s.name))
-        .map((s) => ({ mode: 'wave', signal: s.name }));
+      const waves = comparisonWaves(records);
+      const signals = new Set([...waves[1].signals.keys(), ...waves[0].signals.keys()]);
+      const views = [];
+      for (const signal of signals) {
+        const [before, after] = waves.map((wave) => wave.signals.get(signal));
+        if (!before && !after) continue;
+        const mismatch = before && after && differentUnits(before, after);
+        const status = !before ? '仅本版' : !after ? '仅基线' : mismatch
+          ? '单位不同 · ' + mismatch.join('/') : '可叠加 · ' + (after.unit || '未标单位');
+        views.push({ mode: 'wave', signal, status, comparable: !!(before && after && !mismatch) });
+      }
+      views.sort((a, b) => Number(b.comparable) - Number(a.comparable));
       for (const mode of ['schematic', 'layout'])
         if (current.geometry[mode] && base.geometry?.[mode]) views.push({ mode });
       if (!views.length) {
@@ -985,16 +1053,35 @@
       }
       const select = make('select', 'select'), detail = ci('div', 'root');
       select.setAttribute('aria-label', '选择基线对照内容');
-      views.forEach(({ mode, signal }, i) =>
-        select.add(new Option(signal ? '波形叠加 · ' + signal : modes.get(mode) + '并排对照', String(i))));
+      const groups = new Map();
+      views.forEach(({ mode, signal, status, comparable }, i) => {
+        if (!signal) {
+          select.add(new Option(modes.get(mode) + '并排对照', String(i)));
+          return;
+        }
+        // Group headings keep compatibility visible in native dropdowns while
+        // retaining the short, selectable channel labels in the closed control.
+        if (!groups.has(status)) {
+          const group = make('optgroup');
+          group.label = status;
+          groups.set(status, group);
+          select.append(group);
+        }
+        const label = (comparable ? '波形叠加 · ' : '波形 · ') + signal;
+        const option = new Option(label + ' · ' + status, String(i));
+        option.label = label;
+        groups.get(status).append(option);
+      });
+      const compatibility = make('span', 'compatibility');
       status.textContent = ['基线', base.subject, version(base), 'r' + base.rev, states.get(base.state), base.sha.slice(0, 12)]
         .filter(Boolean).join(' · ');
-      section.append(select, detail);
+      section.append(select, compatibility, detail);
       select.onchange = () => {
         release?.();
         detail.replaceChildren();
-        const view = views[select.selectedIndex];
-        release = view.mode === 'wave' ? compareWave(detail, records, view.signal) : compareDrawing(detail, records, view);
+        const view = views[Number(select.value)];
+        compatibility.textContent = view.status || '';
+        release = view.mode === 'wave' ? compareWave(detail, waves, view.signal, true) : compareDrawing(detail, records, view);
       };
       select.onchange();
     }
@@ -1046,7 +1133,7 @@
     const buttons = rows.map((item, i) => {
       const name = text(item?.name ?? item?.label) || '改动 ' + (i + 1);
       const b = ci('button', 'row', name);
-      b.title = [item?.group, name].filter(Boolean).join(' · ');
+      b.title = [targets[i].group || item?.group, name].filter(Boolean).join(' · ');
       b.dataset.index = i;
       b.dataset.mode = targets[i].mode || 'text';
       list.append(b);
@@ -1127,7 +1214,7 @@
         return;
       }
       const title = ci('div', 'subject');
-      title.append(ci('h3', 'name', row.name ?? row.label), ci('span', 'group', row.group || modes.get(target.mode) ||
+      title.append(ci('h3', 'name', row.name ?? row.label), ci('span', 'group', target.group || row.group || modes.get(target.mode) ||
         (target.mode === 'wave' ? '波形' : '申报变更')));
       const badges = ci('div', 'values');
       const before = reading(row.before, row.unit), after = reading(row.after ?? row.value, row.unit);
@@ -1145,7 +1232,7 @@
       if (!base) detail.append(ci('p', 'notice', wrongBase
         ? '基线指纹不匹配，仅显示本版附件。' : '未载入基线附件，仅显示本版。'));
       try {
-        if (target.mode === 'wave') release = compareWave(detail, records, target.signal);
+        if (target.mode === 'wave') release = compareWave(detail, comparisonWaves(records), target.signal);
         else if (target.mode) release = compareDrawing(detail, records, target, row);
       } catch {
         detail.append(ci('p', 'fallback', '视图不可用，请核对变更记录。'));
@@ -1332,7 +1419,7 @@
         const active = document.body.classList.toggle('pmic-review-wide');
         wide.setAttribute('aria-pressed', String(active));
         wide.textContent = active ? '⛶ 恢复侧栏' : '⛶ 专注宽屏';
-        viewer?.fit();
+        viewer?.preserveResize?.();
       };
       tools.append(wide);
     }

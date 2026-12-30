@@ -31,6 +31,7 @@
     return [Math.min(a, d), Math.min(c, f), Math.max(a, d), Math.max(c, f)];
   };
   const list = (a) => (Array.isArray(a) ? a : []);
+  const searchText = (text) => text.normalize('NFKC').toLowerCase();
   const el = (tag, cls, txt) => {
     const n = document.createElement(tag);
     if (cls) n.className = 'dv-' + cls;
@@ -130,6 +131,9 @@
       }
       const id = str(o.id);
       const row = { o, box, kind, id, owner, key: rows.length };
+      const fields = [id, owner, o.name, o.master, o.net, o.text, o.layer];
+      if (kind === 'instance') for (const pin of list(o.pins)) fields.push(pin?.net, pin?.name);
+      row.searchKey = searchText(fields.map(str).join('\0'));
       if (!id || byId.has(id)) duplicates++;
       else byId.set(id, row);
       if (kind !== 'instance') {
@@ -171,6 +175,8 @@
       pins,
       allPins,
       devices,
+      // Keep row keys in original drawing order, but show instances first in searches.
+      searchRows: devices.concat(rows.filter((row) => row.kind !== 'instance')),
       invalid,
       unexpanded,
       duplicates,
@@ -205,7 +211,9 @@
     const minus = button('−', 'out'),
       plus = button('＋', 'in'),
       fitBtn = button('适配', 'fit'),
-      measureBtn = button('测距', 'measure');
+      measureBtn = button('测距', 'measure'),
+      asideBtn = button('收起对象栏', 'toggleAside');
+    asideBtn.setAttribute('aria-expanded', 'true');
     measureBtn.title = '两点测距 (M) · Esc 清除未完成的起点，否则退出';
     measureBtn.setAttribute('aria-keyshortcuts', 'M');
     minus.setAttribute('aria-label', '缩小');
@@ -218,6 +226,7 @@
       head.append(title, tag, switches);
     }
     head.append(tools);
+    if (!compact) head.append(asideBtn);
     const content = el('div', 'content'),
       stage = el('div', 'stage'),
       canvas = el('canvas', 'canvas');
@@ -246,14 +255,27 @@
     const pinmap = el('div', 'pinmap');
     pinmap.hidden = true;
     const readout = el('div', 'measure'),
-      measureTitle = el('strong', 'measureTitle'),
+      measureCard = el('div', 'measureCard'),
+      measureTitle = el('strong', 'measureTitle', '两点测距'),
+      measureUnit = el('span', 'measureUnit'),
+      snapStatus = el('span', 'snapStatus'),
+      snapBtn = button('吸附几何点', 'snap'),
+      copyBtn = button('复制测距', 'copyMeasure'),
       values = el('div', 'measureValues'),
       hint = el('small', 'measureHint');
     readout.hidden = true;
     readout.setAttribute('aria-label', '原生坐标测距结果');
-    readout.append(measureTitle, values, hint);
+    snapBtn.setAttribute('aria-pressed', 'false');
+    snapBtn.title = '优先吸附附近的顶点、引脚或过孔中心，其次吸附边线';
+    measureTitle.append(measureUnit, snapStatus);
+    measureCard.append(measureTitle, values, hint);
+    // Keep clickable controls in the status bar so the overlay never blocks a measurement.
+    readout.append(measureCard, snapBtn, copyBtn);
     stage.append(canvas, bar);
-    if (!compact) stage.append(topo, pinmap, readout);
+    if (!compact) {
+      bar.append(readout);
+      stage.append(topo, pinmap);
+    }
     aside.append(tabs, panel);
     content.append(stage);
     const summary = el('summary', 'selection');
@@ -304,6 +326,8 @@
       disposed = false,
       observer;
     let measuring = false,
+      snapping = false,
+      startKind = '',
       startPoint = null,
       endPoint = null,
       previewPoint = null;
@@ -392,6 +416,11 @@
         moved();
       }
     }
+    // Explicit workspace toggles consume the new size before the resize observer.
+    // Keep the native centre and pixels per unit, even for a panned 100% view.
+    function preserveResize() {
+      if (!logical(mode) && resizeCanvas()) repaint();
+    }
     function fitScale(b) {
       if (!b) return 1;
       const w = b[2] - b[0],
@@ -437,32 +466,117 @@
       measureBtn.disabled = compact || logical(mode) || !view?.bbox;
       readout.hidden = !measuring;
       values.replaceChildren();
-      measureTitle.textContent = measuring ? '两点测距 · ' + unit : '';
+      measureUnit.textContent = unit;
+      snapStatus.textContent = '自由';
+      copyBtn.disabled = true;
+      copyBtn.textContent = '复制测距';
       hint.textContent = measuring ? '点击起点与终点 · Esc 退出' : '';
       readout.classList.remove('dv-right', 'dv-bottom');
       repaint();
     }
+    // Compare in native coordinates using a constant pick radius in CSS pixels.
+    function rulerTarget(at) {
+      const free = { at, kind: '自由' };
+      if (!snapping) return free;
+      const [px, py] = at, tolerance = 7 / scale;
+      let closest;
+      function accept(a, b, kind, edge = false) {
+        const distance = Math.hypot(px - a, py - b);
+        if (!(distance <= tolerance)) return;
+        // A nearby vertex or centre takes precedence over sliding along an edge.
+        if (closest && !closest.edge && edge) return;
+        if (closest?.edge === edge && closest.distance <= distance) return;
+        closest = { at: [a, b], kind: '吸附' + kind, edge, distance };
+      }
+      function segment(ax, ay, bx, by, halfWidth = 0) {
+        accept(ax, ay, '顶点');
+        accept(bx, by, '顶点');
+        const dx = bx - ax, dy = by - ay, length = Math.hypot(dx, dy);
+        if (!length) return;
+        const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (length * length)));
+        const qx = ax + t * dx, qy = ay + t * dy;
+        accept(qx, qy, halfWidth ? '中心线' : '边线', true);
+        if (halfWidth) {
+          const nx = -dy * halfWidth / length, ny = dx * halfWidth / length;
+          accept(qx + nx, qy + ny, '边线', true);
+          accept(qx - nx, qy - ny, '边线', true);
+        }
+      }
+      if (frames) for (const { p } of view.pins) accept(p.x, p.y, '引脚');
+      for (const row of view.rows) {
+        if (!visible(row) || row.kind === 'label' || (row.kind === 'instance' && !row.outline && !chosen(row))) continue;
+        const [l, b, r, t] = row.box;
+        if (px < l - tolerance || px > r + tolerance || py < b - tolerance || py > t + tolerance) continue;
+        const mx = (l + r) / 2, my = (b + t) / 2;
+        if (row.layer?.color === 'via') accept(mx, my, '过孔中心');
+        if (row.kind === 'rect' || row.kind === 'instance') {
+          segment(l, b, r, b);
+          segment(r, b, r, t);
+          segment(r, t, l, t);
+          segment(l, t, l, b);
+        } else if (row.kind === 'ellipse') {
+          const d = Math.hypot((px - mx) / (r - mx), (py - my) / (t - my));
+          if (d && Number.isFinite(d)) accept(mx + (px - mx) / d, my + (py - my) / d, '边线', true);
+        } else {
+          const { points, width } = row.o, polygon = row.kind === 'polygon';
+          const half = !polygon && Number.isFinite(width) && width > 0 ? width / 2 : 0;
+          for (let i = polygon ? 0 : 1; i < points.length; i++)
+            segment(...points[i ? i - 1 : points.length - 1], ...points[i], half);
+        }
+      }
+      return closest || free;
+    }
     function measurePoint(px, py) {
-      const p = world(px, py);
+      const { at: p, kind } = rulerTarget(world(px, py));
       if (!point(p)) return;
       if (!startPoint || endPoint) {
         if (endPoint) options.onMeasure?.(null);
         startPoint = p;
+        startKind = kind;
+        snapStatus.textContent = '起点 ' + kind;
+        copyBtn.textContent = '复制测距';
+        copyBtn.disabled = true;
         endPoint = null;
         values.replaceChildren();
         hint.textContent = '点击终点 · Esc 清除';
       } else {
         endPoint = p;
+        snapStatus.textContent = '起点 ' + startKind + ' · 终点 ' + kind;
+        updateDistances(p);
         options.onMeasure?.({ mode, x: startPoint[0], y: startPoint[1], x2: p[0], y2: p[1], unit });
       }
       previewPoint = null;
       repaint();
     }
+    function updateDistances(end) {
+      const dx = end[0] - startPoint[0], dy = end[1] - startPoint[1];
+      const results = [
+        ['ΔX', dx], ['ΔY', dy], ['直线 D', Math.hypot(dx, dy)], ['曼哈顿', Math.abs(dx) + Math.abs(dy)],
+      ];
+      values.replaceChildren(...results.map(([label, v]) => el('span', 'distance', label + ' ' + fmt(v) + ' ' + unit)));
+      hint.textContent = endPoint ? '再点起点重测 · Esc 退出' : '点击终点固定 · Esc 清除';
+      copyBtn.disabled = !endPoint;
+    }
+    async function copyMeasurement() {
+      const end = endPoint;
+      if (!end) return;
+      const text = [...values.children].map((node) => node.textContent).join(' · ');
+      try {
+        await navigator.clipboard.writeText(text);
+        if (!disposed && endPoint === end) copyBtn.textContent = '已复制';
+      } catch {
+        if (disposed || endPoint !== end) return;
+        // Standalone documents may have no clipboard permission.
+        window.getSelection()?.selectAllChildren(values);
+        copyBtn.textContent = '已选中，请手动复制';
+      }
+    }
     function ruler() {
-      if (!measuring || !startPoint) return;
-      const end = endPoint || previewPoint,
-        a = x(startPoint[0]),
-        b = y(startPoint[1]),
+      if (!measuring || (!startPoint && !previewPoint)) return;
+      const start = startPoint || previewPoint,
+        end = startPoint && (endPoint || previewPoint),
+        a = x(start[0]),
+        b = y(start[1]),
         c = end ? x(end[0]) : a,
         d = end ? y(end[1]) : b;
       readout.classList.toggle('dv-right', a + c < width);
@@ -472,13 +586,7 @@
       ctx.lineWidth = 1.5;
       ctx.strokeStyle = colors.ruler;
       if (end) {
-        const dx = end[0] - startPoint[0],
-          dy = end[1] - startPoint[1];
-        const results = [
-          ['ΔX', dx], ['ΔY', dy], ['直线 D', Math.hypot(dx, dy)], ['曼哈顿', Math.abs(dx) + Math.abs(dy)],
-        ];
-        values.replaceChildren(...results.map(([label, v]) => el('span', 'distance', label + ' ' + fmt(v) + ' ' + unit)));
-        hint.textContent = endPoint ? '再点起点重测 · Esc 退出' : '点击终点固定 · Esc 清除';
+        if (!endPoint) updateDistances(end);
         ctx.beginPath();
         ctx.setLineDash([3, 4]);
         ctx.moveTo(a, b);
@@ -873,17 +981,33 @@
       input.placeholder = '对象、网络、实例或引脚名';
       input.setAttribute('aria-label', '搜索对象、网络或引脚');
       input.value = query;
-      const items = el('div', 'items');
+      const items = el('div', 'items'), results = el('div', 'results');
+      const { terminals } = view;
+      if (terminals.length) {
+        const terms = el('details', 'terms');
+        terms.append(el('summary', 'subtitle', '端口 · ' + terminals.length));
+        terms.ontoggle = () => {
+          if (!terms.open || !terms.isConnected) return;
+          terms.ontoggle = null;
+          const fragment = document.createDocumentFragment();
+          for (const t of terminals) {
+            const b = button(
+              [t.name, t.dir, t.net, Number.isFinite(t.pins) ? t.pins + ' 针' : ''].filter(Boolean).join(' · '),
+              'net',
+            );
+            b.dataset.dvNet = netName(t.net);
+            b.disabled = !b.dataset.dvNet;
+            fragment.append(b);
+          }
+          terms.append(fragment);
+        };
+        items.append(terms);
+      }
+      items.append(results);
+      const ordered = logical(mode) ? view.devices : view.searchRows;
       function populate() {
-        const q = query.toLowerCase().trim();
-        const matches = (v) => str(v).toLowerCase().includes(q);
-        const rows = (logical(mode) ? view.devices : view.rows).filter(
-          (r) =>
-            !q ||
-            [r.id, r.owner, r.o.name, r.o.master, r.o.net, r.o.text, r.o.layer].some(matches) ||
-            (r.kind === 'instance' && list(r.o.pins).some((p) => matches(p?.net) || matches(p?.name))),
-        );
-        rows.sort((a, b) => (b.kind === 'instance') - (a.kind === 'instance'));
+        const q = searchText(query).trim();
+        const rows = q ? ordered.filter((r) => r.searchKey.includes(q)) : ordered;
         const content = document.createDocumentFragment();
         content.append(el('small', 'dim', rows.length + ' 个对象 · 选择后定位'));
         for (const row of rows.slice(0, limit)) {
@@ -903,21 +1027,7 @@
           content.append(b);
         }
         if (rows.length > limit) content.append(button('再看 60 项', 'more'));
-        if (view.terminals.length) {
-          const terms = el('details', 'terms');
-          terms.append(el('summary', 'subtitle', '端口 · ' + view.terminals.length));
-          for (const t of view.terminals) {
-            const b = button(
-              [t.name, t.dir, t.net, Number.isFinite(t.pins) ? t.pins + ' 针' : ''].filter(Boolean).join(' · '),
-              'net',
-            );
-            b.dataset.dvNet = netName(t.net);
-            b.disabled = !b.dataset.dvNet;
-            terms.append(b);
-          }
-          content.prepend(terms);
-        }
-        items.replaceChildren(content);
+        results.replaceChildren(content);
       }
       input.oninput = () => {
         query = input.value;
@@ -1651,9 +1761,32 @@
         fit();
         return;
       }
+      if (op === 'toggleAside') {
+        aside.hidden = !aside.hidden;
+        asideBtn.textContent = aside.hidden ? '对象栏' : '收起对象栏';
+        asideBtn.setAttribute('aria-expanded', String(!aside.hidden));
+        preserveResize();
+        return;
+      }
       if (op === 'measure') {
         setMeasure(!measuring);
         canvas.focus({ preventScroll: true });
+        return;
+      }
+      if (op === 'snap') {
+        snapping = !snapping;
+        snapBtn.setAttribute('aria-pressed', String(snapping));
+        if (!endPoint) {
+          previewPoint = null;
+          snapStatus.textContent = startPoint ? '起点 ' + startKind : '自由';
+          values.replaceChildren();
+          hint.textContent = startPoint ? '点击终点 · Esc 清除' : '点击起点与终点 · Esc 退出';
+          repaint();
+        }
+        return;
+      }
+      if (op === 'copyMeasure') {
+        copyMeasurement();
         return;
       }
       if (!view) return;
@@ -1756,10 +1889,14 @@
           moved();
         }
       }
-      const [px, py] = world(a, b);
-      if (measuring && startPoint && !endPoint && !drag?.moved) {
-        previewPoint = [px, py];
-        repaint();
+      let [px, py] = world(a, b);
+      if (measuring && !endPoint && !drag?.moved && (startPoint || snapping)) {
+        const { at, kind } = rulerTarget([px, py]);
+        [px, py] = at;
+        snapStatus.textContent = (startPoint ? '终点 ' : '起点 ') + kind;
+        const previous = previewPoint;
+        previewPoint = startPoint || kind !== '自由' ? at : null;
+        if (previewPoint || previous) repaint();
       }
       cursor.textContent = 'X ' + fmt(px) + '　Y ' + fmt(py) + ' ' + unit;
     });
@@ -1853,6 +1990,8 @@
         setMeasure(true);
         startPoint = [anchor.x, anchor.y];
         endPoint = [anchor.x2, anchor.y2];
+        snapStatus.textContent = '已存坐标';
+        updateDistances(endPoint);
         focusBox([Math.min(anchor.x, anchor.x2), Math.min(anchor.y, anchor.y2),
           Math.max(anchor.x, anchor.x2), Math.max(anchor.y, anchor.y2)]);
       } else {
@@ -1874,7 +2013,7 @@
         }
       }
     }
-    const api = Object.freeze({ select, destroy, fit, view: camera, setView, onView });
+    const api = Object.freeze({ select, destroy, fit, preserveResize, view: camera, setView, onView });
     try {
       container.replaceChildren(root);
       theme();

@@ -484,7 +484,7 @@ def check_summaries(result):
 
 
 class Reviews:
-    def __init__(self, core):
+    def __init__(self, core, *, recover=True):
         self.core = core
         self.root = core.store.root
         self.gate = ReviewGate(self.root)
@@ -493,7 +493,9 @@ class Reviews:
         self._publish_lock = threading.Lock()
         self._comparison_lock = threading.Lock()
         self._comparisons = OrderedDict()
-        self.recover_archives()
+        self.archive_warnings = []
+        if recover:
+            self.recover_archives()
 
     def recover_archives(self):
         """Complete interrupted local archive pairs without replaying any decisions."""
@@ -598,7 +600,12 @@ class Reviews:
             LOG.warning("未能清除结项图纸的空目录")
 
     def listing(self, pid):
-        self.project(pid)
+        has_project = getattr(self.core.store, "has_project", None)
+        if has_project is None:
+            self.project(pid)
+        else:
+            require(isinstance(pid, str) and PROJECT.fullmatch(pid), "请选择本机项目。")
+            require(has_project(pid), "项目不存在。")
         items = self.gate.view(pid)
         for item in items:
             # Match the gate's full Unicode casefold, including cases beyond JS lowercasing.
@@ -607,6 +614,9 @@ class Reviews:
         sandboxes = [
             self._enrich(item, baselines=baselines) for item in self.gate.list_sandboxes(pid)
         ]
+        for item in [*items, *sandboxes]:
+            source = item.get("localSource")
+            item["localSourceDigest"] = sha(canonical(source))[:16] if source else ""
         # This count is a preview. Cleanup always recomputes both the references and
         # ledger snapshot under their locks, never trusting a browser-provided list.
         if any(item["hasGeometry"] for item in [*items, *sandboxes]):
@@ -751,19 +761,42 @@ class Reviews:
             sandbox = data.get("sandbox")
             if baselines is None:
                 baselines = _approved_baselines(self.gate.view(pid))
-            old = baselines.get((pid, base_sha))
+            pin = pid, base_sha
+            old = baselines.get(pin)
             if sandbox and not old:
                 return data
             require(old, "缺少唯一基线。")
-            prior = self.gate.detail(pid, old["id"], old["rev"])
+            # Archive recovery supplies minimal accepted_pins, without subject or major.
+            if not sandbox and "subject" not in old:
+                old = self.gate.detail(pid, old["id"], old["rev"])
             require(
-                prior["state"] == "approved"
-                and prior["projectId"] == pid
-                and prior["sha"] == base_sha
-                and (sandbox or prior["major"] + 1 == data["major"])
-                and _subject_key(prior["subject"]) == _subject_key(data["subject"]),
+                old["state"] == "approved"
+                and old["projectId"] == pid
+                and old["sha"] == base_sha
+                and type(old["major"]) is int and old["major"] > 0
+                and (sandbox or old["major"] + 1 == data["major"])
+                and _subject_key(old["subject"]) == _subject_key(data["subject"]),
                 "基线对象不符。",
             )
+            # The gate verifies both listing hashes without loading geometry.
+            key = pid, base_sha, data["sha"]
+            with self._comparison_lock:
+                cached = self._comparisons.get(key)
+                if cached is not None:
+                    self._comparisons.move_to_end(key)
+            if cached is not None:
+                report = json.loads(cached)
+                require(report["baseId"] == old["id"] and report["baseMajor"] == old["major"], "基线版本不符。")
+                return dict(data, comparison=report)
+            prior = old
+            if "geometry" not in old:
+                prior = self.gate.detail(pid, old["id"], old["rev"])
+                require(all(prior[k] == old[k] for k in (
+                    "projectId", "id", "rev", "state", "sha", "major", "subject"
+                )), "基线对象不符。")
+                if sandbox:
+                    # Share this detail only within the current listing, never across polls.
+                    baselines[pin] = prior
             current = data
             if sandbox:
                 # List rows omit geometry. Compare the same revision without returning the drawing.
@@ -771,15 +804,6 @@ class Reviews:
                     current = self.gate.sandbox_detail(pid, data["id"])
                     require(current["sha"] == data["sha"] and current["rev"] == data["rev"], "沙盒稿已更新。")
                 current = dict(current, baseHash=base_sha)
-            # Validate the pins even on cache hits. Store immutable JSON so a
-            # caller editing a returned report cannot affect later archives.
-            key = pid, base_sha, data["sha"]
-            with self._comparison_lock:
-                cached = self._comparisons.get(key)
-                if cached is not None:
-                    self._comparisons.move_to_end(key)
-            if cached is not None:
-                return dict(data, comparison=json.loads(cached))
             comparison = compare(prior, current)
             require(type(comparison) is dict, "比较结果无效。")
             # HTML recovery checks the original insertion order as well as content.

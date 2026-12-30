@@ -424,6 +424,9 @@ html[data-theme="light"] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(224px, 26%, 308px);
 }
+.dv-root .dv-content:has(> .dv-aside[hidden]) {
+  grid-template-columns: minmax(0, 1fr);
+}
 .dv-root .dv-stage {
   background: var(--dv-canvas);
   display: flex;
@@ -436,6 +439,16 @@ html[data-theme="light"] {
   background: var(--dv-warn);
 }
 .dv-root .dv-measure {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dv-root .dv-measure .dv-btn {
+  font-size: 12px;
+  padding: 4px 9px;
+}
+.dv-root .dv-measureCard {
   position: absolute;
   top: 12px;
   left: 12px;
@@ -451,13 +464,31 @@ html[data-theme="light"] {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
-.dv-root .dv-measure.dv-right {
+.dv-root .dv-measureTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.dv-root .dv-measureUnit {
+  padding: 1px 6px;
+  border: 1px solid var(--dv-rulerEdge);
+  background: var(--dv-warn);
+  border-radius: 4px;
+  font-size: 12px;
+}
+.dv-root .dv-snapStatus {
+  color: var(--dv-mint);
+  font-size: 12px;
+  font-weight: 500;
+}
+.dv-root .dv-measure.dv-right .dv-measureCard {
   left: auto;
   right: 12px;
 }
-.dv-root .dv-measure.dv-bottom {
+.dv-root .dv-measure.dv-bottom .dv-measureCard {
   top: auto;
-  bottom: 56px;
+  bottom: 104px;
 }
 .dv-root .dv-measureValues:not(:empty) {
   display: grid;
@@ -473,6 +504,16 @@ html[data-theme="light"] {
   color: var(--dv-faint);
 }
 @container (max-width: 440px) {
+  .dv-root .dv-measure {
+    flex-basis: 100%;
+  }
+  .dv-root .dv-measureCard {
+    position: static;
+    order: 1;
+    flex-basis: 100%;
+    max-width: 100%;
+    box-shadow: none;
+  }
   .dv-root .dv-measureValues:not(:empty) {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -530,9 +571,13 @@ html[data-theme="light"] {
   background: var(--dv-canvas);
 }
 .dv-root .dv-items,
+.dv-root .dv-results,
 .dv-root .dv-attributes {
   display: grid;
   gap: 6px;
+}
+.dv-root .dv-items,
+.dv-root .dv-attributes {
   margin-top: 10px;
 }
 .dv-root .dv-items .dv-btn,
@@ -569,8 +614,14 @@ html[data-theme="light"] {
   padding: 10px 0;
   border-bottom: 1px solid var(--dv-line);
 }
-.dv-root .dv-toggle {
+.dv-root input.dv-toggle[type='checkbox'] {
+  appearance: auto;
+  box-sizing: border-box;
   margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   accent-color: var(--dv-mint);
   flex: none;
   width: 15px;
@@ -597,9 +648,12 @@ html[data-theme="light"] {
   font-size: 14px;
   font-weight: 650;
 }
-.dv-root .dv-terms {
+.dv-root.dv-compact details,
+.dv-root details.dv-terms {
+  box-sizing: border-box;
   padding: 0;
   margin: 0;
+  border: 0;
   background: none;
 }
 .dv-root .dv-terms summary {
@@ -894,10 +948,21 @@ html[data-theme="light"] {
   outline: 2px solid var(--dv-ruler);
   outline-offset: -2px;
 }
-@container (max-width: 680px) {
+/* Stack the 224px inspector before it would leave less than 600px for drawing. */
+@container (max-width: 824px) or ((max-width: 1072px) and style(--cr-wide-drawing: 1)) {
   .dv-root:has(.dv-topology:not([hidden])) .dv-aside {
     max-height: 340px;
   }
+  .dv-root .dv-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dv-root .dv-aside {
+    max-height: 340px;
+    border-left: 0;
+    border-top: 1px solid var(--dv-line);
+  }
+}
+@container (max-width: 680px) {
   .dv-root .dv-topology {
     --dv-device-width: 103px;
     --dv-pin-width: 64px;
@@ -911,18 +976,11 @@ html[data-theme="light"] {
   .dv-root .dv-pager {
     padding-inline: 10px;
   }
-  .dv-root .dv-content {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .dv-root .dv-aside {
-    max-height: 340px;
-    border-left: 0;
-    border-top: 1px solid var(--dv-line);
-  }
   .dv-root .dv-canvas {
     height: clamp(270px, 43vh, 410px);
   }
   .dv-root .dv-head .dv-tools {
+    order: 1;
     margin-left: 0;
     flex-basis: 100%;
     justify-content: center;

@@ -78,6 +78,7 @@ SPEC_FIELDS = {
     "budget",
     "tags",
     "include",
+    "includeRevs",
     "exclude",
     "preloadSkills",
     "excludeSkills",
@@ -105,7 +106,9 @@ ASSISTANT_SCHEMA = team.obj(
     cardTitle=team.string(maxLength=160),
 )
 _ASSIST_DESIGN = re.compile(
-    r"优化|改进|设计|怎么调|如何调|为什么|根因|原因|推导|计算|核算|方案|建议|补偿|裕量不够|振铃|失配|寄生怎么"
+    r"(?:如何|怎么|怎样|请|帮我|重新|为我)(?:设计|调|补偿|抑制|解决)|设计(?:一[个款套种]|出)"
+    r"|(?:按|根据|依据).{0,40}规格.{0,8}设计|(?:给出|推荐|提出).{0,16}方案"
+    r"|优化|改进|分析|排查|诊断|为什么|根因|原因|推导|计算|核算|建议|裕量不够|寄生怎么"
 )
 _ASSIST_PROGRESS = re.compile(
     r"进度|进行中|跑完|待办|待拍板|新回复|状态|在跑什么|在做什么|正在跑|待回答|待回复|待确认|待处理|有哪些作业|完成了"
@@ -571,6 +574,23 @@ def _plan_items(items, allowed, limit):
 def _plan_tags(items):
     need(type(items) is list, "规划标签格式无效。")
     return list(dict.fromkeys(plain(t.strip()[:40], 40) for t in items if type(t) is str and t.strip()))[:24]
+
+
+def _migrate_knowledge_effort(routing, previous):
+    """A flattened center override is not an explicit request for xhigh extraction."""
+    role = team.ROLES["knowledge"]
+    if "effort" in previous["workers"].get("knowledge", {}):
+        return routing
+    center = previous["centers"].get(role["center"], {})
+    department = previous["departments"].get(role["department"], {})
+    if department.get("effort", center.get("effort")) != "xhigh":
+        return routing
+    # Keep the persisted table within the router's four-field profile schema.
+    result = model_router.normalize(routing, team.ROLES)
+    knowledge = result["workers"].get("knowledge", {})
+    if not result["centers"] and not result["departments"] and knowledge.get("effort") == "xhigh":
+        knowledge["effort"] = "high"
+    return result
 
 
 def _architect_profile(models):
@@ -1389,7 +1409,7 @@ def _assistant_turn(role, text, source="", engine="", refs=(), preset="", title=
 
 
 def _assistant_ref(pid, card):
-    return dict(kind="card", projectId=pid, id=card["id"], code=card["code"], title=card["title"])
+    return dict(kind="card", projectId=pid, id=card["id"], code=card["code"], rev=card["rev"], title=card["title"])
 
 
 def _assistant_excerpt(text, limit):
@@ -1784,7 +1804,7 @@ def _context_reason(t, view, lookup, *, guard=None):
 class CoreService:
     """Cross-store coordination uses desk.lock first. Planning runs outside the lock."""
 
-    def __init__(self, desk, root=None, *, allow_loopback=False, pmic_only=False):
+    def __init__(self, desk, root=None, *, allow_loopback=False, pmic_only=False, recover=True):
         self.desk = desk
         self.pmic_only = bool(pmic_only)
         self.store = CoreStore(Path(root) if root else desk.root / "core")
@@ -1796,7 +1816,7 @@ class CoreService:
         self._advisory_lanes = threading.BoundedSemaphore(4)
         self._closing_projects = set()
         self._inflight_distill = {}  # desk.lock protects registration and removal alongside receipt checks.
-        self.reviews = core_review.Reviews(self)
+        self.reviews = core_review.Reviews(self, recover=recover)
         self.normalizer = core_capture.extract_candidate
         desk.core_guard = self.guard
         desk.core_search = self.deep_search
@@ -2112,7 +2132,7 @@ class CoreService:
             if safe(f.get("from")) in ids and safe(f.get("to")) in ids:
                 flows.append({"from": f["from"], "to": f["to"], "label": safe(f.get("label"))[:80],
                               "kind": safe(f.get("kind"))})
-        latest.update(blocks=blocks, flows=flows, openRisks=[
+        latest.update(status=architecture["status"], riskCount=len(risks), blocks=blocks, flows=flows, openRisks=[
             risk[:220] for risk in risks[:4]
             if isinstance(risk, str) and risk.strip() and not self._unsafe_state_snippet(risk)
         ])
@@ -2390,6 +2410,7 @@ class CoreService:
                     ))
             version["staleRefCount"] = count
             if selected:
+                version.update(status=architecture["status"], riskCount=len(architecture["openRisks"]))
                 architecture.update(goalOutdated=outdated, currentGoalRev=goal_rev, updatedSpecs=changed)
 
     def _version_tag(self, view, runs, models=None):
@@ -2456,7 +2477,7 @@ class CoreService:
                 data.update(local)
             if self.pmic_only and data["architectures"]:
                 latest = data["architectures"][0]
-                architecture = self.store.get_architecture(selected, latest["rev"])["architecture"]
+                architecture = self.store.architecture_snapshot(selected, latest["rev"])
                 self._project_latest_architecture(latest, architecture)
             # Never send other projects' goals or the body of a long record in the list.
             data["projects"] = [dict(id=p["id"], name=p["name"], rev=p["rev"]) for p in data["projects"]]
@@ -2639,7 +2660,8 @@ class CoreService:
         return answer
 
     def _ask_assistant(self, d):
-        need(set(d) <= {"action", "projectId", "message", "scope", "forceModel", "includeCardIds", "basis", "requestId"}
+        need(set(d) <= {"action", "projectId", "message", "scope", "forceModel", "includeCardIds",
+                        "includeCardRevs", "basis", "requestId"}
              and type(d.get("forceModel", False)) is bool, "助手请求参数有误。")
         pid = d.get("projectId", "")
         message = plain(d.get("message"), 4000)
@@ -2671,10 +2693,13 @@ class CoreService:
             drawing = core_basis.describe(self._drawing(pid, basis))[0] if basis else ""
 
         lookup = {c["id"]: c for c in cards}
+        if "includeCardRevs" in d:
+            core_context.validate_include_revs(lookup, d["includeCardRevs"])
         need(all(key in lookup for key in include_ids), "所选知识卡不属于当前项目或本人库。")
         included = [lookup[key] for key in dict.fromkeys(include_ids)]
         user = _assistant_turn("user", message, refs=[_assistant_ref(pid, c) for c in included])
-        specs = [c for c in cards if c["library"] == "project" and c["kind"] in ("rule", "target")
+        specs = [c for c in cards if c["library"] == "project"
+                 and (_is_pmic_spec_card(c) if self.pmic_only else c["kind"] in ("rule", "target"))
                  and c["state"] == "active" and not c["stale"]]
         args = pid, message, cards, specs, runs, binding
         reply = None if force_model else _assistant_local(*args)
@@ -3038,11 +3063,14 @@ class CoreService:
             _pmic_knowledge_advice(advice, candidate, pool, pmic_module=module)
             if module == "specs" and candidate["kind"] == "question":
                 advice["suggestedKind"] = "question"
-            question = row["question"].strip() if row["needsDetail"] else ""
+            question = ""
+            if row["needsDetail"]:
+                question = row["question"].strip() or "请补充适用工况、模块边界或验证条件后再采纳。"
             if module == "specs" and advice["suggestedKind"] == "question" and not question:
                 question = _SPEC_QUESTION
-            if advice["verdict"] == "clean" and question:
-                advice.update(verdict="needs_detail", questions=[question], combined=None)
+            if question and advice["verdict"] != "conflict":
+                questions = list(dict.fromkeys([*advice["questions"], question]))
+                advice.update(verdict="needs_detail", questions=questions, combined=None)
             if (module == "specs" and advice["suggestedKind"] == "target"
                     and _pending_spec_target(dict(candidate, kind="target"))
                     and _SPEC_CHECK_REASON not in advice["questions"]):
@@ -3127,7 +3155,7 @@ class CoreService:
                                 state="active", library=library))
 
     def _plan_task(self, d):
-        need(set(d) <= {"action", "projectId", "idea", "tweak", "basis", "current", "include", "exclude"},
+        need(set(d) <= {"action", "projectId", "idea", "tweak", "basis", "current", "include", "includeRevs", "exclude"},
              "规划参数有误。")
         for key in ("include", "exclude"):
             items = d.get(key, [])
@@ -3144,6 +3172,8 @@ class CoreService:
             view = self.view(pid)
             excerpt = core_basis.describe(self._drawing(pid, basis), rows=rows)[0] if basis else ""
         project = {k: view["project"][k] for k in ("name", "goal")}
+        if "includeRevs" in d:
+            core_context.validate_include_revs({c["id"]: c for c in view["cards"]}, d["includeRevs"])
         excluded = set(_plan_items(d.get("exclude", []), {c["id"] for c in view["cards"]}, 64))
         available = [c for c in view["cards"] if c["id"] not in excluded]
         if self.pmic_only:
@@ -3204,6 +3234,7 @@ class CoreService:
 
     def _choose(self, d):
         need(type(d) is dict and set(d) <= SPEC_FIELDS, "工作范围有未知参数。")
+        need("includeRevs" not in d or type(d["includeRevs"]) is dict, "请提供知识卡编号与版次。")
         core_jobs.validate_skill_selection(d)
         pid = d.get("projectId")
         need(core_jobs.match(core_jobs.PROJECT, pid), "请选择知识项目。")
@@ -3327,6 +3358,7 @@ class CoreService:
                 budget=d.get("budget", 3200),
                 tags=d.get("tags"),
                 include=d.get("include"),
+                include_revs=d.get("includeRevs"),
                 exclude=d.get("exclude"),
                 notes=d.get("notes"),
                 auto=flow != "distill",
@@ -3568,7 +3600,8 @@ class CoreService:
                 base = data["architecture"]
                 # Only the internal version list includes the original card content digests.
                 pins = next(v["refs"] for v in data["versions"] if v["rev"] == base_rev)
-                inherited = dict(goal_rev=base["goalRev"], refs=pins, open_risks=base["openRisks"])
+                inherited = dict(goal_rev=base["goalRev"], refs=pins, open_risks=base["openRisks"],
+                                 run_id=base.get("runId") or "")
                 goal = _goal_at_revision(view, base["goalRev"])
                 fields.append(base_rev)
             topology = parse_or_synthesize_topology(markdown, goal, project["name"],
@@ -3610,11 +3643,15 @@ class CoreService:
         fresh(not any(m.get("supersededBy") for m in members), "本轮工作已被替代，请复核最新版本。")
         project = view["project"]
         latest = current_result(task)
-        interrupted = (latest is not None and task["state"] in ("failed", "blocked", "stopped")
-                       and (bool(task.get("staleSource")) or any(m.get("staleSource") for m in members)))
-        if latest:
+        stopped = task["state"] in ("failed", "blocked", "stopped")
+        interrupted = stopped and any(m.get("staleSource") for m in members)
+        if latest or stopped:
             need(task["state"] in TERMINALS or task["state"] == "review" or interrupted,
                  "本轮成果正在修订，请等待本次交付。")
+        if interrupted and not latest:
+            need(any(m["phase"] in ("work", "research", "architect", "check")
+                     and m["state"] in TERMINALS and current_result(m) for m in members),
+                 "本轮尚无可整理的已完成成果。")
         lookup = {c["id"]: c for c in view["cards"]}
         refs = {}
         stale_reasons = []
@@ -3690,6 +3727,7 @@ class CoreService:
             source = f"run|{run_id}|{digest(markdown)}"
             reason = "根据专项分析成果整理，待核实" if analysis else "根据已完成岗位成果整理，尚待汇总"
         if interrupted:
+            status = "needs_verify"
             risks.append("本轮修订途中因依据更新而中止，仅收录中止前最近一版已完成交付，请按最新依据复查。")
             # Keep an earlier auto-published version intact without replaying its verified status.
             source += "|interrupted"
@@ -3716,7 +3754,7 @@ class CoreService:
         return self._protect_material(receipt)
 
     def _distill_architecture_cards(self, d):
-        need(set(d) <= {"action", "projectId", "text", "sourceLabel", "rev", "jobId", "requestId"},
+        need(set(d) <= {"action", "projectId", "text", "sourceLabel", "rev", "jobId", "jobVersion", "requestId"},
              "提炼参数无效。")
         pid = core_store._identifier(d.get("projectId"), "P")
         request = request_uuid(d.get("requestId")).hex
@@ -3725,11 +3763,16 @@ class CoreService:
         text = plain(raw.strip(), 16000)
         label = plain(d.get("sourceLabel", ""), 160, False)
         job_id = plain(d.get("jobId", ""), 128, False)
+        job_version = d.get("jobVersion")
+        need(job_version is None or (type(job_version) is int and job_version >= 1), "工作卡版本无效。")
         rev = d.get("rev")
         core_capture.check_spec_text(text, "选区")
         need(not core_export._private_material([re.sub(r"[。，；、]", " ", s) for s in (text, label)]),
              "选区含私有资料，请先脱敏。")
-        fingerprint = core_jobs.fingerprint(["distillArchitectureCards", pid, text, label, rev, job_id])
+        fields = ["distillArchitectureCards", pid, text, label, rev, job_id]
+        if job_version is not None:
+            fields.append(job_version)
+        fingerprint = core_jobs.fingerprint(fields)
         key = (pid, fingerprint)
         with self.desk.lock:
             self._ensure_task_access(pid)
@@ -3742,6 +3785,10 @@ class CoreService:
             if job_id:
                 task = self.desk.rows.get(job_id)
                 need(task and task.get("coreProject") == pid, "只能选取本项目的工作成果。")
+                if job_version is not None:
+                    history = self.desk.detail(job_id)["history"]
+                    need(any(e.get("kind") == "result" and e.get("version") == job_version for e in history),
+                         "未找到所选工作卡的交付版本，请重新核对。")
             pending = self._inflight_distill.get(key)
             if pending is None:
                 ready = threading.Event()
@@ -3756,7 +3803,7 @@ class CoreService:
                 fresh(receipt, "同时发起的提炼未能完成，请重试。")
                 return self._protect_material(receipt)
         try:
-            drafts, source, engine = self._distill_selection(text, label, rev, job_id)
+            drafts, source, engine = self._distill_selection(text, label, rev, job_id, job_version)
             with self.desk.lock:
                 self._ensure_task_access(pid)
                 self._protect_material([drafts, engine])
@@ -3769,12 +3816,12 @@ class CoreService:
                 del self._inflight_distill[key]
                 ready.set()
 
-    def _distill_selection(self, text, label, rev, job_id):
+    def _distill_selection(self, text, label, rev, job_id, job_version=None):
         source_parts = [label or "项目架构选区"]
         if rev:
             source_parts.append(f"项目架构 R{rev}")
         if job_id:
-            source_parts.append(f"工作卡 {job_id}")
+            source_parts.append(f"工作卡 {job_id}" + (f" V{job_version}" if job_version is not None else ""))
         provenance = " · ".join(source_parts) + "\n选区 SHA-256 " + digest(text)
         # Only the selected text may leave this machine. Never hold the desk lock during model I/O.
         source, engine, cards = "template", "本机工程模板", []
@@ -4307,17 +4354,24 @@ class CoreService:
         if action in core_collab.ACTIONS:
             return self.collab.operate(d)
         if action in ("saveModelRouting", "setModelRouting"):
-            need("routing" in d and set(d) <= {"action", "routing", "expectedRouting"}, "请提交完整的模型路由表。")
+            fields = {"action", "routing", "expectedRouting"}
+            if self.pmic_only:
+                fields.add("knowledgeEffortExplicit")
+            need("routing" in d and set(d) <= fields and type(d.get("knowledgeEffortExplicit", False)) is bool,
+                 "请提交完整的模型路由表。")
             with self.desk.lock:
+                submitted = d["routing"]
                 if "expectedRouting" in d:
                     need(type(d["expectedRouting"]) is dict, "请提交原模型路由表。")
                     fresh(d["expectedRouting"] == self.router.public_config(), "模型配置已在其他窗口更新，请刷新后重试。")
+                    if self.pmic_only and not d.get("knowledgeEffortExplicit"):
+                        submitted = _migrate_knowledge_effort(submitted, d["expectedRouting"])
                 try:
-                    routing = self.router.save(d["routing"])
+                    routing = self.router.save(submitted)
                 except model_router.VaultUnavailable:
                     # Router.save also checks the normalized table. Permit only this
                     # local repair, preserving schema, known-key and atomic file checks.
-                    routing = model_router.normalize(d["routing"], self.router.roster)
+                    routing = model_router.normalize(submitted, self.router.roster)
                     self.router.protect(routing, allow_unreadable=True)
                     need(not self.collab.contains_key(routing), "配置含协同密钥，请先脱敏。")
                     raw = json.dumps(routing, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")

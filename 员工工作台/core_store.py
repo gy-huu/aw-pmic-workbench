@@ -1223,6 +1223,14 @@ class CoreStore:
             _versions(db, project_id)
             return _architecture_versions(db, project_id, include_refs=include_refs, include_latest=include_latest)
 
+    def architecture_snapshot(self, project_id, rev):
+        """Read one validated revision after the caller has already listed its history."""
+        _identifier(project_id, "P")
+        _revision(rev)
+        with self._open() as db:
+            _versions(db, project_id)
+            return _architecture(db, project_id, rev)
+
     def get_architecture(self, project_id, rev=None, *, include_refs=False):
         _identifier(project_id, "P")
         if rev not in (None, ""):
