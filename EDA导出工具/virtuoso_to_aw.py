@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 SCHEMA = "aw.design.geometry.v1"
 MAX_PRIMITIVES = 30000
+DEVICE_KEYS = ("w", "l", "m", "nf", "fingers", "r", "c", "res", "cap", "mult", "wf", "wt")
 META = {"libCellView": 240, "designPath": 512, "geometryFile": 240,
         "wavePath": 512, "waveFile": 240, "simCondition": 240, "verifyHint": 500}
 BAD_SINGLE_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\u202a-\u202e\u2066-\u2069]")
@@ -75,7 +76,8 @@ def records(obj, key):
 
 
 def labels(obj):
-    require(scalar(obj.get("net")) and scalar(obj.get("unit")), "net/unit 仅接受文字或有限数值")
+    require(scalar(obj.get("name")) and scalar(obj.get("net")) and scalar(obj.get("unit")),
+            "name/net/unit 仅接受文字或有限数值")
 
 
 def point(p, n=2):
@@ -179,6 +181,9 @@ def normalize(data, layers, limit):
         records(v, "terminals")
         devices = records(v, "instances")
         # Check even objects that will be clipped or filtered out.
+        for inst in devices:
+            for key in DEVICE_KEYS:
+                require(scalar(inst.get(key)), f"实例参数 {key} 须为标量")
         fill_ids(v, devices)
         total += len(devices)
         v["instances"] = devices[:remaining]
@@ -215,6 +220,7 @@ def normalize(data, layers, limit):
 
 def reject_nested_sources(value, depth=0):
     if isinstance(value, dict):
+        require("expectedLocalSource" not in value, "几何输入不允许包含 expectedLocalSource")
         require(not depth or not {"localSource", "sourceMeta"}.intersection(value),
                 "不允许嵌套的 localSource / sourceMeta，请将本机定位信息移至顶层")
         value = value.values()
@@ -267,7 +273,7 @@ SPECTRE_CONTROLS = DIRECTIVES | set(
 def outer_indices(text, stack=None, *, comments=False):
     """Yield outer delimiters. Comments also delimit inside unquoted pin lists."""
     stack = [] if stack is None else stack
-    closing = {"(": ")", "{": "}", '"': '"', "'": "'"}
+    closing = {"(": ")", "{": "}", "[": "]", '"': '"', "'": "'"}
     escaped = False
     for i, char in enumerate(text):
         if escaped:
@@ -286,11 +292,18 @@ def outer_indices(text, stack=None, *, comments=False):
             yield i
 
 
-def statements(text, dialect):
+def dollar_comment(line, i=0):
+    # Let even an incomplete $[MODEL] reach the delimiter check.
+    return (line[i] == "$" and (not i or line[i - 1].isspace())
+            and not line.startswith("$[", i) and not ASSIGN.match(line, i))
+
+
+def statements(text, dialect, start_line=1):
     """A leading + continues SPICE lines but is an operator after a Spectre backslash."""
     pending, stack = [], []
     backslash = False
-    for raw in text.splitlines():
+    continuation_line = delimiter_line = statement_line = 0
+    for number, raw in enumerate(text.splitlines(), start_line):
         line = raw.strip()
         if not line:
             continue
@@ -299,19 +312,23 @@ def statements(text, dialect):
                 line = line[1:]  # CDL encodes explicit port directions in a special comment.
             if line.startswith("*") and not (backslash and dialect == "spectre"):
                 continue
-            if line.startswith(("//", ";")) or (line.startswith("$") and not ASSIGN.match(line)):
+            if line.startswith(("//", ";")) or dollar_comment(line):
                 continue
         # Scan for comments before deciding whether this line is a standalone
         # subckt opening brace. The scan mutates the delimiter stack.
         starts_new = bool(pending) and not backslash and not stack and not line.startswith("+")
-        if line.startswith("+") and (not backslash or dialect == "spice"):
+        leading_plus = line.startswith("+") and (not backslash or dialect == "spice")
+        if leading_plus:
             line = line[1:].lstrip()
+        if not stack:
+            delimiter_line = number
         for i in outer_indices(line, stack, comments=True):
-            if (line.startswith((";", "//"), i)
-                    or (line[i] == "$" and (not i or line[i - 1].isspace()) and not ASSIGN.match(line, i))):
+            if line.startswith((";", "//"), i) or dollar_comment(line, i):
                 line = line[:i].rstrip()
                 break
         if not line:
+            if leading_plus:
+                continuation_line = number
             continue
         if starts_new:
             statement = " ".join(pending)
@@ -322,17 +339,24 @@ def statements(text, dialect):
                 stack.clear()
                 continue  # Keep the subckt header pending until its first device.
             else:
-                yield dialect, statement
+                yield dialect, statement, statement_line
             pending = []
+        if not pending:
+            statement_line = number
         # Group a braced Spectre control as a single statement. A subckt
         # definition has its own body, whose devices must stay separate.
         if stack == ["}"] and line.endswith("{") and SUBCKT.match(pending[0] if pending else line):
             stack.clear()
             line = line[:-1].rstrip()
         backslash = line.endswith("\\")
+        continuation_line = number if backslash or line.endswith("+") else 0
         pending.append(line[:-1].rstrip() if backslash else line)
+    if continuation_line:
+        raise ValueError(f"网表第 {continuation_line} 行的续行符后缺少内容")
+    if stack:
+        raise ValueError(f"网表第 {delimiter_line} 行起的分隔符未闭合，缺少 {stack[-1]}")
     if pending:
-        yield dialect, " ".join(pending)
+        yield dialect, " ".join(pending), statement_line
 
 
 def assignments(line, *, dialect="spice", allow_off=False):
@@ -344,10 +368,12 @@ def assignments(line, *, dialect="spice", allow_off=False):
                 hits.append(match)
     prefix = line[:hits[0].start()] if hits else line
     params = {}
+    model_index = None
     for i, hit in enumerate(hits):
         end = hits[i + 1].start() if i + 1 < len(hits) else len(line)
         value = line[hit.end():end].strip().rstrip(",").rstrip()
         if hit["model"]:  # CDL $[MODEL] may occur before or after $KEY attributes.
+            model_index = len(words(prefix))
             params["model"] = hit["model"]
             prefix += " " + value
         else:
@@ -362,7 +388,7 @@ def assignments(line, *, dialect="spice", allow_off=False):
             if dialect == "spectre":
                 require(key not in params, f"重复参数赋值：{hit['key']}")
             params[key] = value
-    return prefix.strip(), params
+    return prefix.strip(), params, model_index
 
 
 def words(s):
@@ -418,10 +444,10 @@ def find_cell(cells, name, dialect):
 def spice_title(first):
     """Allow common titleless snippets, even if the engineer appended .END."""
     line = first.strip()
-    if not line or line.startswith((".", "*", ";", "$", "//")) or LANGUAGE.match(line):
+    if not line or line.startswith((".", "*", ";", "$", "//")) or LANGUAGE.match(line) or SUBCKT.match(line):
         return False
     parts = words(line)
-    if len(parts) >= 3 and line[0].lower() in "xmqrclvidj":
+    if parts and line[0].lower() in "xmqrclvidj":
         if any(c.isdigit() for c in parts[0]):
             return False
         if line[0].lower() in "mq" and len(parts) >= 5:
@@ -440,6 +466,7 @@ def spice_title(first):
 def sections(text, dialect):
     top = current = Circuit(dialect)
     cells = {}
+    subckt_line = 0
     control = skipped_title = False
     # A complete SPICE deck has a title on its first physical line.
     if dialect == "spice" and re.search(r"(?im)^\s*\.end\b", text):
@@ -447,7 +474,7 @@ def sections(text, dialect):
         if spice_title(first):
             text = rest
             skipped_title = True
-    for dialect, line in statements(text, dialect):
+    for dialect, line, number in statements(text, dialect, start_line=2 if skipped_title else 1):
         line = re.sub(r"^inline\s+subckt\s+", "subckt ", line, flags=re.I)
         head, *tail = line.split(maxsplit=1)
         tag = head.lower().lstrip(".")
@@ -457,7 +484,7 @@ def sections(text, dialect):
         if control:
             continue
         if tag == "subckt":
-            header, _ = assignments(tail[0] if tail else "", dialect=dialect)
+            header, _, _ = assignments(tail[0] if tail else "", dialect=dialect)
             group = pin_list(header, dialect)
             parts = [group[0], *group[1], *group[2]] if group else words(header)
             require(parts and current is top, "子电路头为空或含嵌套定义，请导出独立单元")
@@ -465,6 +492,7 @@ def sections(text, dialect):
             key = (dialect, name_key(name, dialect))
             require(key not in cells, f"子电路重复定义：{name}")
             current = cells[key] = Circuit(dialect, name, parts[1:])
+            subckt_line = number
         elif tag == "pininfo" and tail:
             for item in words(tail[0]):
                 pin, _, code = item.rpartition(":")
@@ -479,6 +507,7 @@ def sections(text, dialect):
             continue
         elif not line.startswith(".") and tag not in DIRECTIVES:
             current.body.append((dialect, line))
+    require(current is top, f"网表第 {subckt_line} 行的子电路 {current.name} 未闭合，缺少 ends 或 .ends")
     return top, cells, skipped_title
 
 
@@ -526,11 +555,11 @@ def five_pin_mos(args, model):
 def spice_device(name, args, params, *, pin_count=None, diagnostics=None):
     k = name[0].lower()
     model = params.get("model")
-    if k in "qd" and args and args[-1].lower() == "off":
+    if k in "qd" and len(args) > (pin_count or 0) and args[-1].lower() == "off":
         args.pop()
         params["off"] = "OFF"
     if k == "x" and model:
-        return model, args
+        return model, args[:pin_count]
     if k == "x" and len(args) >= 2:
         return args[-1], args[:-1]
     if k in ("q", "d"):
@@ -610,8 +639,8 @@ def spice_device(name, args, params, *, pin_count=None, diagnostics=None):
 
 def device(line, cells, dialect, diagnostics=None):
     kind = line[0].lower()
-    prefix, params = assignments(line, dialect=dialect,
-                                 allow_off=kind in "mj" or (dialect == "spice" and kind in "qd"))
+    prefix, params, model_index = assignments(
+        line, dialect=dialect, allow_off=kind in "mj" or (dialect == "spice" and kind in "qd"))
     match = pin_list(prefix, dialect)
     if match:
         name, nets, parts = match
@@ -664,7 +693,18 @@ def device(line, cells, dialect, diagnostics=None):
                     transistor_tail(name, tail, params, diagnostics)
                     break
         else:
-            master, nets = spice_device(name, parts[1:], params, diagnostics=diagnostics)
+            pin_count = None
+            if model_index is not None:
+                # Everything before $[MODEL] after the instance name is a node,
+                # except a passive's optional value (A B [SUB] value $[MODEL]).
+                pin_count = model_index - 1
+                if kind in PASSIVE:
+                    if (model_index == len(parts) >= 4 and parts[3] != "0"
+                            and SPICE_AREA.fullmatch(parts[3]) and kind not in params):
+                        pin_count = 2
+                    else:
+                        pin_count = min(pin_count, 3)
+            master, nets = spice_device(name, parts[1:], params, pin_count=pin_count, diagnostics=diagnostics)
     if not master or not nets:
         return None
     if dialect == "spectre" and kind in "vi" and len(nets) == 2 and TRANSIENT_SOURCE.match(master):

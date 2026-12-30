@@ -174,6 +174,9 @@ def _belongs(row, project):
 
 
 def _private(s, *, receipt_path=False):
+    # Keep a single active-low pin after a fullwidth colon distinct from a drive path.
+    if "：" in s:
+        s = re.sub(r"""(?<=[A-Za-z])：(?=/[A-Z0-9_]{1,16}(?=$|[\s,;，。；、)】）\]》〉〕」』”’"']))""", "： ", s)
     folded = core_sysread.normalized_for_scan(s)
     # Check the original spelling and each of up to three decoded forms.
     for depth in range(4):

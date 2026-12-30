@@ -60,7 +60,7 @@
     return response;
   };
   window.addEventListener('storage',ev=>{
-    if (ev.key!==storageKey && ev.key!=='aw.desk.proof') return;
+    if (ev.key!==null && ev.key!==storageKey && ev.key!=='aw.desk.proof') return;
     if (ev.newValue) renew();
     else if (!proof()) {
       if (ev.newValue==='' && window.__awHasDraft?.()) window.dispatchEvent(new Event('aw-session-expired'));

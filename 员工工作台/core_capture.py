@@ -1421,11 +1421,12 @@ _METRIC_NAME = re.compile(
 _RATIO = re.compile(r"比率|比例|占空比|比值|电流比|电压比|倍率|倍|位数|\d\s*(?:位|[x×])|ratio|gain factor|bits?", re.I)
 _CORNER = r"(?<![a-z])(?:TT|SS|FF|SF|FS|PVT)(?![a-z])"
 _ENV_VALUE = rf"{_NUM}(?:\s*(?:[μumnpkMG]?(?:[VAF]|Hz)|°\s*C|℃))?"
+_RANGE_SEPARATOR = r"(?:[-~～至到–—]|to)"
 _CONDITION = re.compile(
     rf"{_CORNER}|(?:(?<![a-z])(?:VIN|VDD|Iload|Cload|VCC|TA|TJ)(?![a-z])"
     rf"|(?:负载(?:电流|电容)?|供电(?:电压)?|频段|温度|工艺角)(?![\u4e00-\u9fff]))"
-    rf"(?:\s*(?:[=:：≥≤<>]{{1,2}}\s*)?{_ENV_VALUE}(?:\s*[~～至]\s*{_ENV_VALUE})?)?"
-    rf"|(?<![\d.])(?:{_NUM}\s*(?:°\s*C|℃)?\s*[~～至]\s*)?{_NUM}\s*(?:°\s*C|℃)"
+    rf"(?:\s*(?:[=:：≥≤<>]{{1,2}}\s*)?{_ENV_VALUE}(?:\s*{_RANGE_SEPARATOR}\s*{_ENV_VALUE})?)?"
+    rf"|(?<![\d.])(?:{_NUM}\s*(?:°\s*C|℃)?\s*{_RANGE_SEPARATOR}\s*)?{_NUM}\s*(?:°\s*C|℃)"
     r"|(?<![\d.])(?:-40|85|125)(?=$|[，,、/）)])", re.I,
 )
 _DELIVERY = re.compile(r"交付|提交|输出(?!电压|电流|阻抗|功率|纹波|噪声)|验收|报告|网表|版图|GDS|原理图|"

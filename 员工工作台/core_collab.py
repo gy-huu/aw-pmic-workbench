@@ -134,6 +134,9 @@ _SCHEMA = (
       PRIMARY KEY(project,seq))""",
     """CREATE TABLE IF NOT EXISTS collab_nonces(
       nonce BLOB PRIMARY KEY, until INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS collab_poll_nonces(
+      room TEXT NOT NULL REFERENCES collab_rooms(room) ON DELETE CASCADE,
+      nonce BLOB NOT NULL, until INTEGER NOT NULL, PRIMARY KEY(room,nonce))""",
 )
 _SECRET_FIELDS = {
     "systemroots", "sysreadaudit", "corecontext", "apikey", "peersecret", "authorization",
@@ -553,6 +556,14 @@ def _restore_goal(db, project):
     store.CoreStore.receive_goal(db, project, row["name"], row["goal"], "恢复主机已确认的共同目标")
 
 
+class _GoalConflict(store.Conflict):
+    """The host advanced past an offline edit's base goal."""
+
+
+def _goal_sha(goal):
+    return hashlib.sha256(goal.encode("utf-8")).hexdigest()
+
+
 def _event_id(key):
     return "E-" + uuid.uuid5(uuid.NAMESPACE_URL, "aw.lan.material." + key).hex
 
@@ -907,6 +918,16 @@ def _batches(cursor):
         yield from batch
 
 
+def _require_free_revision(db, project, key, rev):
+    # A queued approval owns its exact revision before the local head advances.
+    # Older optimistic revisions by the same author may still drain in order.
+    _match(not db.execute(
+        """SELECT 1 FROM collab_outbox WHERE project=? AND state IN ('pending','sent')
+           AND json_extract(body,'$.kind')='card.published' AND json_extract(body,'$.payload.id')=?
+           AND json_extract(body,'$.payload.rev')>=?""", (project, key, rev),
+    ).fetchone(), "该共享卡已有修订等待主机确认，请同步后再试。")
+
+
 def _prepare_card_retry(db, project, key):
     """Keep logged or in-flight revisions and release rejected attempts in this transaction."""
     card = """project=? AND json_extract(body,'$.kind')='card.published'
@@ -1026,6 +1047,8 @@ class _Runtime:
         self.wake = {lane: threading.Event() for lane in ("push", "poll")}
         self._finish_lock = threading.Lock()
         self._finished = False
+        self.poll_nonces = peer.Nonces()
+        self._poll_store = None
         self.threads = []
         self.clients = []
         self.seen = {}
@@ -1061,6 +1084,18 @@ class _Runtime:
         for client in self.clients:
             client.close()
 
+    def restore_poll_nonces(self, storage):
+        # Read-only polls need no per-request write. Keep the remaining replay
+        # window across a graceful pause or restart without filling the push ledger.
+        self._poll_store = storage
+        now = int(time.time())
+        with storage._open() as db:
+            for nonce, until in db.execute(
+                "SELECT nonce,until FROM collab_poll_nonces WHERE room=? AND until>=? ORDER BY until",
+                (self.room, now),
+            ):
+                self.poll_nonces(nonce, until - 120, now)
+
     def finish(self):
         # Pause, resume and shutdown can all wait for the same listener.
         with self._finish_lock:
@@ -1068,8 +1103,17 @@ class _Runtime:
                 return
             for worker in self.threads:
                 worker.join(8)
+            if any(worker.is_alive() for worker in self.threads):
+                raise store.StorageError("协同线程尚未退出，请稍后重试。")
             if self.server:
                 self.server.server_close()
+            if self._poll_store and self.poll_nonces.seen:
+                now = int(time.time())
+                with self._poll_store._open(write=True) as db:
+                    db.execute("DELETE FROM collab_poll_nonces WHERE room=? OR until<?", (self.room, now))
+                    db.executemany("INSERT INTO collab_poll_nonces VALUES(?,?,?)", (
+                        (self.room, nonce, until) for nonce, until in self.poll_nonces.seen.items() if until >= now
+                    ))
             self._finished = True
 
 
@@ -1131,6 +1175,7 @@ class Collaboration:
                 self.gate.bind_existing(project, member)
                 self._recover_publications(project)
             if runtime.is_host:
+                runtime.restore_poll_nonces(self.store)
                 runtime.start(self._listen, runtime, room)
             else:
                 for lane in ("poll", "push"):
@@ -1510,13 +1555,25 @@ class Collaboration:
         return dict(ok=True, projectId=project, memberId=key, port=server.server_port)
 
     def _invite(self, project):
-        rt = self.rooms.get(project)
-        _match(rt and rt.is_host and not rt.stop.is_set() and rt.server, "请先开启本机协同监听。")
+        def current_host():
+            _need(not self.closed, "工作台正在关闭。")
+            self.core._ensure_open(project)
+            self.keys.require_available()
+            rt = self.rooms.get(project)
+            _match(rt and rt.is_host and not rt.stop.is_set() and rt.server, "请先开启本机协同监听。")
+            return rt
+
+        store._identifier(project, "P")
+        with self.lock:
+            rt = current_host()
+            previous = rt.invite
         token = secrets.token_bytes(16)
         secret = peer.handshake(token, rt.room)
-        rt.invite = dict(secret=secret, expires=time.monotonic() + _INVITE_SECONDS, failed=0, seen=peer.Nonces())
-        # The clear invitation exists only in this response to an authenticated, explicit POST.
-        return dict(ok=True, code=f"AW12@{rt.server.host}/{rt.room}/{token.hex()}", expiresIn=_INVITE_SECONDS)
+        with self.lock:
+            _match(current_host() is rt and rt.invite is previous, "协同房间或配对码已更新，请重新核对。")
+            rt.invite = dict(secret=secret, expires=time.monotonic() + _INVITE_SECONDS, failed=0, seen=peer.Nonces())
+            # The clear invitation exists only in this response to an authenticated, explicit POST.
+            return dict(ok=True, code=f"AW12@{rt.server.host}/{rt.room}/{token.hex()}", expiresIn=_INVITE_SECONDS)
 
     @contextmanager
     def _membership(self, room, member):
@@ -1537,6 +1594,8 @@ class Collaboration:
         key = invitation["secret"]
         try:
             fields = peer.unseal(key, scope, packet, invitation["seen"])
+        except (store.StorageError, model_router.VaultUnavailable, peer.KeyringUnavailable):
+            raise
         except ValueError:
             rt.fail_invite()
             raise
@@ -1581,19 +1640,30 @@ class Collaboration:
             if "secret" in result:
                 invitation["completed"] = (member, dict(fields), result)
                 rt.seen[member] = time.monotonic()
+        except (store.StorageError, model_router.VaultUnavailable, peer.KeyringUnavailable):
+            raise
         except (ValueError, TypeError, KeyError):
             rt.fail_invite()
             result = dict(ok=False, message="职责域已被认领或成员资料无效，请核对空缺席位。")
         return peer.seal(key, peer.reply_scope(scope, packet), result)
 
     def _join(self, d):
-        inspect = d["action"] == "collabInspect"
-        with self.lock:
+        def check_available():
             self.keys.require_available()
             _need(not self.closed, "工作台正在关闭。")
-            ip, port, room, token = peer.parse_invite(d.get("code"), allow_loopback=self.allow_loopback)
+
+        inspect = d["action"] == "collabInspect"
+        with self.lock:
+            check_available()
+        ip, port, room, token = peer.parse_invite(d.get("code"), allow_loopback=self.allow_loopback)
+        secret = peer.handshake(token, room)
+        with self.lock:
+            check_available()
             _match(all(rt.room != room for rt in self.rooms.values()), "本机已经加入这个房间。")
-            secret = peer.handshake(token, room)
+            with self.store._open() as db:
+                if _has_room_table(db):
+                    _match(not db.execute("SELECT 1 FROM collab_rooms WHERE room=?", (room,)).fetchone(),
+                           "本机已经加入这个房间。")
             pid = d.get("projectId")
             if pid:
                 store._identifier(pid, "P")
@@ -1621,8 +1691,7 @@ class Collaboration:
             self._pairings[room] = pid
 
         def check_reservation():
-            self.keys.require_available()
-            _need(not self.closed, "工作台正在关闭。")
+            check_available()
             self.core._ensure_open(pid)
             _match(room in self._pairings and self._pairings[room] == pid and pid not in self.rooms,
                    "配对已失效，请重新核对。")
@@ -1912,7 +1981,11 @@ class Collaboration:
         me = _me(_room(db, project))
         if data["action"] == "goal":
             _match(me["isHost"] or "architecture" in me["domains"], "共同目标仅由主机或系统与架构负责人修订。")
-            self._emit(db, project, "project.goal", dict(_project(db, project), reason=data["reason"]))
+            previous = db.execute("SELECT goal FROM project_goals WHERE project_id=? AND rev=?",
+                                  (project, data["rev"])).fetchone()
+            _match(previous, "项目目标历史不完整，请先核对。")
+            self._emit(db, project, "project.goal",
+                       dict(_project(db, project), reason=data["reason"], prevGoalSha=_goal_sha(previous[0])))
             return
         known = db.execute(
             "SELECT 1 FROM collab_cards WHERE project=? AND id=?", (project, answer["id"])
@@ -1929,12 +2002,8 @@ class Collaboration:
             peer_card = bool(row and json.loads(row[0]).get("peerReadOnly"))
             defer = (known and peer_card and not me["isHost"] and can_approve_knowledge(me)
                      and data["action"] in ("revise", "retire") and getattr(store, "DIRECT_CARD_SAVEPOINT", False))
-            if defer:
-                _match(not db.execute(
-                    """SELECT 1 FROM collab_outbox WHERE project=? AND state IN ('pending','sent')
-                       AND json_extract(body,'$.kind')='card.published' AND json_extract(body,'$.payload.id')=?""",
-                    (project, answer["id"]),
-                ).fetchone(), "该共享卡已有修订等待主机确认，请同步后再试。")
+            if row and not me["isHost"]:
+                _require_free_revision(db, project, answer["id"], 1 if defer else answer["rev"])
             local = self._publish_card(db, project, answer["id"], answer["rev"],
                                        auto_refs=bool(data.get("autoShareRefs")))
             if defer:
@@ -1990,6 +2059,14 @@ class Collaboration:
         note = f"离线修订冲突，原卡 {card['code']}@r{card['rev']}，请重新核实依据。"
         values.update(action="capture", state="draft", refs=[], pinned=False,
                       reason=(note + card["reason"])[:1000])
+        self.store._write_card(db, pid, values, False, revalidate=False, allow_peer_edit=False, author_name="")
+        db.execute("UPDATE projects SET version=version+1 WHERE id=?", (pid,))
+
+    def _save_goal_draft(self, db, pid, payload):
+        # The host's update can arrive before or after the rejection. Recover
+        # the original from this outbox entry, never from the mutable projection.
+        values = dict(action="capture", kind="target", state="draft", title="离线目标冲突（待核）",
+                      body=payload["goal"], reason=("共同目标已有更新，请核实后再合入。" + payload["reason"])[:1000])
         self.store._write_card(db, pid, values, False, revalidate=False, allow_peer_edit=False, author_name="")
         db.execute("UPDATE projects SET version=version+1 WHERE id=?", (pid,))
 
@@ -2206,12 +2283,15 @@ class Collaboration:
         # The host may have declined the proposal or advanced the target while this
         # architect was offline. Prepare the exact revision with CoreStore, but only
         # append it to immutable local history when its signed publication comes back.
+        if target:
+            _require_free_revision(db, project, target, rev + 1)
         db.execute("SAVEPOINT aw_pending_approval")
         result = self._write_shared_card(db, project, fields, proposal["fromName"], parent_id=event_id)
         publication = db.execute(
-            """SELECT body FROM collab_outbox WHERE project=? AND json_extract(body,'$.kind')='card.published'
+            """SELECT body FROM collab_outbox JOIN collab_auto_publications USING(project,event_id)
+               WHERE project=? AND parent_id=? AND state='pending' AND json_extract(body,'$.kind')='card.published'
                AND json_extract(body,'$.payload.id')=? AND json_extract(body,'$.payload.rev')=?""",
-            (project, result[0], result[1]),
+            (project, event_id, result[0], result[1]),
         ).fetchone()
         _match(publication, "未生成项目知识修订。")
         db.execute("ROLLBACK TO aw_pending_approval")
@@ -2550,10 +2630,16 @@ class Collaboration:
             _match(
                 member["isHost"] or "architecture" in member["domains"], "只有主机或架构负责人可修订共同目标。"
             )
+            current = _project(db, pid)
             _need(
-                set(data) == {"name", "goal", "reason"} and data["name"] == _project(db, pid)["name"],
+                set(data) - {"prevGoalSha"} == {"name", "goal", "reason"} and data["name"] == current["name"],
                 "共同目标字段无效。",
             )
+            if "prevGoalSha" in data:
+                previous = data["prevGoalSha"]
+                _need(type(previous) is str and re.fullmatch("[0-9a-f]{64}", previous), "共同目标依据无效。")
+                if host_receive and previous != _goal_sha(current["goal"]):
+                    raise _GoalConflict("共同目标已有更新。")
             if room["last_seq"] >= room["initial_seq"]:
                 self.store.receive_goal(db, pid, data["name"], data["goal"], data["reason"])
         elif kind == "material.published":
@@ -2702,7 +2788,7 @@ class Collaboration:
             if path == peer.PAIR:
                 return self._pair(rt, actor, scope, packet)
             key = self.keys.get(room, actor)
-            body = peer.unseal(key, scope, packet, self._remember)
+            body = peer.unseal(key, scope, packet, self._remember if path == peer.PUSH else rt.poll_nonces)
             with self.store._open() as db:
                 current = _room(db, project)
             seated = actor in current["roster"]
@@ -2727,6 +2813,8 @@ class Collaboration:
                 except (store.StorageError, design_gate.StorageError, model_router.VaultUnavailable,
                         peer.KeyringUnavailable):
                     result = dict(retry=True)
+                except _GoalConflict:
+                    result = dict(rejected=True, goalConflict=True)
                 except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
                     result = dict(rejected=True)
             self.keys.require_available()
@@ -3073,6 +3161,8 @@ class Collaboration:
                             if updated and state == "blocked":
                                 event = events[-1]
                                 if event["kind"] == "project.goal":
+                                    if result.get("goalConflict") is True:
+                                        self._save_goal_draft(db, pid, event["payload"])
                                     _restore_goal(db, pid)
                                 elif event["kind"] == "card.published":
                                     card = event["payload"]
@@ -3151,7 +3241,8 @@ class Collaboration:
                 core_demand._subject(row[0]) for row in db.execute(
                     """SELECT DISTINCT json_extract(body,'$.payload.material.subject') FROM collab_events
                        WHERE project=? AND json_extract(body,'$.kind')='material.published'
-                         AND json_extract(body,'$.memberId')!=?""", (project, owner_me["memberId"])
+                         AND json_extract(body,'$.memberId')!=?
+                         AND json_extract(body,'$.payload.material.subject') IS NOT NULL""", (project, owner_me["memberId"])
                 )
             }
         deferred_marks = []
@@ -3333,6 +3424,8 @@ class Collaboration:
             return self._clear_corrupt_keys(d)
         if action in ("collabJoin", "collabInspect"):
             return self._join(d)
+        if action == "collabInvite":
+            return self._invite(project)
         with self.lock:
             _need(not self.closed, "工作台正在关闭。")
             store._identifier(project, "P")
@@ -3358,8 +3451,6 @@ class Collaboration:
                 self.keys.require_available()
             rt = self.rooms.get(project)
             _match(rt, "请先开启团队协同。")
-            if action == "collabInvite":
-                return self._invite(project)
             if action == "collabSync":
                 if not rt.stop.is_set():
                     rt.notify_workers()

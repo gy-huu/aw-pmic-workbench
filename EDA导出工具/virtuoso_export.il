@@ -65,13 +65,14 @@ procedure(awGeoSourceText(s limit esc)
   let((byte previous beforePrevious count cut)
     unless(stringp(s) error("AW: expected a text source locator\n"))
     ; Classic SKILL indexes bytes. Count UTF-8 leading bytes only and reject
-    ; Unicode Cc and line/paragraph separators U+2028/U+2029 (E2 80 A8/A9).
+    ; Unicode Cc, separators and bidi controls U+2028..202E and U+2066..2069.
     count = 0
     for(i 1 strlen(s)
       byte = charToInt(getchar(s i))
       when(byte < 0 byte = byte + 256)
       when(byte < 32 || byte == 127 || (previous == 194 && byte >= 128 && byte <= 159) ||
-           (beforePrevious == 226 && previous == 128 && (byte == 168 || byte == 169))
+           (beforePrevious == 226 && previous == 128 && byte >= 168 && byte <= 174) ||
+           (beforePrevious == 226 && previous == 129 && byte >= 166 && byte <= 169)
         error("AW: control character in source locator\n"))
       unless(byte >= 128 && byte <= 191 count = count + 1)
       ; Include every continuation byte of the last character before "...".

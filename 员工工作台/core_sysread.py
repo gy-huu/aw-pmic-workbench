@@ -380,6 +380,32 @@ def _checked_lines(lines, stop, deadline):
         yield line
 
 
+def _search_snippet(line, terms, stop, deadline):
+    folded = line.casefold()
+    matches = [(pos, pos + len(q)) for q in terms if (pos := folded.find(q)) >= 0]
+    if not matches:
+        return None
+    first, end = min(matches, key=lambda hit: (hit[0], -hit[1]))
+    if len(folded) != len(line):
+        # Case folding can expand one source character (e.g. ß -> ss).
+        # Walk only up to the match, without allocating a per-line index.
+        folded_first, folded_end = first, end
+        offset = 0
+        for i, char in enumerate(line):
+            if i % 16384 == 0:
+                _check_active(stop, deadline)
+            following = offset + len(char.casefold())
+            if offset <= folded_first < following:
+                first = i
+            if following >= folded_end:
+                end = i + 1
+                break
+            offset = following
+    padding = min(80, max(0, 300 - (end - first)))
+    start = max(0, first - padding)
+    return line[start : start + 300].strip()
+
+
 def _segment(lines, first, last, available, stop=None, deadline=None):
     lines.seek(0)
     body = []
@@ -555,12 +581,9 @@ def read_system_files(
                         continue
                     first = last = 0
                     for number, line in enumerate(_checked_lines(_lines(text), stop, deadline), 1):
-                        folded = line.casefold()
-                        offsets = [offset for q in terms if (offset := folded.find(q)) >= 0]
-                        if not offsets:
+                        snippet = _search_snippet(line, terms, stop, deadline)
+                        if snippet is None:
                             continue
-                        start = max(0, min(offsets) - 80)
-                        snippet = line[start : start + 300].strip()
                         if not append(f"{alias}/{name}:{number}: {snippet}\n"):
                             break
                         first, last = first or number, number

@@ -644,22 +644,32 @@ _METRIC_ALIAS = {
     "静态电流": "iq", "关断电流": "isd", "欠压锁定": "uvlo", "过压保护": "ovp", "过流保护": "ocp",
     "热关断": "otp", "热关断温度": "otp", "软启动时间": "tss", "反馈电压": "vfb", "限流": "ilim",
 }
-_VALUE_OR_RANGE = rf"({_NUMBER})(?:\s*(?:({_UNIT})\s*)?(?:至|到|[-~～–—])\s*({_NUMBER}))?\s*({_UNIT})"
+_VALUE_OR_RANGE = rf"({_NUMBER})(?:\s*(?:({_UNIT})\s*)?(?:至|到|to|[-~～–—])\s*({_NUMBER}))?\s*(?P<unit>{_UNIT})"
 _METRIC_LABEL = (
     r"((?:启动)?过冲|纹波|相位裕[度量]|增益裕[度量]|限流|压降|效率|建立时间|线宽|(?:最小)?间距|失调|温漂"
     r"|输入电压|输出电压|供电电压|负载电流|负载|开关频率|结温|环境温度|温度|电感值|功率|功耗|电阻值?|阻抗"
     r"|静态电流|关断电流|导通电阻|欠压锁定|过压保护|过流保护|热关断(?:温度)?|软启动时间|反馈电压|热阻"
     r"|(?<![a-z0-9_])(?:vin|vout|vdd|vcc|iout|iload|fsw|temp|tj|ta|vref|uvlo|ovp|ocp|otp|ilim|iq|isd"
-    r"|rdson|rds\(on\)|rds_on|tss|vfb|vpg|rthja|rθja))"
+    r"|rdson|rds\(on\)|rds_on|tss|vfb|vpg|rthja|rθja)(?:\d+(?![\d.]))?)"
 )
 _METRIC_NAME = re.compile(_METRIC_LABEL + r"(?![a-z0-9_])")
-_QUALIFIER = r"(?:典型值?|最小值?|最大值?|标称值?|typ(?:ical)?|min(?:imum)?|max(?:imum)?|nom(?:inal)?)"
+_QUALIFIERS = {
+    alias: key
+    for key, aliases in (
+        ("typ", ("典型值", "典型", "typical", "typ")), ("min", ("最小值", "最小", "minimum", "min")),
+        ("max", ("最大值", "最大", "maximum", "max")), ("nom", ("标称值", "标称", "nominal", "nom")),
+    )
+    for alias in aliases
+}
+_QUALIFIER = "(?:" + "|".join(_QUALIFIERS) + ")"
 _METRIC_TARGET = (
-    rf"(?:\s*(?:上升|下降|峰值|稳态|目标值?|阈值|指标|必须|要求|电压|范围|值|:|{_QUALIFIER}\.?)){{0,3}}"
+    rf"(?:\s*(?:上升|下降|峰值|稳态|目标值?|阈值|指标|必须|要求|电压|范围|值|:|({_QUALIFIER})\.?)){{0,3}}"
     r"(?:[ \t]*\|)?"  # Imported table rows keep the separator between parameter and quantity.
     r"\s*(<=|>=|<|>|≤|≥|=|不得超过|不超过|不高于|不低于|不小于|不大于|上限|下限|小于|大于)?"
     r"(?:\s*(?:设为|为|取|是|:|=))?\s*"
     + _VALUE_OR_RANGE
+    + rf"(?:\s*(?:±|\+/-)\s*({_NUMBER})\s*({_UNIT}))?"
+    rf"(?:[ \t]*({_QUALIFIER})\.?(?=\s*(?:$|[,;、。@|])))?"
 )
 _METRIC = re.compile(_METRIC_LABEL + _METRIC_TARGET)
 _MORE_TARGET = re.compile(rf"[ \t]*(?:[,;、/][ \t]*)?(?={_QUALIFIER})" + _METRIC_TARGET)
@@ -667,6 +677,7 @@ _TARGET_CELL = re.compile(_METRIC_TARGET)
 _TABLE_HEADER = re.compile(
     rf"(?:参数|电气参数|指标项?|项目|规格|名称|符号|parameter|symbol|item|metric)(?:名称|名)?(?:\s*[(\[]{_UNIT}[\])])?"
 )
+_IMPORTED_HEADER = re.compile(r"^\s*\[[^\]]+\]\s*表头\s+")
 _CONDITION_HEADER = re.compile(r"工况|条件|condition|备注|序号|编号|^(?:vin|vdd|vcc|ta|tj|iout|iload|temp)(?![a-z])")
 _COLUMN_UNIT = re.compile(rf"(?:^|[\s(\[]|(?:单位|units?)\s*:?\s*)({_UNIT})[\])]?$")
 _OPERATOR = {
@@ -680,6 +691,7 @@ _SPEC_SYMBOLS = "|".join(sorted({v for v in _METRIC_ALIAS.values() if v.isascii(
 _SPEC_PARENS = re.compile(rf"\(({_SPEC_SYMBOLS})\)")
 _SPEC_REPEAT = re.compile(rf"({_SPEC_SYMBOLS})\1+")
 _SPEC_VALUE = re.compile(_VALUE_OR_RANGE)
+_SPEC_UNIT_SUFFIX = re.compile(rf"(?:\({_UNIT}\)|\[{_UNIT}\])$")
 
 
 def _spec_signature(name, target):
@@ -694,7 +706,8 @@ def _spec_signature(name, target):
         first = quantity(lo, lo_unit or unit)
         return first + "~" + quantity(hi, unit) if hi else first
 
-    item = _SPEC_ALIAS.sub(lambda m: _METRIC_ALIAS[m[0]], re.sub(r"\s+", "", _normal(name)))
+    item = _SPEC_UNIT_SUFFIX.sub("", re.sub(r"\s+", "", _normal(name)))
+    item = _SPEC_ALIAS.sub(lambda m: _METRIC_ALIAS[m[0]], item)
     # Collapse bilingual labels after aliasing, preserving qualifiers such as 高侧.
     item = _SPEC_REPEAT.sub(r"\1", _SPEC_PARENS.sub(r"\1", item))
     value = _SPEC_VALUE.sub(value_or_range, _normal(target))
@@ -732,14 +745,24 @@ def validate_candidate(candidate):
     return data
 
 
+def _metric_symbol(label):
+    base = label.rstrip("0123456789")
+    return _METRIC_ALIAS.get(base, base) + label[len(base):]
+
+
 def _metric_key(label):
     if match := _METRIC_NAME.search(label):
-        return _METRIC_ALIAS.get(match[0], match[0])
+        return _metric_symbol(match[0])
 
 
-def _entry(op, lo, lo_unit, hi, unit):
+def _entry(qualifier, op, lo, lo_unit, hi, unit, tolerance, tolerance_unit, suffix):
     first = _scaled(lo, lo_unit or unit)
-    return ("区间", first, _scaled(hi, unit)) if hi else (_OPERATOR.get(op, op or "="), first)
+    entry = ("区间", first, _scaled(hi, unit)) if hi else (_OPERATOR.get(op, op or "="), first)
+    if qualifier or suffix:
+        entry += (_QUALIFIERS[qualifier or suffix],)
+    if tolerance:
+        entry += ("±", _scaled(tolerance, tolerance_unit))
+    return entry
 
 
 def _series(entries):
@@ -764,7 +787,7 @@ def _target_cells(cells, header=()):
         column = _COLUMN_UNIT.search(label)
         match = _TARGET_CELL.fullmatch(cell)
         if match and not unit:
-            unit = match.groups()[-1]
+            unit = match["unit"]
         targets.append((cell, match, column[1] if column else ""))
     entries = []
     for cell, match, column in targets:
@@ -778,19 +801,35 @@ def _target_cells(cells, header=()):
 def _table_metrics(text, values):
     header = ()
     prose = []
+    rows = []
+
+    def flush(labels):
+        for line, cells in rows:
+            key = _metric_key(cells[0])
+            if key and (entries := _target_cells(cells, labels)):
+                values.setdefault(key, set()).update(entries)
+            else:
+                prose.append(line)
+        rows.clear()
+
     for line in text.splitlines():
         if "|" not in line:
+            flush(header)
             header = ()
+            prose.append(line)
+            continue
+        # Imported cards append the located source header after the data rows.
+        content, trailing = _IMPORTED_HEADER.subn("", line)
+        cells = [_compact(cell) for cell in content.strip().strip("|").split("|")]
+        if trailing:
+            flush(header or cells)
+            header = ()
+        elif _TABLE_HEADER.fullmatch(cells[0]):
+            flush(header)
+            header = cells
         else:
-            cells = [_compact(cell) for cell in line.strip().strip("|").split("|")]
-            if _TABLE_HEADER.fullmatch(cells[0]):
-                header = cells
-                continue
-            key = _metric_key(cells[0])
-            if key and (entries := _target_cells(cells, header)):
-                values.setdefault(key, set()).update(entries)
-                continue
-        prose.append(line)
+            rows.append((line, cells))
+    flush(header)
     return _compact(" ".join(prose))
 
 
@@ -802,7 +841,7 @@ def _metrics(text):
         if re.search(r"(?:不是|排除|并非)\s*$", text[max(0, match.start() - 6):match.start()]):
             continue
         name, *target = match.groups()
-        key = _METRIC_ALIAS.get(name, name)
+        key = _metric_symbol(name)
         entries = [_entry(*target)]
         while more := _MORE_TARGET.match(text, match.end()):
             entries.append(_entry(*more.groups()))
@@ -852,15 +891,15 @@ def _rails(title, scope):
     for text in (title, scope):
         for match in _RAIL.finditer(text):
             prefix, index, rail, channel = match.groups()
+            if prefix and re.match(rf"\s*{_UNIT}", text[match.end():]):
+                # "Buck 5 V" and "VOUT 2 V" specify values, not rail indices.
+                continue
             if rail:
                 prefix, index = "rail", rail
             elif channel:
                 prefix, index = "ch", _CHANNEL_NUMBERS.get(channel, channel)
             elif prefix == "channel":
                 prefix = "ch"
-            elif prefix == "vout" and re.match(rf"\s*{_UNIT}", text[match.end():]):
-                # A title such as "VOUT 2 V" specifies a value, not rail 2.
-                continue
             labels.add((prefix, index.lstrip("0") or "0"))
     return labels
 
@@ -939,6 +978,11 @@ def _profile(body, title, scope=""):
 
 def _similarity(new, old):
     if new["spec_item"] and old["spec_item"] and new["spec_item"] != old["spec_item"]:
+        return 0
+    # Shared wording or test conditions cannot merge distinct numbered channels.
+    channels = {k for k in new["metrics"] if k[-1].isdigit()}
+    previous = {k for k in old["metrics"] if k[-1].isdigit()}
+    if channels and previous and channels.isdisjoint(previous):
         return 0
     a, b = new["body"], old["body"]
     if a == b:

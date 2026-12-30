@@ -320,9 +320,18 @@
         </section><section class="panel"><h2>共享依据</h2>${state().cards.filter((c) => c.shared).map((c) =>
           '<div class="lineage">' + cardFlag(c) + '<div>' + titleLink('card', c.code + ' · ' + c.title, c.id, 'team', false) + '</div></div>').join('') || empty('暂无共享知识卡')}</section></div></div>`;
     }
+    // A join payload can include the one-time code. Keep it out of DOM attributes.
+    const submittedPayloads = new WeakMap();
     async function submit(d, message, form) {
       const current = ui.guardUI();
-      const result = await mutation(d, form ? (form.dataset.rid ||= uid()) : uid());
+      if (form) {
+        const payload = JSON.stringify(d);
+        if (!form.dataset.rid || submittedPayloads.get(form) !== payload) {
+          form.dataset.rid = uid();
+          submittedPayloads.set(form, payload);
+        }
+      }
+      const result = await mutation(d, form ? form.dataset.rid : uid());
       if (!current()) return;
       if ($('panel').open) close();
       if (d.action === 'createDemand' || d.action === 'collabCoSync') filter = 'all';
@@ -380,15 +389,22 @@
             });
         });
     }
+    function expireInvite(button) {
+      button.disabled = true;
+      button.textContent = '配对码已过期，请重新生成';
+    }
     async function invite() {
       const current = ui.guardUI();
       const result = await mutation({ action: 'collabInvite' });
       if (!current()) return;
       modal('一次性配对码', note('仅此处展示。10 分钟内可使用一次，重新生成将使旧码失效。') +
         '<input aria-label="一次性配对码" id="teamCode" autocomplete="off" readonly>' + btn('teamCopy', '复制配对码', '', 'primary'));
-      const input = $('teamCode');
+      const input = $('teamCode'), copy = input.form.querySelector('[data-do="teamCopy"]');
       input.value = result.code;
-      inviteTimer = setTimeout(() => { input.value = ''; }, result.expiresIn * 1000);
+      inviteTimer = setTimeout(() => {
+        input.value = '';
+        expireInvite(copy);
+      }, result.expiresIn * 1000);
     }
     const targets = (r, selected) => r.members.filter((m) => m.memberId !== r.memberId)
       .flatMap((m) => m.domains.map((d) => option(d, r.domains[d] + ' · ' + m.name, selected))).join('');
@@ -752,7 +768,7 @@
         }, false, { dockable: true, quoteTarget: 'note' });
     }
     function toAI(d) {
-      if (!owns(room(), d) || d.state !== 'accepted') throw Error('请先由目标职责域接单。');
+      if (!d || !owns(room(), d) || d.state !== 'accepted') throw Error('请先由目标职责域接单。');
       const task = defaultTask();
       task.demandId = d.id;
       const worker = { circuit: 'design', layout: 'layout', architecture: 'architect', verification: 'rd_interface' };
@@ -782,10 +798,13 @@
         case 'teamLeave': return leave(r);
         case 'teamJoin': return join();
         case 'teamInvite': return invite();
-        case 'teamCopy':
-          await navigator.clipboard.writeText($('teamCode').value);
-          b.textContent = '已复制';
+        case 'teamCopy': {
+          const code = $('teamCode')?.value;
+          if (!code) return expireInvite(b);
+          await navigator.clipboard.writeText(code);
+          if (!b.disabled) b.textContent = '已复制';
           return;
+        }
         case 'teamSeat': {
           const { op, domain } = b.dataset;
           if (op === 'remove') {
@@ -838,8 +857,12 @@
         }
         case 'teamCommand': return transition(demand, b.dataset);
         case 'teamAI': return toAI(demand);
-        case 'teamDrawing': return openReview(demand.targetMaterial.id, demand, demand.anchors[Number(b.dataset.idx || 0)]);
-        case 'teamResult': return openReview(demand.resolvedMaterial.id, demand);
+        case 'teamDrawing':
+          if (!demand?.targetMaterial?.id) throw Error('需求的目标图纸已变化，请刷新后核对。');
+          return openReview(demand.targetMaterial.id, demand, demand.anchors?.[Number(b.dataset.idx || 0)]);
+        case 'teamResult':
+          if (!demand?.resolvedMaterial?.id) throw Error('需求的交接图纸已变化，请刷新后核对。');
+          return openReview(demand.resolvedMaterial.id, demand);
         case 'teamCard': {
           const rev = Number(b.dataset.rev);
           const card = ui.cardAtRevision(key, rev);
@@ -849,11 +872,13 @@
         }
         case 'teamPublish': {
           const m = reviews().find((v) => v.id === key);
+          if (!m) throw Error('待交接图纸已变化，请刷新后核对。');
           return submit({ action: 'shareMaterial', id: key, rev: m.rev, sha: m.sha }, '里程碑已交接给团队。');
         }
       }
     }
     function reviewActions(m, demand, anchor) {
+      if (!m) throw Error('图纸已变化，请刷新后核对。');
       const r = room();
       const readOnly = Boolean(r.enabled && !writable(m));
       const result = { anchor, domainLabel: short[m.domain], canShare: r.enabled && !readOnly, readOnly };

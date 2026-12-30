@@ -4,6 +4,7 @@ import json
 import re
 import time
 import unicodedata
+from collections import defaultdict, deque
 
 import core_sysread
 import team
@@ -12,6 +13,10 @@ MAX_AGENT_STEPS = 6
 MAX_TOOL_STEPS = 4
 MAX_SKILL_CHARS = 16000
 MAX_ASKS = 2
+MAX_SEARCH_HITS = 4
+MAX_SEARCH_CARDS = 6
+MAX_SEARCH_CHARS = 64000
+MAX_RUN_REFS = 64
 SCAN_TIMEOUT = 30
 SAFE_ERRORS = frozenset({
     "模型未返回结构化步骤。",
@@ -45,7 +50,7 @@ def initial():
     return dict(steps=0, tools=0, asks=0, turns=[], receipts=[])
 
 
-def actions(state, mode, roots, used=0, skills=False):
+def actions(state, mode, roots, used=0, skills=False, flow=""):
     _require(
         0 <= state["steps"] < MAX_AGENT_STEPS
         and 0 <= state["tools"] <= MAX_TOOL_STEPS
@@ -54,7 +59,8 @@ def actions(state, mode, roots, used=0, skills=False):
     allowed = ["deliver"]
     if state["steps"] < MAX_AGENT_STEPS - 1:
         if state["tools"] < MAX_TOOL_STEPS:
-            allowed.append("search_knowledge")
+            if flow != "distill":
+                allowed.append("search_knowledge")
             if roots and used < core_sysread.MAX_TOTAL:
                 allowed.append("read_system_files")
             if skills:
@@ -92,7 +98,7 @@ def prepare(prompt, task):
     roots = task.get("systemRoots", [])
     used = task.get("sysReadChars", 0)
     skills = bool(task.get("coreSkills"))
-    allowed = actions(state, task["mode"], roots, used, skills)
+    allowed = actions(state, task["mode"], roots, used, skills, task.get("coreFlow"))
     rules, payload = prompt.split("工作包 JSON\n", 1)
     fields = json.loads(payload)
     fields["本轮步骤"] = dict(
@@ -243,36 +249,111 @@ def _fold(value):
     return unicodedata.normalize("NFKC", value).casefold()
 
 
-def search_knowledge(view, queries, card_codes, bound):
-    """Use the live annotated project snapshot, including transitive stale flags."""
-    terms = [_fold(q).split() for q in queries]
-    candidates = []
-    for card in view["cards"]:
-        if card["projectId"] != view["project"]["id"]:
+def _current_evidence(card):
+    return card["state"] == "active" and not card["stale"] and card["kind"] != "question"
+
+
+def _search_dependencies(by_id):
+    """Unlock a card only after all its exact forward pins have been validated."""
+    pending, children = {}, defaultdict(list)
+    for key, card in by_id.items():
+        refs = card.get("refs", ())
+        pending[key] = len(refs)
+        for ref in refs:
+            target = by_id.get(ref["id"])
+            if target and target["rev"] == ref["rev"]:
+                children[target["id"]].append(key)
+    # Missing, invalid and cyclic dependencies stay locked. Reverse links do
+    # not participate in this test, so a valid counterexample can cite its subject.
+    ready = deque(key for key, count in pending.items() if not count)
+    reverse = defaultdict(list)
+    while ready:
+        key = ready.popleft()
+        if not _current_evidence(by_id[key]):
             continue
+        for child in children.get(key, ()):
+            pending[child] -= 1
+            if not pending[child]:
+                ready.append(child)
+        if by_id[key]["kind"] == "counterexample":
+            for ref in by_id[key].get("refs", ()):
+                reverse[ref["id"]].append(key)
+    return pending, reverse
+
+
+def _evidence_group(key, by_id, reverse, seen, remaining, chars):
+    """Walk through supplied pins too, but charge only for previously unseen bodies."""
+    queue, visited, group = deque([key]), set(), []
+    while queue:
+        item = queue.popleft()
+        if item in visited:
+            continue
+        visited.add(item)
+        card = by_id[item]
+        if item not in seen:
+            chars += len(card["body"])
+            if len(group) >= remaining or chars > MAX_SEARCH_CHARS:
+                return None
+            group.append(card)
+        queue.extend(ref["id"] for ref in card.get("refs", ()))
+        queue.extend(reverse.get(item, ()))
+    return group, chars
+
+
+def search_knowledge(view, queries, card_codes, bound):
+    """Admit complete evidence groups from the authorized live project snapshot."""
+    terms = [_fold(q).split() for q in queries]
+    by_id = {c["id"]: c for c in view["cards"] if c["projectId"] == view["project"]["id"]}
+    candidates = []
+    for card in by_id.values():
         code = card["code"]
         rank = card_codes.index(code) if code in card_codes else len(card_codes)
         if rank == len(card_codes):
+            if not terms:
+                continue
             fields = [code, card["title"], card["body"], card["scope"], card["source"], *card["tags"]]
             text = _fold("\n".join(fields))
             if not any(all(term in text for term in group) for group in terms):
                 continue
         candidates.append((rank, card))
-    refs, cards, notices = [], [], []
+    refs, cards, notices, sizes = [], [], [], []
     seen = set(bound)
+    if not candidates:
+        return dict(cards=[], notices=[]), []
+    if all(c["id"] in seen for _, c in candidates):
+        return dict(cards=[], notices=["所查条目已在当前上下文中，无需重复附带。"]), []
+    pending, reverse = _search_dependencies(by_id)
+    chars = 0
     for _, c in sorted(candidates, key=lambda pair: pair[0]):
-        if c["state"] != "active" or c["stale"] or c["kind"] == "question":
+        key = c["id"]
+        if key in seen:
+            continue
+        if pending[key]:
+            notices.append("存在依赖未决、过期或缺失依据的条目，不可单独作为现行依据。")
+            continue
+        if not _current_evidence(c):
             notices.append("存在待核、撤回或需复查的记录，不可作为现行依据。")
             continue
-        if len(cards) == 4 or (c["id"] not in seen and len(seen) >= 64):
-            notices.append("已达本批或本轮引用上限，未发送其他条目。")
-            break
-        seen.add(c["id"])
-        refs.append(dict(id=c["id"], rev=c["rev"]))
-        cards.append(
-            {k: c[k] for k in ("code", "rev", "kind", "title", "body", "scope", "source", "reason")}
-        )
-    return dict(cards=cards, notices=list(dict.fromkeys(notices))), refs
+        remaining = min(MAX_SEARCH_CARDS - len(cards), MAX_RUN_REFS - len(seen))
+        if len(sizes) >= MAX_SEARCH_HITS:
+            remaining = 0
+        bundle = _evidence_group(key, by_id, reverse, seen, remaining, chars)
+        if bundle is None:
+            notices.append("已达本批或本轮引用/篇幅上限，未发送不完整依据组。")
+            if remaining <= 0:
+                break
+            continue
+        group, chars = bundle
+        sizes.append(len(group))
+        for card in group:
+            seen.add(card["id"])
+            refs.append(dict(id=card["id"], rev=card["rev"]))
+            cards.append({k: card[k] for k in ("code", "rev", "kind", "title", "body", "scope", "source", "reason")})
+    info = dict(cards=cards, notices=list(dict.fromkeys(notices)))
+    if len(cards) > len(sizes):
+        # The scheduler must retain group boundaries until the locked quota check.
+        info["bundleSizes"] = sizes
+    return info, refs
 
 
 def answer(choice, selected, custom):
@@ -304,7 +385,7 @@ def advance(task, command, receipt, *, search=None, load_skill=None, protected=(
     n = state["steps"] + 1
     action = command["action"]
     _require(action in actions(state, task["mode"], task.get("systemRoots"), task.get("sysReadChars", 0),
-                               bool(task.get("coreSkills"))))
+                               bool(task.get("coreSkills")), task.get("coreFlow")))
     _require(type(receipt) is dict and all(type(receipt.get(k)) is str for k in ("engine", "proof")))
     proofs = [*state["receipts"], receipt["proof"][:400]]
     step = dict(step=n, action=action, attempt=task.get("attempts", 1))
@@ -328,6 +409,8 @@ def advance(task, command, receipt, *, search=None, load_skill=None, protected=(
         _require(search is not None)
         info, refs = search(task, command["queries"], command["card_codes"])
         digests = {**digests, **info.pop("refDigests", {})}
+        if "bundleSizes" in info:
+            result["bundleSizes"] = info.pop("bundleSizes")
         result["refs"] = refs
         step.update(
             queries=command["queries"],

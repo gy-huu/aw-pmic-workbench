@@ -1534,9 +1534,9 @@
         <div class="pa-head">
           <div class="pa-brand">${chip}<strong>芯助</strong><span class="pa-status" role="status"></span></div>
           <div class="pa-actions">
-            <button type="button" data-pa="openCutIn" title="已有项目局部切入 / Cadence 工程库绑定">⚡</button>
-            <button type="button" data-pa="togglePin" aria-pressed="false" title="钉住常驻（切换工作区不自动收起）">📌</button>
-            <button type="button" data-pa="goFlow" title="在 AI 作业全宽画布打开">↗</button>
+            <button type="button" data-pa="openCutIn" aria-label="已有项目局部切入 / Cadence 工程库绑定" title="已有项目局部切入 / Cadence 工程库绑定">⚡</button>
+            <button type="button" data-pa="togglePin" aria-pressed="false" aria-label="钉住常驻（切换工作区不自动收起）" title="钉住常驻（切换工作区不自动收起）">📌</button>
+            <button type="button" data-pa="goFlow" aria-label="在 AI 作业全宽画布打开" title="在 AI 作业全宽画布打开">↗</button>
             <button type="button" data-pa="close" aria-label="收起芯助悬浮窗">✕</button>
           </div>
         </div>
@@ -1556,7 +1556,7 @@
             <button type="button" data-pa="openModelRouting"></button>
           </div>
           <div class="pa-send">
-            <select id="pmicAssistPreset" aria-label="局部专项预设">
+            <select id="pmicAssistPreset" aria-label="局部专项预设" hidden>
               <option value="auto">自动识别专项</option>${presets.slice(0, 3).map(([k, label]) => `<option value="${k}">${label}</option>`).join('')}
             </select>
             <select id="pmicAssistMode" aria-label="发送模式">
@@ -1576,7 +1576,11 @@
     let pinned = load('pin') === '1', currentPage, currentProject, inReview, locked = false, recentOpen = false;
     let pending = null, sending = false, clearing = false, rows = [], messages = [], basis = '', selectionChanged = false;
     let projectVersion = 0;
+    let historyEpoch = 0;
+    let navigating = false, parkedCutInDraft = false;
+    const drafts = new Map();
     const picked = new Map();
+    const current = (pid, version) => !locked && pid === project() && version === projectVersion;
     pin.setAttribute('aria-pressed', String(pinned));
 
     function showPicker(show) {
@@ -1606,7 +1610,9 @@
       if (!pinned && !panel.hidden && !root.contains(event.target) && !$('panel').open) toggle(false);
     }, { capture: true, signal: events.signal });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !event.isComposing && !pinned && !panel.hidden && !$('panel').open) {
+      if (event.key === 'Escape' && !event.isComposing && !pinned && !panel.hidden && !root.inert &&
+          !$('panel')?.open && !document.body.classList.contains('drawer-open') &&
+          !(matchMedia('(max-width: 970px)').matches && document.body.classList.contains('sideOpen'))) {
         event.preventDefault();
         toggle(false);
         fab.focus({ preventScroll: true });
@@ -1655,8 +1661,7 @@
     }
     function projectRuns(s) {
       const all = new Map();
-      const localRuns = scope.value === 'all' && Array.isArray(s.crossProjectRuns) ? [] : s.runs;
-      for (const r of localRuns || []) {
+      for (const r of s.runs || []) {
         const steps = r.steps || [], question = steps.find((v) => v.state === 'asking');
         const active = question || steps.find((v) => v.state === 'running') || steps.at(-1);
         const entry = {
@@ -1669,7 +1674,13 @@
         };
         all.set(keyOf(entry), entry);
       }
-      for (const r of s.crossProjectRuns || []) all.set(keyOf(r), r);
+      for (const r of s.crossProjectRuns || []) {
+        const key = keyOf(r), local = all.get(key);
+        all.set(key, local ? {
+          ...local, ...r, nextStep: r.nextStep || local.nextStep, pendingQuestion: local.pendingQuestion || r.pendingQuestion,
+          activeWorkerName: r.activeWorkerName || local.activeWorkerName, activeModel: r.activeModel || local.activeModel,
+        } : r);
+      }
       for (const [key, r] of all) {
         if (r.hasAsking) {
           if (lastQuestion.has(key) && lastQuestion.get(key) !== r.pendingQuestion && seen.delete(key)) persistSeen();
@@ -1765,8 +1776,9 @@
     }
     function updateRefs(s) {
       if (picker.hidden && !basis && !picked.size) return;
+      const personal = (c) => c.library === 'personal' || /^M\d{3,}$/.test(c.code || '');
       const cards = (s.cards || []).filter((c) => c.state === 'active' && !c.stale && !c.staleReasons?.length &&
-        (c.library === 'personal' || !c.projectId || c.projectId === project()));
+        (personal(c) || !c.projectId || c.projectId === project()));
       const { items = [], sandboxes = [] } = ctx.reviews();
       const drawings = [
         ...items.filter((d) => d.state !== 'approved' || d.isCurrent).map((d) => [ctx.referenceKey(d), d]),
@@ -1785,27 +1797,49 @@
       }
       count(pick.querySelector('.pa-count'), picked.size + Number(!!basis));
       if (picker.hidden) return;
-      const options = cards.map((c) => `<label><input type="checkbox" data-card-id="${h(c.id)}" data-rev="${h(String(c.rev))}"
-        ${picked.has(c.id) ? 'checked' : ''}><span>${c.library === 'personal' ? '本人 · 手动随包 · ' : ''}${h(c.code)} · ${h(c.title)}</span></label>`).join('');
-      const materials = drawings.map(([key, d]) => `<label><input type="checkbox" data-basis="${h(key)}" ${basis === key ? 'checked' : ''}>
+      const options = cards.map((c) => `<label><input type="checkbox" data-card-id="${h(c.id)}" data-rev="${h(String(c.rev))}">
+        <span>${personal(c) ? '本人 · 手动随包 · ' : ''}${h(c.code)} · ${h(c.title)}</span></label>`).join('');
+      const materials = drawings.map(([key, d]) => `<label><input type="checkbox" data-basis="${h(key)}">
         <span>${h(d.id)} · ${h(d.subject || d.title)} r${h(d.rev)}</span></label>`).join('');
       update(picker, options || materials ? `<small>手动随包仅限本次发送，所选依据将提供给绑定模型。</small>${options}
         ${materials ? `<small>图纸或本机沙盒 · 限选一份</small>${materials}` : ''}` : '<small>暂无可选的现行知识、图纸或沙盒稿。</small>');
+      for (const box of picker.querySelectorAll('input'))
+        box.checked = box.dataset.cardId ? picked.has(box.dataset.cardId) : box.dataset.basis === basis;
     }
     picker.onchange = ({ target }) => {
       const { cardId, rev, basis: key } = target.dataset;
       if (cardId) {
         if (target.checked) picked.set(cardId, rev);
         else picked.delete(cardId);
-      } else if (key) basis = target.checked ? key : '';
+      } else if (key) {
+        basis = target.checked ? key : '';
+        for (const box of picker.querySelectorAll('[data-basis]')) if (box !== target) box.checked = false;
+      }
       selectionChanged = false;
-      updateRefs(state());
+      count(pick.querySelector('.pa-count'), picked.size + Number(!!basis));
     };
+    function updateModelPill(s = state()) {
+      const model = find('[data-pa="openModelRouting"]');
+      const advisor = mode.value === 'chat' && s.assistantModel;
+      const local = mode.value === 'note' && '本机草稿 · 不调模型';
+      preset.hidden = mode.value !== 'dispatch';
+      model.title = local || (advisor ? '顾问对话路由：' + advisor : s.model || '设置模型路由');
+      setText(model, local || advisor || s.model || '配置模型');
+    }
+    mode.onchange = () => updateModelPill();
     function sync(s, { page = currentPage, projectId = project(), viewing = inReview } = {}) {
       if (locked) return;
-      if (!pinned && (page !== currentPage || viewing !== inReview || projectId !== currentProject)) toggle(false);
+      if (!pinned && !navigating && (page !== currentPage || viewing !== inReview || projectId !== currentProject)) toggle(false);
       if (currentProject !== projectId) {
+        drafts.set(currentProject || '_global', { text: input.value, mode: mode.value, preset: preset.value });
+        const draft = drafts.get(projectId || '_global') || { text: '', mode: 'chat', preset: 'auto' };
+        drafts.delete(projectId || '_global');
+        input.value = draft.text;
+        mode.value = draft.mode;
+        preset.value = draft.preset;
         projectVersion++;
+        pending = null;
+        sending = clearing = $('pmicAssistSend').disabled = pick.disabled = false;
         resetRefs();
         scope.value = !projectId || load('scope') === 'all' ? 'all' : 'current';
         scope.options[0].disabled = !projectId;
@@ -1822,9 +1856,7 @@
       const env = s.projectCadence, path = [env?.lib, env?.cell].filter(Boolean).join('/');
       setText(binding, path ? `🔌 ${path}` : '⚡ 绑定工程库');
       binding.title = path || '绑定 Cadence 工程库';
-      const model = find('[data-pa="openModelRouting"]');
-      model.title = s.model || '设置模型路由';
-      setText(model, s.model || '配置模型');
+      updateModelPill(s);
     }
 
     function specialist(text, selected) {
@@ -1844,20 +1876,20 @@
     }
     async function capture(text, reply) {
       writable();
-      const pid = project();
+      const pid = project(), version = projectVersion;
       await api({
-        action: 'capture', projectId: pid, requestId: uid(), library: 'project', kind: reply ? 'lesson' : 'note',
-        state: 'draft', origin: 'human', shared: false, body: text,
+        action: 'capture', projectId: pid, requestId: reply ? (reply._saveRid ||= uid()) : uid(),
+        library: 'project', kind: reply ? 'lesson' : 'note',
+        state: 'draft', origin: reply?.source === 'ai' ? 'worker' : 'human', shared: false, body: text,
         title: reply ? reply.cardTitle || '芯助局部工程分析摘录' : '',
         scope: reply ? '仅限本项目当前模块与对话所述工况，待工程师核实' : '',
         source: reply ? '芯助随身对话整理（待工程师核实）' : '芯助随手记',
         tags: reply ? ['局部优化'] : ctx.reusableTags(['随手记']), refs: [],
         reason: reply ? '从芯助对话摘录为待核草稿' : '芯助随手记',
       });
-      if (pid === project() && !locked) {
-        await ctx.refresh(pid, true, true);
-        toast(reply ? '已存为本项目待核经验卡草稿' : '已记入本项目待核随手记');
-      }
+      if (!current(pid, version)) return;
+      await ctx.refresh(pid, true, true);
+      if (current(pid, version)) toast(reply ? '已存为本项目待核经验卡草稿' : '已记入本项目待核随手记');
     }
     async function dispatch(message, include, drawing) {
       const version = projectVersion;
@@ -1873,15 +1905,17 @@
       if (projectVersion !== version || project() !== spec.projectId || locked || selectionChanged)
         throw Error('项目或依据已更新，请核对后再派发。');
       writable();
-      if (preview.blockers?.length || preview.enabled === false || !preview.previewDigest || preview.requiredBudget > spec.budget)
+      const digest = preview.previewDigest || preview.digest;
+      if (preview.blockers?.length || preview.enabled === false || !digest || preview.requiredBudget > spec.budget)
         throw Error(preview.blockers?.join('；') || '请在 AI 作业中核对模型与工作包预算后再派发。');
-      await api({ action: 'dispatch', spec, previewDigest: preview.previewDigest, requestId: uid() });
+      await api({ action: 'dispatch', spec, previewDigest: digest, requestId: uid() });
     }
     async function send() {
       if (locked || sending || clearing) return;
       const original = input.value, message = original.trim(), pid = project(), action = mode.value;
+      const version = projectVersion, epoch = historyEpoch;
       if (!message) return input.focus();
-      if (action === 'dispatch' && !pid) return openCutInModal({ initialNote: message });
+      if (action === 'dispatch' && !pid) return openCutInModal({ initialNote: original });
       if (action !== 'chat') writable();
       if (action === 'chat' && picked.size > 24) {
         showPicker(true);
@@ -1903,32 +1937,50 @@
           pending = { pid, message, before: messages.length };
           selectTab('chat');
           const res = await api({ action: 'askAssistant', projectId: pid, message, scope: scope.value, includeCardIds, basis: drawing });
-          if (pid === project() && !locked) {
+          if (current(pid, version) && Array.isArray(res.history)) {
             pending = null;
+            historyEpoch++;
+            state().assistantHistory = res.history;
             renderChat(res.history);
           }
         }
-        if (locked || project() !== pid) return;
+        if (!current(pid, version)) return;
         if (input.value === original) input.value = '';
         resetRefs();
         if (action === 'dispatch') selectTab('progress');
         if (action !== 'note') await ctx.refresh(pid, true, true);
-        if (!locked && pid === project() && action === 'dispatch') toast('已派发局部专项分析任务，后台执行中');
+        if (current(pid, version) && action === 'dispatch') toast('已派发局部专项分析任务，后台执行中');
       } finally {
-        pending = null;
-        sending = button.disabled = pick.disabled = false;
-        if (!locked) renderChat(state().assistantHistory);
+        if (current(pid, version)) {
+          pending = null;
+          sending = button.disabled = pick.disabled = false;
+          renderChat(epoch === historyEpoch ? state().assistantHistory : messages);
+        }
       }
     }
     async function goProject(pid) {
       if (!pid || pid === project()) return true;
       return await ctx.switchProject(pid) !== false && pid === project() && !locked;
     }
-    async function openReference(ref) {
-      if (!ref || !(await goProject(ref.projectId))) return;
-      if (!pinned) toggle(false);
-      if (ref.kind === 'run') return ctx.openRunInFlow(ref.id, project());
-      if (ref.kind === 'card') return ctx.openCard(ref.id);
+    async function navigate(pid, open, r) {
+      if (navigating || locked) return;
+      navigating = true;
+      try {
+        if (!(await goProject(pid))) return;
+        const version = projectVersion;
+        if (await open() === false || !current(pid, version)) return;
+        if (r) markRead([r]);
+        if (!pinned) toggle(false);
+      } finally { navigating = false; }
+    }
+    function openReference(ref) {
+      if (!ref) return;
+      const pid = ref.projectId || project();
+      if (ref.kind === 'run') {
+        const r = projectRuns(state()).find((item) => item.projectId === pid && item.runId === ref.id);
+        return navigate(pid, () => ctx.openRunInFlow(ref.id, pid), r);
+      }
+      if (ref.kind === 'card') return navigate(pid, () => ctx.openCard(ref.id));
     }
     async function handleButton(b) {
       const { pa, paTab, row, ref, prompt } = b.dataset;
@@ -1941,19 +1993,13 @@
           pinned = !pinned;
           save('pin', pinned ? '1' : '0');
           return pin.setAttribute('aria-pressed', String(pinned));
-        case 'goFlow':
-          if (!pinned) toggle(false);
-          return ctx.nav('flow');
+        case 'goFlow': return navigate(project(), () => ctx.nav('flow'));
         case 'markAllRead': return markRead(rows);
-        case 'openRun':
-          markRead([r]);
-          if (!(await goProject(r.projectId))) return;
-          if (!pinned) toggle(false);
-          return ctx.openRunInFlow(r.runId, r.projectId);
+        case 'openRun': return navigate(r.projectId, () => ctx.openRunInFlow(r.runId, r.projectId), r);
         case 'continue':
           if (!(await goProject(r.projectId))) return;
           writable();
-          return ctx.startFlow(specialist(`接续「${r.milestoneTitle || r.task || '专项分析'}」继续局部优化。\n${r.nextStep || r.conclusionBrief || ''}`.slice(0, 4000), 'auto'));
+          return ctx.startFlow(specialist(`接续「${r.milestoneTitle || r.task || '专项分析'}」继续局部优化。\n${r.nextStep || r.conclusionBrief || ''}`.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, ''), 'auto'));
         case 'prompt':
           if (sending || input.value.trim()) return input.focus();
           input.value = prompts[prompt];
@@ -1962,21 +2008,23 @@
         case 'reference': return openReference(reply?.refs?.[ref]);
         case 'clearAssistant': {
           if (sending || clearing) return;
-          const pid = project();
+          const pid = project(), version = projectVersion;
           clearing = true;
           try {
             await api({ action: 'clearAssistant', projectId: pid });
-            if (pid === project() && !locked) {
+            if (current(pid, version)) {
+              historyEpoch++;
+              state().assistantHistory = [];
               renderChat([]);
               await ctx.refresh(pid, true, true);
             }
-          } finally { clearing = false; }
+          } finally { if (current(pid, version)) clearing = false; }
           return;
         }
         case 'saveReplyCard': return capture(reply.text, reply);
         case 'promoteReplyTask':
           writable();
-          return ctx.startFlow(specialist(reply.text.slice(0, 4000), reply.suggestedPreset || 'circuit'));
+          return ctx.startFlow(specialist(reply.text.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, ''), reply.suggestedPreset || 'circuit'));
         case 'pickRefs': return showPicker(picker.hidden);
         case 'openModelRouting': return ctx.openModelRouting();
         case 'send': return send();
@@ -1985,9 +2033,10 @@
     panel.onclick = async (event) => {
       const b = event.target.closest('button');
       if (!b || locked || b.dataset.busy) return;
-      b.dataset.busy = '1';
+      const version = projectVersion;
+      if (b.dataset.pa !== 'send') b.dataset.busy = '1';
       try { await handleButton(b); }
-      catch (e) { if (!locked) tell(e.message); }
+      catch (e) { if (!locked && version === projectVersion) tell(e.message); }
       finally { delete b.dataset.busy; }
     };
     input.onkeydown = (event) => {
@@ -2040,6 +2089,7 @@
         const res = await api({ action: 'saveCadenceEnv', ...values() });
         if (locked || !ctx.boundToProject(form)) return;
         dialog.removeEventListener('close', restore);
+        parkedCutInDraft = false;
         close();
         if (back) openCutInModal({ ...back, environment: res.cadenceEnv });
         await ctx.refresh(project(), true, true);
@@ -2048,8 +2098,10 @@
       function restore() {
         if (dialog.open && form.isConnected) return; // An earlier dialog's queued close event.
         dialog.removeEventListener('close', restore);
+        parkedCutInDraft = false;
         if (!locked && !dialog.open && ctx.boundToProject(form)) openCutInModal(back);
       }
+      parkedCutInDraft = !!back?.unsaved;
       if (back) dialog.addEventListener('close', restore);
       const fields = form.elements, status = form.querySelector('.pa-check');
       fields.mode.value = env.mode || 'ssh';
@@ -2064,25 +2116,30 @@
       changeMode();
       checkStatus(status, env.lastCheck);
       fields.mode.onchange = changeMode;
-      form.oninput = () => checkStatus(status, null);
       const test = $('testCadenceEnv');
+      let testEpoch = 0;
+      form.oninput = () => {
+        testEpoch++;
+        test.disabled = false;
+        checkStatus(status, null);
+      };
       test.onclick = async (event) => {
         event.stopPropagation();
-        const config = values();
+        const config = values(), epoch = ++testEpoch;
+        const active = () => epoch === testEpoch && !locked && dialog.open && ctx.boundToProject(form);
         test.disabled = true;
         status.dataset.tone = '';
         status.textContent = '正在测试连接与工具链…';
         try {
           const result = await api({ action: 'testCadenceEnv', ...config });
-          if (ctx.boundToProject(form) && JSON.stringify(config) === JSON.stringify(values())) checkStatus(status, result);
+          if (active()) checkStatus(status, result);
         } catch (e) {
-          if (ctx.boundToProject(form) && JSON.stringify(config) === JSON.stringify(values()))
-            checkStatus(status, { ok: false, summary: e.message });
-        } finally { test.disabled = false; }
+          if (active()) checkStatus(status, { ok: false, summary: e.message });
+        } finally { if (active()) test.disabled = false; }
       };
     }
 
-    function openCutInModal({ existingProject = false, initialNote = '', draft, environment } = {}) {
+    function openCutInModal({ existingProject = false, initialNote = '', draft, environment, unsaved = false } = {}) {
       if (locked) return;
       const pid = project(), binding = existingProject && state().projectCadence;
       const env = environment || state().cadenceEnv, data = draft || binding || {};
@@ -2107,10 +2164,12 @@
           <div class="pa-presets">${presets.map(([k, title, hint]) => `<label>
             <input type="radio" name="preset" value="${k}" ${(data.preset || 'circuit') === k ? 'checked' : ''}>
             <span><strong>${title}</strong><small>${hint}</small></span></label>`).join('')}</div>
-          <div class="pa-row">${field('note', '本次优化关注点 / 工况备注', initialNote || data.note, '例如 5V→1.2V/3A，优化高侧驱动死区与 SW 负压振铃', 2000)}
+          <div class="pa-row"><label>本次优化关注点 / 工况备注
+            <textarea name="note" rows="2" maxlength="2000" placeholder="例如 5V→1.2V/3A，优化高侧驱动死区与 SW 负压振铃">${h(draft?.note ?? (initialNote || data.note || ''))}</textarea></label>
             ${field('name', '项目名称', data.name, '留空则按 库名_单元名_专项 自动命名', 80)}</div>
         </section></div>`;
       const form = modal('⚡ 已有项目局部切入', body, '⚡ 一键切入并前往专项派工', submit, true);
+      if (unsaved || environment || initialNote) form.dataset.unsaved = '1';
       const fields = form.elements, choices = $('paLibraryChoices'), status = $('paScanStatus'), scan = $('scanCadenceProject');
       const onlyBind = document.createElement('button');
       onlyBind.type = 'submit';
@@ -2120,6 +2179,10 @@
       $('confirmAction').before(onlyBind);
       const requestId = uid();
       let cdsLibPath = environment ? '' : data.cdsLibPath || '', libraries = [], scanEpoch = 0;
+      let libEdited = !!draft?.libEdited, cellEdited = !!draft?.cellEdited, scanEnvGen = null;
+      if (cdsLibPath) scanEnvGen = draft?.envGeneration ?? null;
+      fields.lib.oninput = () => { libEdited = true; };
+      fields.cell.oninput = () => { cellEdited = true; };
       const isBinding = () => fields.target?.value === 'current';
       function switchTarget() {
         fields.name.closest('label').hidden = isBinding();
@@ -2128,17 +2191,24 @@
       switchTarget();
       function values() {
         return { workspacePath: fields.workspacePath.value.trim(), cdsLibPath, lib: fields.lib.value.trim(),
+          ...(cdsLibPath && scanEnvGen != null ? { envGeneration: scanEnvGen } : {}),
           cell: fields.cell.value.trim(), note: fields.note.value.trim(), preset: fields.preset.value };
       }
-      form.cutIn = () => ({ existingProject: isBinding(), draft: { ...values(), name: fields.name.value } });
+      form.cutIn = () => ({
+        existingProject: isBinding(), initialNote, unsaved: !!form.dataset.unsaved,
+        draft: { ...values(), name: fields.name.value, note: fields.note.value, libEdited, cellEdited },
+      });
       function selectCell() {
         fields.cell.value = fields.cellSelect.value;
       }
-      function selectLib() {
+      function populateCells() {
         const library = libraries[fields.libSelect.selectedIndex];
-        fields.lib.value = library?.name || '';
         fields.cellSelect.replaceChildren(...(library?.cells || []).map((c) =>
           new Option(c.name + (c.views?.length ? ` · ${c.views.join(', ')}` : ''), c.name)));
+      }
+      function selectLib() {
+        fields.lib.value = fields.libSelect.value;
+        populateCells();
         selectCell();
       }
       fields.libSelect.onchange = selectLib;
@@ -2147,6 +2217,7 @@
         scanEpoch++;
         choices.hidden = status.hidden = true;
         cdsLibPath = '';
+        scanEnvGen = null;
         scan.disabled = false;
       };
       scan.onclick = async (event) => {
@@ -2163,12 +2234,20 @@
           if (!current()) return;
           libraries = res.libraries || [];
           cdsLibPath = res.cdsLibPath || '';
+          scanEnvGen = res.envGeneration ?? null;
+          form.dataset.unsaved = '1';
           status.dataset.tone = libraries.length ? 'good' : 'warn';
           status.textContent = res.summary || (libraries.length ? `已读取 ${libraries.length} 个设计库` : '未找到设计库，可手动填写。');
           if (libraries.length) {
             choices.hidden = false;
             fields.libSelect.replaceChildren(...libraries.map((lib) => new Option(lib.name, lib.name)));
-            selectLib();
+            const priorLib = fields.lib.value.trim(), priorCell = fields.cell.value.trim();
+            if (!libEdited && !cellEdited && !priorLib && !priorCell) selectLib();
+            else {
+              fields.libSelect.value = priorLib;
+              populateCells();
+              fields.cellSelect.value = priorCell;
+            }
           }
         } catch (e) {
           if (current()) {
@@ -2193,6 +2272,10 @@
         if (locked || !ctx.boundToProject(form)) return;
         const targetId = existing ? pid : result.projectId;
         if (!targetId) throw Error('未收到项目编号，请刷新项目列表核对。');
+        if (initialNote && input.value === initialNote) {
+          input.value = '';
+          drafts.delete(pid || '_global');
+        }
         close();
         await ctx.refresh(targetId, true);
         if (locked || project() !== targetId) return;
@@ -2208,12 +2291,17 @@
       input.value = '';
       pending = null;
       rows = messages = [];
+      parkedCutInDraft = false;
+      drafts.clear();
       picked.clear();
       lastQuestion.clear();
       basis = '';
       root.replaceChildren();
       root.remove();
     }
-    return { sync, toggle, lock, openCutInModal, openCadenceEnvModal, environmentCard, hasDraft: () => !!input.value.trim() };
+    function hasDraft() {
+      return parkedCutInDraft || !!input.value.trim() || [...drafts.values()].some((draft) => draft.text.trim());
+    }
+    return { sync, toggle, lock, openCutInModal, openCadenceEnvModal, environmentCard, hasDraft };
   };
 })();

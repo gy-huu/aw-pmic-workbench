@@ -19,6 +19,15 @@ description: "为 AW PMIC辅助工作台 V1.0 准备可追溯审阅材料、核�
 
 在主控台左栏按「芯片模块覆盖地图」定位模块，沿「已完成研发脉络」查回原作业和证据。右栏先核对「待你处理」统一待办收件箱，再查看「建议下一步推进」接力卡片。向工程师说明所引用的版次、未验证项和接续建议，等待派工确认。
 
+### 接续局部项目或芯助答复
+
+- 「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+- 按 `Alt+A` 打开左下角「芯助」，在「进度」查看跨项目未读收件箱。「对话」查询进度或现行规格时即时返回 `source="local"`，不调用模型。工程咨询走 `assistantModel`，预算 95 秒。「直派局部专项」启动后台 `analysis` 作业。「记入随手记草稿」仅保存待核笔记。
+- 「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。不得沿用上一轮选择，也不能据助手的答复直接启用卡片。
+- 环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
+
+仅 PMIC 版提供这些接口。`GET /api/core?read=state` 返回环境 `cadenceEnv`、当前项目绑定 `projectCadence`、对话记录 `assistantHistory`、咨询模型标签 `assistantModel` 和跨项目作业摘要 `crossProjectRuns`。`POST /api/core` 支持保存环境 `saveCadenceEnv`、测试连接 `testCadenceEnv`、只读扫描 `scanCadenceProject`、新建局部项目 `quickCutInProject`、绑定现有项目 `bindProjectCadence`、问答 `askAssistant` 和清空本项目对话 `clearAssistant`。扫描回执带有 `envGeneration` 时，绑定前须核实环境未变，随请求原样传回。
+
 ### 页级批量分类与查重验核
 
 「知识库」以全宽双列平面折叠知识卡显示项目经验和本人知识。展开卡头核对编号、版次和适用范围。「目标与规格」或「知识库」当前分区的 `batchAnalyzeKnowledge` 每次只读验核 1 至 24 张待核或需复查卡。本人知识查重 100% 本机离线，不调用模型，内容不外发。

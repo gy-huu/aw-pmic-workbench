@@ -60,19 +60,17 @@ internal sealed class AiSkillInstallerGui : Form
         if (!File.Exists(marker) || new FileInfo(marker).Length != signature.Length ||
             Encoding.UTF8.GetString(File.ReadAllBytes(marker)) != signature)
             throw new InvalidDataException("PMIC_ONLY 标记缺失或无效，请修复安装。");
-        if (hasRuntime && !bundled)
+        if (!bundled)
             throw new InvalidDataException(@"缺少 runtime\pythonw.exe，请修复安装。");
 
         // Require the entire installer payload even if a manifest line was removed.
         var required = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "runtime/pythonw.exe", "runtime/python312.dll", "runtime/python312._pth", "runtime/python312.zip",
             "PMIC_ONLY", "安装AI技能.py", "ai-skills/pmic-workbench/SKILL.md",
             "ai-skills/pmic-workbench/references/data_contracts.md", "EDA导出工具/README.md",
             "EDA导出工具/virtuoso_export.il", "EDA导出工具/virtuoso_to_aw.py", "EDA导出工具/spectre_to_aw_csv.py",
             "EDA导出工具/模板/原理图与版图标准模板.geometry.json", "EDA导出工具/模板/仿真波形标准模板.csv"
         };
-        if (bundled)
-            required.UnionWith(new[] { "runtime/pythonw.exe", "runtime/python312.dll",
-                                       "runtime/python312._pth", "runtime/python312.zip" });
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "SHA256SUMS.txt" };
         using (var sha = SHA256.Create())
         {
@@ -349,10 +347,12 @@ internal sealed class AiSkillInstallerGui : Form
             {
                 try { await Task.Run(() => RunInstaller(action + location, directory ?? Root)); }
                 catch (Exception ex) { error = ex.Message; }
+                if (IsDisposed) return;
             }
             // A failed write can still have useful per-client diagnostics. Switch the
             // removal target and the visible rows together only after detection succeeds.
             Target[] targets = await Task.Run(() => RunInstaller("--detect" + location, directory ?? Root));
+            if (IsDisposed) return;
             workspace = directory;
             table.Items.Clear();
             foreach (Target target in targets) AddTarget(target);
@@ -368,11 +368,14 @@ internal sealed class AiSkillInstallerGui : Form
         }
         finally
         {
-            UseWaitCursor = false;
-            foreach (Control control in Controls) if (control is Button) control.Enabled = true;
-            busy = false;
+            if (!IsDisposed)
+            {
+                UseWaitCursor = false;
+                foreach (Control control in Controls) if (control is Button) control.Enabled = true;
+                busy = false;
+            }
         }
-        if (error != null)
+        if (!IsDisposed && error != null)
         {
             feedback.Text = "操作未完成，点击对应行可查看详情。";
             MessageBox.Show(this, error, "AI 技能管理", MessageBoxButtons.OK, MessageBoxIcon.Warning);

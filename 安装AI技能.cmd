@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 set "ERRORLEVEL="
+set "VIRTUAL_ENV="
 set "_aw_interactive="
 if "%~1"=="" set "_aw_interactive=1"
 for %%D in (".") do set "_aw_from=%%~fsD"
@@ -76,7 +77,7 @@ goto ancestor
 
 :version
 rem A distinct positive probe code prevents an empty successful launcher from passing.
-"%_aw_dir%\%_aw_name%" %_aw_opt% -I -S -B -X utf8 -c "import os,sys; norm=lambda p:os.path.normcase(os.path.realpath(p)); exe=norm(sys.executable); sys.exit(73 if sys.version_info >= (3,9) and os.path.isfile(exe) and '\\windowsapps' not in exe and not exe.startswith(os.path.join(norm(os.environ['_aw_root']),'')) else 1)" <nul >nul 2>&1
+"%_aw_dir%\%_aw_name%" %_aw_opt% -I -S -B -X utf8 -c "import os,sys; norm=lambda p:os.path.normcase(os.path.realpath(p)); exe=norm(sys.executable); root=norm(os.environ['_aw_root']); origin=norm(os.environ['_aw_from']); sys.exit(73 if sys.version_info >= (3,9) and os.path.isfile(exe) and '\\windowsapps' not in exe and not exe.startswith(os.path.join(root,'')) and (origin==root or os.path.dirname(exe)!=origin) else 1)" <nul >nul 2>&1
 if "%ERRORLEVEL%"=="73" set "_aw_python=%_aw_dir%\%_aw_name%"
 exit /b 0
 

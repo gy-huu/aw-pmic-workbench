@@ -529,6 +529,9 @@ class _Picker:
                 _need(
                     target.get("state") == "active", name + " 的依据 " + _name(target) + " 尚未生效或已撤回"
                 )
+                if (card.get("kind") != "question" and card.get("state") != "draft"
+                        and target.get("kind") == "question"):
+                    raise _Issue(name + " 依赖未决问题 " + _name(target) + "，请先确认结论或移除该引用")
                 forward[key].append(dep)
                 why = ("关联反例 " if target.get("kind") == "counterexample" else "同版依据 ") + name
                 queue.append((dep, why, False))

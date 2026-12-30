@@ -46,6 +46,16 @@
 - 在「历史作业」找依据已更新的 `stale` 作业，在「待拍板」找 `review` 作业。工程师展开有交付的最后一步，从底部操作栏选「先存入项目架构（标为待按新版复查）」或「存入项目架构（保留待验证风险）」。`publishRunArchitecture` 按整轮 `runId` 收录。待验证稿（`needs_verify`）须按新依据逐项复查，有待决定事项时还须核对 `needs_decision`。
 - 人工修订用 `saveArchitecture`，`baseRev` 取所编辑的架构 V 版整数，保留原目标版次、引用与未决风险。遇到并发冲突先重读并比对版本，禁止把旧交付标为已核实。
 
+### 1.4　从已有项目或芯助接续
+
+「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。核对库、单元、视图、测试平台与版本后再准备材料。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+
+按 `Alt+A` 打开左下角「芯助」，在「进度」查看跨项目未读收件箱。「对话」查询进度或现行规格时即时返回 `source="local"`，不调用模型。工程咨询走 `assistantModel`，预算 95 秒。「直派局部专项」启动后台 `analysis` 作业。「记入随手记草稿」仅保存待核笔记。「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。核对项目 ID、原回复和引用版次。答复只能作待核线索。
+
+仅 PMIC 版提供这些接口。`GET /api/core?read=state` 返回环境 `cadenceEnv`、当前项目绑定 `projectCadence`、对话记录 `assistantHistory`、咨询模型标签 `assistantModel` 和跨项目作业摘要 `crossProjectRuns`。`POST /api/core` 支持保存环境 `saveCadenceEnv`、测试连接 `testCadenceEnv`、只读扫描 `scanCadenceProject`、新建局部项目 `quickCutInProject`、绑定现有项目 `bindProjectCadence`、问答 `askAssistant` 和清空本项目对话 `clearAssistant`。
+
+扫描结果含 `envGeneration` 时，新建或绑定应原样提交该值。环境变更后先重扫，避免把旧主机的库或单元绑定到新环境。环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
+
 ## 2　工具发现与交付路线
 
 **Windows 桌面应用**　发行版按构建标签 `<tag>` 命名。运行 `AW-PMIC-Workbench-1.0-Setup-<tag>.exe` 安装，或完整解压 `AW-PMIC-Workbench-1.0-Portable-<tag>.zip` 后双击 `PMIC辅助工作台.exe`。两版均自带 `runtime\python.exe`，无需另装 Python，包内没有 `.cmd` 启动脚本。`生成PMIC包.py` 只生成脚本试用包，运行它需要自备 Python。

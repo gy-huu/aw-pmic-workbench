@@ -213,6 +213,15 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <tr><td>知识库</td><td>整理项目经验，查找本人知识，回放封存项目的架构与拓扑。</td></tr>
 <tr><td>团队协同</td><td>个人项目默认隐藏这个侧栏项。从顶栏「个人项目 · 邀请同事」启用内网协同后，侧栏动态显示第七个工作区。</td></tr>
 </tbody></table></div>
+<h3>⚡ 已有项目局部切入</h3>
+<p>已有 Buck 工程只想复查驱动级时，在主控台选「⚡ 已有项目局部切入」，无需从整机规格书开始。</p>
+<ol>
+<li>选择本地工程根目录或 SSH 主机。SSH 采用 <code>BatchMode=yes</code>，兼容 <code>bash</code> 和 <code>tcsh</code>，密码不落盘。先测试连接，再保存环境。</li>
+<li>只读扫描 <code>cds.lib</code> 或 <code>lib.defs</code>，选定库和单元，核对视图与保存版本。连接检查通过只说明环境可用。要核实器件尺寸或开关尖峰，仍需按<a href="#ch05">第 05 章</a>另行导出 OA 几何或仿真波形。</li>
+<li>新建局部项目或绑定到当前项目。预设包括电路 <code>circuit</code>、版图 <code>layout</code>、波形 <code>waveform</code> 和仅建项目 <code>shell_only</code>。专项派工使用 <code>deliveryTarget="analysis"</code>，仅建项目时不派工。</li>
+</ol>
+<p>环境、绑定和对话仅存本机 <code>%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\</code>，不经内网同步。<code>archiveAndDeleteProject</code> 会清理该项目的绑定和对话记录。</p>
+
 <h3>关闭窗口、重新打开与退出</h3>
 <p>关闭窗口后，服务默认静默常驻 Windows 右下角系统托盘。双击托盘图标或桌面图标即可重新打开工作台。空闲 CPU 占用 0% 和双击秒开是设计目标，实际表现取决于本机负载。</p>
 <p>右键单击托盘图标，选择「开机自动后台静默运行」即可开启或关闭自启动。要停止服务，请等当前任务完成，再选择「彻底退出后台服务」。修复安装会保留原来的自启动选择。重新打开窗口时若提示后台服务正忙，请稍后重试，已有任务仍会继续运行。</p>
@@ -313,6 +322,16 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <section id="ch06" aria-labelledby="h06">
 <h2 id="h06"><span>06</span>AI 作业 · 从派工到复算与拍板</h2>
 <p>原“技术与研发”和“记录”已并入「AI 作业」。左侧作业列表可新建作业，也可按「进行中」「待拍板」「历史作业」查找。右侧全宽主画布显示所选作业的工作包、步骤和交付。</p>
+<h3>从左下角「芯助」查进度或发起专项</h3>
+<p>按 <code>Alt+A</code> 打开「芯助」。「进度」是跨项目未读收件箱，可只看当前项目，也可切换到全部项目。发送前确认当前项目和所选模式。</p>
+<ul>
+<li><strong>「对话」</strong>　现行硬边界有哪些？本机即时查询，<code>source="local"</code>，不调用模型。工程咨询如“怎样区分振铃和采样误差？”使用 <code>assistantModel</code>，预算 95 秒。</li>
+<li><strong>「直派局部专项」</strong>　对照两版 SW 走线和过孔。在后台发起 <code>analysis</code> 作业，到「AI 作业」跟进交付。</li>
+<li><strong>「记入随手记草稿」</strong>　下次复测补齐负载阶跃条件。将输入保存为待核随手记，不启动模型。</li>
+</ul>
+<p>「＋ 存为待核经验卡」只生成 <code>origin="worker"</code> 的项目 <code>draft</code>。本人知识 <code>M###</code> 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。如需采用答复，请先核对工况、单位和原始记录。</p>
+<details><summary>查看 PMIC 专用接口</summary><p>仅 PMIC 版提供这些接口。<code>GET /api/core?read=state</code> 返回环境 <code>cadenceEnv</code>、当前项目绑定 <code>projectCadence</code>、对话记录 <code>assistantHistory</code>、咨询模型标签 <code>assistantModel</code> 和跨项目作业摘要 <code>crossProjectRuns</code>。<code>POST /api/core</code> 支持保存环境 <code>saveCadenceEnv</code>、测试连接 <code>testCadenceEnv</code>、只读扫描 <code>scanCadenceProject</code>、新建局部项目 <code>quickCutInProject</code>、绑定现有项目 <code>bindProjectCadence</code>、问答 <code>askAssistant</code> 和清空本项目对话 <code>clearAssistant</code>。</p></details>
+
 <h3>四级路由</h3>
 <p>打开「设置 · 主题与模型路由」。选择本机 Codex CLI 或 Gemini，按<strong>岗位 &gt; 部门 &gt; 中心 &gt; 全局</strong>解析。Gemini 密钥只在专用输入框填写，Windows 使用当前用户 DPAPI 保险箱加密，核对密钥来源及额度。配置变更用于新派工，已入队或重试沿用派工时的配置。禁止把密钥粘进提示、卡片、文件名和截图。</p>
 <h3>选择产出归宿 <code>deliveryTarget</code></h3>

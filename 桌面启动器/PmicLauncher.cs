@@ -56,52 +56,64 @@ internal static class PmicLauncher
     private static extern int LCMapStringEx(string locale, uint flags, string src, int length,
         StringBuilder dst, int capacity, IntPtr version, IntPtr reserved, IntPtr sort);
 
-    private static bool ValidRuntime(string manifest)
+    private static bool ValidRuntime(string manifest, string[] appEntries)
     {
         uint type;
         if (!File.Exists(manifest) || !GetBinaryType(Python, out type) || type != 6) return false; // SCS_64BIT_BINARY
         var required = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "runtime/pythonw.exe", "runtime/python.exe", "runtime/python312.dll", "runtime/python312._pth", "runtime/python312.zip"
         };
+        // Normal startup checks the runtime. Offline diagnosis also checks every
+        // declared file and requires the app entry points to appear in the manifest.
+        bool diagnose = appEntries != null;
+        if (diagnose)
+        {
+            required.Add("PMIC_ONLY");
+            required.Add("launch.py");
+            foreach (string entry in appEntries) required.Add("员工工作台/" + entry);
+        }
         const string bundledSqlite = "runtime/DLLs/_sqlite3.pyd", flatSqlite = "runtime/_sqlite3.pyd";
         var verified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var sha = SHA256.Create())
         {
-            foreach (string line in File.ReadLines(manifest))
+            foreach (string line in File.ReadLines(manifest, new UTF8Encoding(false, true)))
             {
-                if (line.Length <= 66 || line[64] != ' ' || line[65] != ' ') continue;
+                if (line.Length <= 66 || line[64] != ' ' || line[65] != ' ') return false;
                 string name = line.Substring(66);
                 // Honor the layout declared by this package, including flat
                 // embedded distributions and builds using Python's DLLs folder.
                 if (String.Equals(name, bundledSqlite, StringComparison.OrdinalIgnoreCase) ||
                     String.Equals(name, flatSqlite, StringComparison.OrdinalIgnoreCase)) required.Add(name);
-                if (!required.Contains(name)) continue;
+                if (!diagnose && !required.Contains(name)) continue;
+                if (diagnose)
+                {
+                    foreach (string part in name.Split('/'))
+                        if (part.Length == 0 || part.EndsWith(".") || part.EndsWith(" ") ||
+                            part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                            Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", RegexOptions.IgnoreCase))
+                            throw new InvalidDataException("SHA256SUMS.txt 路径无效，请修复安装。");
+                }
                 string path = Path.Combine(Root, name);
-                if (!verified.Add(name) || !File.Exists(path)) return false;
+                if (!verified.Add(name) || !File.Exists(path))
+                    throw new InvalidDataException("清单路径重复或文件缺失，请修复安装 " + name.Replace('/', '\\'));
                 using (var stream = File.OpenRead(path))
                 {
                     string digest = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
-                    if (!line.StartsWith(digest, StringComparison.OrdinalIgnoreCase)) return false;
+                    if (!line.StartsWith(digest, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("文件摘要不匹配，请修复安装 " + name.Replace('/', '\\'));
                 }
             }
         }
-        return verified.Count == required.Count && (verified.Contains(bundledSqlite) || verified.Contains(flatSqlite));
+        foreach (string name in required)
+            if (!verified.Contains(name))
+                throw new InvalidDataException("SHA256SUMS.txt 清单缺项，请修复安装 " + name.Replace('/', '\\'));
+        return verified.Contains(bundledSqlite) || verified.Contains(flatSqlite);
     }
 
-    private static void CheckFiles()
+    private static void CheckFiles(bool diagnose = false)
     {
-        string manifest = Path.Combine(Root, "SHA256SUMS.txt");
-        if (Directory.Exists(Path.Combine(Root, "runtime")) || File.Exists(manifest))
-        {
-            if (!ValidRuntime(manifest)) throw new InvalidDataException(RepairRuntime);
-        }
-        else
-            Python = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                  @"Programs\Python\Python312\pythonw.exe");
-        foreach (string path in new[] { Python, Script, Path.Combine(Root, "PMIC_ONLY") })
-            if (!File.Exists(path)) throw new FileNotFoundException("安装不完整，缺少 " + Path.GetFileName(path));
         // Keep in sync with launch.py CORE_ENTRIES (also used without a manifest).
-        foreach (string name in new[] {
+        var entries = new[] {
             "server.py", "desk_access.py", "jobs.py", "runner.py", "model_router.py",
             "team.py", "snapshots.py", "packets.py", "knowledge.py", "calc_verify.py",
             "core_store.py", "core_context.py", "core_capture.py", "core_intake.py", "core_export.py",
@@ -111,7 +123,23 @@ internal static class PmicLauncher
             "core.html", "core.css", "core.js", "core_collab.js", "access.js", "entry.html",
             "teamdesk.css", "design_view.js", "design_view.css", "core_review.js", "core_review.css",
             "core_knowledge.js", "core_knowledge.css"
-        })
+        };
+        string manifest = Path.Combine(Root, "SHA256SUMS.txt");
+        if (Directory.Exists(Path.Combine(Root, "runtime")) || File.Exists(manifest))
+        {
+            if (!ValidRuntime(manifest, diagnose ? entries : null)) throw new InvalidDataException(RepairRuntime);
+        }
+        else
+            Python = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                  @"Programs\Python\Python312\pythonw.exe");
+        string marker = Path.Combine(Root, "PMIC_ONLY");
+        const string signature = "aw.pmic.v1"; // server.py requires exact marker bytes.
+        if (!File.Exists(marker) || new FileInfo(marker).Length != signature.Length ||
+            Encoding.UTF8.GetString(File.ReadAllBytes(marker)) != signature)
+            throw new InvalidDataException("PMIC_ONLY 标记缺失或无效，请修复安装。");
+        foreach (string path in new[] { Python, Script })
+            if (!File.Exists(path)) throw new FileNotFoundException("安装不完整，缺少 " + Path.GetFileName(path));
+        foreach (string name in entries)
             if (!File.Exists(Path.Combine(Office, name)))
                 throw new FileNotFoundException("安装不完整，缺少 员工工作台\\" + name);
     }
@@ -273,7 +301,7 @@ internal static class PmicLauncher
         {
             if (mode == "--diagnose")
             {
-                CheckFiles();
+                CheckFiles(diagnose: true);
                 Console.WriteLine("AW PMIC Desktop ready V1.0");
                 return 0;
             }
@@ -318,7 +346,10 @@ internal static class PmicLauncher
                     if (!acquired)
                     {
                         // The named events are shared by installed and portable copies.
-                        CheckDirectory(Tray.ReadStartingHealth());
+                        var health = Tray.ReadStartingHealth();
+                        CheckDirectory(health);
+                        if ((health == null || String.IsNullOrEmpty(health.AppHash)) && !Held(portOwnerMutex))
+                            throw OtherDirectory();
                         if (mode == "") open.Set();
                         if (mode == "--browser") browser.Set();
                         return 0;
@@ -548,8 +579,18 @@ internal sealed class Tray : ApplicationContext
         confirming = true; // A modal dialog pumps the timer and tray events.
         try
         {
-            var health = ReadHealth(quick: true);
-            if (health == null || !PmicLauncher.ConfirmStop(health) || stopping) return false;
+            ServerHealth health;
+            try { health = ReadHealth(allowUnavailable: true, quick: true); }
+            catch (TimeoutException) { health = null; }
+            if (health == null)
+            {
+                var reply = MessageBox.Show("当前无法读取后台服务状态（可能正在启动或响应超时），此时停止将中断在途任务。\n\n是否仍要强制继续？",
+                    PmicLauncher.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                if (reply != DialogResult.Yes || stopping) return false;
+                force = true;
+                return true;
+            }
+            if (!PmicLauncher.ConfirmStop(health) || stopping) return false;
             force = health.Busy; // Only an explicit Yes authorizes a forced stop.
             return true;
         }
@@ -718,7 +759,7 @@ internal sealed class Tray : ApplicationContext
             if (health != null) return health;
             Thread.Sleep(250);
         }
-        // The tray already owns the events. Queue the open request even during slow recovery.
+        // The caller must verify the directory-specific owner before queuing an open request.
         return null;
     }
 

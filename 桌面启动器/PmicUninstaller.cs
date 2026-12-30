@@ -202,7 +202,9 @@ internal static class PmicPackage
             throw new IOException("此目录不是完整的 PMIC 桌面软件目录，请选择空目录或原安装目录。");
         string[] lines = null;
         RetryIo(delegate {
-            if (File.ReadAllText(marker).Trim() != "aw.pmic.v1")
+            const string signature = "aw.pmic.v1"; // server.py requires exact marker bytes.
+            if (new FileInfo(marker).Length != signature.Length ||
+                Encoding.UTF8.GetString(File.ReadAllBytes(marker)) != signature)
                 throw new InvalidDataException("安装目录标记无效。");
             lines = File.ReadAllLines(manifest, new UTF8Encoding(false, true));
         });
@@ -355,7 +357,24 @@ internal static class PmicPackage
                 foreach (Process process in running)
                 {
                     int remaining = Math.Max(0, 10000 - (int)clock.ElapsedMilliseconds);
-                    if (!process.WaitForExit(remaining)) throw new IOException(message);
+                    try
+                    {
+                        if (!process.WaitForExit(remaining)) throw new IOException(message);
+                    }
+                    catch (System.ComponentModel.Win32Exception)
+                    {
+                        // Querying an elevated tray may succeed without SYNCHRONIZE.
+                        // Keep the original deadline across every process and retry.
+                        try
+                        {
+                            while (!process.HasExited)
+                            {
+                                if (clock.ElapsedMilliseconds >= 10000) throw new IOException(message);
+                                Thread.Sleep(50);
+                            }
+                        }
+                        catch (System.ComponentModel.Win32Exception) { throw new IOException(message); }
+                    }
                 }
             }
             finally { foreach (Process process in running) process.Dispose(); }
@@ -750,6 +769,7 @@ internal sealed class PmicUninstaller : PmicDialog
             {
                 try { if (process.SessionId == session && !process.HasExited) throw new IOException(busy); }
                 catch (InvalidOperationException) { } // Process exited during enumeration.
+                catch (System.ComponentModel.Win32Exception ex) { throw new IOException(busy, ex); }
             }
         }
         finally { foreach (var process in launchers) process.Dispose(); }

@@ -109,6 +109,10 @@ def _desktop_url(url, health):
         sys.path.pop(0)
 
 
+def _edition_marker(path, expected):
+    return path.is_file() and not path.is_symlink() and path.read_bytes() == expected
+
+
 def main():
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
@@ -116,20 +120,39 @@ def main():
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
     parser = argparse.ArgumentParser()
-    pmic_marker = HERE / "PMIC_ONLY"
+    pmic_path = HERE / "PMIC_ONLY"
+    core_path = HERE / "CORE_ONLY"
+    pmic_marker = _edition_marker(pmic_path, b"aw.pmic.v1")
+    core_marker = _edition_marker(core_path, b"aw.core.v1")
     parser.add_argument(
         "mode", nargs="?",
-        default="pmic" if pmic_marker.exists() else ("core" if (HERE / "CORE_ONLY").exists() else "desk"),
+        default="pmic" if pmic_marker else ("core" if core_marker else "desk"),
         choices=("desk", "open", "product", "team", "team-guide", "diagnose", "core", "pmic"),
     )
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--print-entry", action="store_true", help="仅输出已运行工作台的一次性登录地址")
     parser.add_argument("--diagnose", action="store_true", help="只检查核心入口文件，不连接服务或模型")
     opt = parser.parse_args()
+    if (((pmic_path.exists() or pmic_path.is_symlink()) and not pmic_marker)
+            or ((core_path.exists() or core_path.is_symlink()) and not core_marker)
+            or (pmic_marker and core_marker)):
+        if not opt.print_entry:
+            print("发行包版本标识无效，请修复安装。", file=sys.stderr)
+        return 1 if opt.print_entry else 2
     if opt.print_entry and (opt.diagnose or opt.mode not in ("desk", "open", "core", "pmic")):
         return 1
+    if pmic_marker and opt.mode != "pmic":
+        if opt.print_entry:
+            return 1
+        print("PMIC版仅支持 pmic，请双击桌面「PMIC辅助工作台」图标或从右下角系统托盘打开工作台。")
+        return 2
+    if core_marker and opt.mode != "core":
+        if opt.print_entry:
+            return 1
+        print("精简版仅支持 core，请使用打开核心工作台.cmd。")
+        return 2
     if opt.mode in ("core", "pmic") or opt.diagnose:
-        pmic = opt.mode == "pmic" or pmic_marker.exists()
+        pmic = opt.mode == "pmic" or pmic_marker
         missing = [name for name in CORE_ENTRIES if not (OFFICE / name).is_file()]
         if missing:
             if opt.print_entry:
@@ -140,16 +163,6 @@ def main():
             print("Python", sys.version.split()[0], "AW PMIC ready · V1.0" if pmic else "AW Core ready · V1.3")
             return 0
     opts = [] if opt.no_browser else ["--open"]
-    if pmic_marker.is_file() and opt.mode != "pmic":
-        if opt.print_entry:
-            return 1
-        print("PMIC版仅支持 pmic，请双击桌面「PMIC辅助工作台」图标或从右下角系统托盘打开工作台。")
-        return 2
-    if (HERE/"CORE_ONLY").is_file() and opt.mode!="core":
-        if opt.print_entry:
-            return 1
-        print("精简版仅支持 core，请使用打开核心工作台.cmd。")
-        return 2
     if opt.mode == "team-guide":
         guide = TEAM / "试用指南.html"
         if not guide.is_file():

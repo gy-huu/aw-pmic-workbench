@@ -1,5 +1,6 @@
 """Local design material review. SQLite is authoritative. No EDA, filesystem export or network."""
 
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -367,6 +368,26 @@ def _geometry(data):
     encoded = _dump(data)
     _need(len(encoded.encode("utf-8")) <= _LIMIT, "几何超过 8 MiB，请缩小范围。")
     return encoded
+
+
+def _check_confirmation(proposal):
+    """Bind explicit re-verification to the request, never to reusable material."""
+    confirmation = {}
+    if "checksReverified" in proposal:
+        _need(type(proposal["checksReverified"]) is bool, "请明确是否已重新核验。")
+        confirmation["checksReverified"] = proposal.pop("checksReverified")
+    if "checksVerifiedFor" in proposal:
+        confirmation["checksVerifiedFor"] = _hash(proposal.pop("checksVerifiedFor"))
+    return confirmation
+
+
+def _reset_inherited_checks(previous, data, geo_sha, confirmation):
+    if (confirmation.get("checksReverified") or confirmation.get("checksVerifiedFor") == geo_sha):
+        return
+    passed = {(c["name"], c["detail"]) for c in previous["checks"] if c["status"] == "passed"}
+    for check in data["checks"]:
+        if check["status"] == "passed" and (check["name"], check["detail"]) in passed:
+            check["status"] = "unverified"
 
 
 def _material(d):
@@ -827,7 +848,8 @@ class ReviewGate:
         )
         self.db = self.root / "design.sqlite3"
         self._account = _owner()
-        self._wave_preview = None
+        self._wave_preview = OrderedDict()
+        self._wave_lock = threading.Lock()
         self.identity = lambda project: None
         self.wal = False
 
@@ -935,7 +957,8 @@ class ReviewGate:
                 db.execute("DELETE FROM design_sandboxes WHERE project=?", (project,))
             for table in ("accepted", "feedback"):
                 _protect_table(db, table, "DELETE")
-        self._wave_preview = None
+        with self._wave_lock:
+            self._wave_preview.pop(project, None)
 
     def accepted_pins(self):
         """Collect only immutable pins. Release the read transaction before any file I/O."""
@@ -1008,9 +1031,12 @@ class ReviewGate:
         expected_rev = _rev(proposal.pop("rev")) if "rev" in proposal else None
         expected_sha = _hash(proposal.pop("sha")) if "sha" in proposal else None
         proposal.setdefault("parameters", [])
+        confirmation = _check_confirmation(proposal)
         subject, data, geometry = _material(proposal)
         geo_sha = _sha(geometry)
         request = ["stage_sandbox", project, key, domain, basis_sha, data, geo_sha]
+        if confirmation:
+            request.append(confirmation)
         if expected_rev is not None or expected_sha is not None:
             request.extend((expected_rev, expected_sha))
         base = data["baseHash"] or basis_sha
@@ -1033,7 +1059,7 @@ class ReviewGate:
             now = _now()
             if key:
                 old = db.execute(
-                    "SELECT id,rev,sha,created,geometry_sha,geometry FROM sandbox_sketches WHERE id=? AND project=?",
+                    f"SELECT {_SANDBOX_COLUMNS},geometry FROM sandbox_sketches WHERE id=? AND project=?",
                     (key, project),
                 ).fetchone()
                 _fresh(old, "当前项目没有这份本机沙盒稿。")
@@ -1045,6 +1071,8 @@ class ReviewGate:
                 source = _revision_local_source(
                     db, project, old, proposal.get("geometry"), geo_sha, source, defaults, expected
                 )
+                if geo_sha != old["geometry_sha"]:
+                    _reset_inherited_checks(_render_sandbox(old), data, geo_sha, confirmation)
                 rev, created = _rev(old["rev"] + 1), old["created"]
             else:
                 key, rev, created = "S-" + uuid.uuid4().hex, 1, now
@@ -1142,9 +1170,14 @@ class ReviewGate:
                     for table in tables
                     for row in db.execute(f"SELECT sha FROM {table} WHERE project=?", (project,))
                 )
-                cached = self._wave_preview
-                if cached and cached[:2] == (project, keys):
-                    yield cached[2]
+                with self._wave_lock:
+                    cached = self._wave_preview.get(project)
+                    if cached and cached[0] == keys:
+                        self._wave_preview.move_to_end(project)
+                    else:
+                        cached = None
+                if cached:
+                    yield cached[1]
                     return
             references = set()
             for table in tables:
@@ -1156,7 +1189,11 @@ class ReviewGate:
                     references.update(_wave_digests(item["geometry"]))
             result = frozenset(references)
             if not reserve:
-                self._wave_preview = project, keys, result
+                with self._wave_lock:
+                    self._wave_preview[project] = keys, result
+                    self._wave_preview.move_to_end(project)
+                    if len(self._wave_preview) > 16:
+                        self._wave_preview.popitem(last=False)
             yield result
 
     def detail(self, project_id, id, rev=None):
@@ -1361,10 +1398,13 @@ class ReviewGate:
         expected = proposal.pop("expectedLocalSource", None)
         requested = proposal.pop("domain", "")
         _need(type(requested) is str and (not requested or requested in DOMAINS), "请选择有效的职责域。")
+        confirmation = _check_confirmation(proposal)
         subject, data, geometry = _material(proposal)
         target = proposal.get("id")
         geo_sha = _sha(geometry)
         digest = _sha(_dump(["stage", project, target, proposal.get("rev"), data, geo_sha]))
+        if confirmation:
+            digest = _sha(_dump([digest, confirmation]))
         if "replaceSourceHash" in proposal:
             digest = _sha(_dump([digest, proposal["replaceSourceHash"]]))
         if requested:
@@ -1410,7 +1450,10 @@ class ReviewGate:
                 source = _revision_local_source(
                     db, project, old, proposal.get("geometry"), geo_sha, source, defaults, expected
                 )
-                _inherit(_render(old, current, []), data, proposal.get("replaceSourceHash"), now)
+                previous = _render(old, current, [])
+                if geo_sha != old["geometry_sha"]:
+                    _reset_inherited_checks(previous, data, geo_sha, confirmation)
+                _inherit(previous, data, proposal.get("replaceSourceHash"), now)
             if data.get("sourceJob"):
                 data["sourceDigest"] = _source_digest(data)
             if member:

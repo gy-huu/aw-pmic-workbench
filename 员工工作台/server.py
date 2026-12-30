@@ -39,8 +39,14 @@ PMIC_MANUALS = (
     ("docs/PMIC工程师使用指南.md", "text/plain"),
     CORE_MANUAL,
 )
-CORE_ONLY = (ROOT.parent/"CORE_ONLY").is_file() and (ROOT.parent/"CORE_ONLY").read_bytes()==b"aw.core.v1"
-PMIC_ONLY = (ROOT.parent / "PMIC_ONLY").is_file() and (ROOT.parent / "PMIC_ONLY").read_bytes() == b"aw.pmic.v1"
+
+
+def _edition_marker(path, expected):
+    return path.is_file() and not path.is_symlink() and path.read_bytes() == expected
+
+
+CORE_ONLY = _edition_marker(ROOT.parent / "CORE_ONLY", b"aw.core.v1")
+PMIC_ONLY = _edition_marker(ROOT.parent / "PMIC_ONLY", b"aw.pmic.v1")
 PMIC_BRANDING = (
     ("AW · 研发核心工作台 V1.3", "AW · PMIC辅助工作台 V1.0"),
     ("AW 研发核心工作台 V1.3", "AW PMIC辅助工作台 V1.0"),
@@ -279,6 +285,12 @@ def _desk_busy(desk):
                     any(t["state"] in ("running", "queued") for t in desk.rows.values()))
 
 
+def _reserve_export(server):
+    # Admission and begin_shutdown's busy check must observe the same state.
+    with getattr(server, "_gate", nullcontext()):
+        return not getattr(server, "_closing", False) and server.exports.acquire(blocking=False)
+
+
 def _app_hash():
     root = os.path.normcase(os.path.abspath(str(ROOT.parent)))
     return hashlib.sha256(root.encode("utf-8")).hexdigest()[:16]
@@ -309,6 +321,7 @@ class Local(ThreadingHTTPServer):
         self._advisory_busy = 0
         self._book = book
         self._book_factory = book_factory
+        self._lease = None
         self._owned = not self._isolated and _LOCAL_SERVICE.acquire(blocking=False)
         if not self._owned and not self._isolated:
             raise OSError("本进程中已有工作台在运行")
@@ -323,10 +336,52 @@ class Local(ThreadingHTTPServer):
             self._release()
             raise
 
+    def reserve_root(self, root):
+        """Own this directory before Desk opens SQLite or recovers interrupted work."""
+        with self._gate:
+            if self._closing:
+                raise RuntimeError("服务正在关闭。")
+            path = Path(root).resolve() / ".service.lock"
+            if self._lease is not None:
+                if Path(self._lease.name) != path:
+                    raise RuntimeError("工作台实例不可切换用户数据目录。")
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lease = path.open("a+b")
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    lease.seek(0)
+                    msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                lease.close()
+                raise RuntimeError("检测到另一工作台实例正在使用同一用户数据目录，请先退出已有实例。") from exc
+            self._lease = lease
+
+    @property
+    def desk(self):
+        return self._desk
+
+    @desk.setter
+    def desk(self, value):
+        # Embedded callers may supply an already constructed Desk.
+        if getattr(value, "root", None) is not None:
+            self.reserve_root(value.root)
+        self._desk = value
+
     def _release(self):
-        if self._owned:
-            self._owned = False
-            _LOCAL_SERVICE.release()
+        try:
+            if self._lease is not None:
+                # Closing releases either OS lock. Never unlink a live lock inode.
+                self._lease.close()
+                self._lease = None
+        finally:
+            if self._owned:
+                self._owned = False
+                _LOCAL_SERVICE.release()
 
     @contextmanager
     def advisory(self):
@@ -476,6 +531,9 @@ class Local(ThreadingHTTPServer):
                 finally:
                     self._release()
 
+    def close(self):
+        self.server_close()
+
     def process_request(self, request, client_address):
         if not self.lanes.acquire(blocking=False):
             try:
@@ -521,6 +579,8 @@ def _vault_recovery_state(state):
 def _settings_receipt(action, data, router):
     if type(data) is not dict or data.get("ok") is not True:
         return False
+    if action == "collabClearCorruptKeys":
+        return set(data) == {"ok", "cleared"} and type(data["cleared"]) is bool
     if action == "saveProviderKey" and set(data) == {"ok", "gemini"}:
         status = data["gemini"]
         return (type(status) is dict and set(status) == {"configured", "source"}
@@ -728,7 +788,7 @@ class Http(BaseHTTPRequestHandler):
                 if key=="TEST" and pid:svc.reviews.project(pid)
                 return self.reply(200,core_review.trial() if key=="TEST" else svc.reviews.detail(pid,key))
             if what in ("page","export","archiveExport"):
-                if not self.server.exports.acquire(blocking=False):
+                if not _reserve_export(self.server):
                     return self.reply(429,{"error":"正在生成另一份材料，请稍后再试。"})
                 try:
                     if what=="page":
@@ -762,7 +822,10 @@ class Http(BaseHTTPRequestHandler):
                 self.headers.get_all("Host")==[self.server.origin.removeprefix("http://")] and
                 self.headers.get_all("Sec-Fetch-Site")==["same-site"] and self.headers.get("Sec-Fetch-Mode")=="navigate"
                 and self.headers.get("Sec-Fetch-Dest")=="document"):
-            return self.reply(200,(ROOT/"index.html").read_bytes(),"text/html")
+            data = _read_regular_package_file(ROOT / "index.html")
+            if data is None:
+                return self.reply(404, {"error": "没有这个入口"})
+            return self.reply(200, data, "text/html")
         if not self.trusted():
             return self.reply(403, {"error": "请从本机入口打开"})
         route = urlsplit(self.path).path
@@ -822,7 +885,7 @@ class Http(BaseHTTPRequestHandler):
                 tid, rev, selected = query["id"][0], int(query["rev"][0]), query["group"][0]
             except (KeyError, ValueError):
                 return self.reply(400, {"error": "请确认任务和组内全部版本。"})
-            if not self.server.exports.acquire(blocking=False):
+            if not _reserve_export(self.server):
                 return self.reply(429, {"error": "另一个归档还在生成，请稍后再试。"})
             try:
                 raw, name = self.server.desk.archive(tid, rev, selected)
@@ -871,8 +934,8 @@ class Http(BaseHTTPRequestHandler):
             )
         if route in ASSETS:
             filename, typ = ASSETS[route]
-            if (ROOT / filename).is_file():
-                data = (ROOT / filename).read_bytes()
+            data = _read_regular_package_file(ROOT / filename)
+            if data is not None:
                 if self.server.pmic_only and route in ("/core", "/entry"):
                     for old, new in PMIC_BRANDING:
                         data = data.replace(old.encode("utf-8"), new.encode("utf-8"))
@@ -1051,6 +1114,13 @@ def run():
     p.add_argument("--status", action="store_true")
     p.add_argument("--resume-report", default="", help="指定继续尚未发出第一次模型请求的最终汇总任务号")
     args = p.parse_args()
+    for name, expected in (("PMIC_ONLY", b"aw.pmic.v1"), ("CORE_ONLY", b"aw.core.v1")):
+        path = ROOT.parent / name
+        if (path.exists() or path.is_symlink()) and not _edition_marker(path, expected):
+            print("发行包版本标识无效，请修复安装。", file=sys.stderr)
+            raise SystemExit(2)
+    if (args.core and args.pmic) or (CORE_ONLY and (args.pmic or PMIC_ONLY)):
+        p.error("启动版本与发行包标识冲突，请核对工作台版本。")
     pmic_only = bool(args.pmic or PMIC_ONLY)
     core_only = bool(args.core or CORE_ONLY or pmic_only)
     if pmic_only:
@@ -1069,6 +1139,8 @@ def run():
             if (health.get("core") != "aw.core.v1" or health.get("coreOnly") is not True
                     or (health.get("release"), health.get("edition")) != expected):
                 return None
+        elif health.get("coreOnly") or health.get("edition") is not None:
+            return None
         app_hash = health.get("appHash", "")
         if app_hash != "" and (not isinstance(app_hash, str) or app_hash.lower() != _app_hash()):
             raise SystemExit(f"本机端口 {port} 已被另一目录的工作台占用，请先退出该副本。") from None
@@ -1092,6 +1164,7 @@ def run():
             srv.attach_tray(args.tray_stop)
         # Core checks each resolved channel at preview, without consulting the
         # separate employee desk's configuration or requiring Codex for Gemini.
+        srv.reserve_root(home)
         srv.desk = jobs.Desk(home, resume_report=args.resume_report, enabled=True if core_only else None)
         if core_only or srv.desk._core_groups or (home / "core" / "core.sqlite3").is_file():
             srv.core().recover()

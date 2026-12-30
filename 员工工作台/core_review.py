@@ -2,6 +2,7 @@
 Nothing here opens, edits or publishes a native design library.
 """
 
+from collections import OrderedDict
 import hashlib
 import html
 import json
@@ -490,6 +491,8 @@ class Reviews:
         self.scratch = core_retention.Scratch(self.root / "scratch")
         self._seal_lock = threading.Lock()
         self._publish_lock = threading.Lock()
+        self._comparison_lock = threading.Lock()
+        self._comparisons = OrderedDict()
         self.recover_archives()
 
     def recover_archives(self):
@@ -534,6 +537,10 @@ class Reviews:
     def delete_project(self, project_id):
         with self._seal_lock, self._publish_lock:
             self.gate.delete_project(project_id)
+            with self._comparison_lock:
+                for key in list(self._comparisons):
+                    if key[0] == project_id:
+                        del self._comparisons[key]
             # The retention ledger alone decides which sealed summaries may be released.
             try:
                 plan = self.scratch.status(project_id, referenced=set())
@@ -764,9 +771,24 @@ class Reviews:
                     current = self.gate.sandbox_detail(pid, data["id"])
                     require(current["sha"] == data["sha"] and current["rev"] == data["rev"], "沙盒稿已更新。")
                 current = dict(current, baseHash=base_sha)
+            # Validate the pins even on cache hits. Store immutable JSON so a
+            # caller editing a returned report cannot affect later archives.
+            key = pid, base_sha, data["sha"]
+            with self._comparison_lock:
+                cached = self._comparisons.get(key)
+                if cached is not None:
+                    self._comparisons.move_to_end(key)
+            if cached is not None:
+                return dict(data, comparison=json.loads(cached))
             comparison = compare(prior, current)
             require(type(comparison) is dict, "比较结果无效。")
-            canonical(comparison)
+            # HTML recovery checks the original insertion order as well as content.
+            encoded = json.dumps(comparison, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+            with self._comparison_lock:
+                self._comparisons[key] = encoded
+                self._comparisons.move_to_end(key)
+                if len(self._comparisons) > 64:
+                    self._comparisons.popitem(last=False)
             return dict(data, comparison=comparison)
         except (ImportError, ValueError, OSError, TypeError, KeyError, ArithmeticError, RecursionError):
             return dict(data, comparison=None, comparisonWarning="上一版依据未核实，已停止比较。")
@@ -999,19 +1021,20 @@ class Reviews:
                     saved = self.gate.detail(pid, d["id"])
                 except (OSError, ValueError):
                     return dict(result, warning="审批已保存，材料暂时无法复核，请稍后重试原请求。")
-                if prepared is not None:
+                approved = (
+                    saved["state"] == "approved" and d["decision"] == "approve"
+                    and saved["rev"] == d["rev"] and saved["sha"] == d["sha"]
+                )
+                if shared and approved:
                     try:
+                        # Receipt replay skips validate_decision. A missing prepared
+                        # envelope is rebuilt from the immutable local approval.
                         self.core.collab.share_approved(pid, d["id"], d["rev"], d["sha"], prepared=prepared)
                     except Exception as exc:
                         # Approval is already durable. Finish local receipts outside
                         # the desk lock, then report the original delivery failure.
                         share_error = exc
-            if (
-                saved["state"] == "approved"
-                and d["decision"] == "approve"
-                and saved["rev"] == d["rev"]
-                and saved["sha"] == d["sha"]
-            ):
+            if approved:
                 try:
                     result["artifact"] = self._publish(saved)
                 except _ArchiveIssue as exc:

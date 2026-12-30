@@ -158,7 +158,7 @@
       const keep = !form.elements.removeDrawings?.checked && (!record.geometry || form.elements.keepDrawings?.checked);
       return keep ? initial : null;
     }
-    let defaults = attachmentSource();
+    let defaults = attachmentSource(), geometryLoaded = false;
     const fields = sourceInputs(defaults), status = make('p', 'importStatus');
     status.setAttribute('role', 'status');
     geometryFile.closest('.inputline').after(downloadTools(), status, fields);
@@ -167,20 +167,35 @@
       input.dataset.sourceOrigin = 'initial';
       input.addEventListener('input', () => { input.dataset.sourceOrigin = 'manual'; });
     }
+    // Mask only inherited annotations. Manual edits (including blanks) and
+    // metadata supplied by the selected JSON take precedence over defaults.
+    function refreshInitialSource() {
+      for (const [key] of sourceFields) {
+        const input = form.elements[key];
+        if (input.dataset.sourceOrigin !== 'initial') continue;
+        const replaced = (geometryLoaded && (key === 'designPath' || key === 'libCellView')) ||
+          (waveFile.files.length && (key === 'wavePath' || key === 'simCondition'));
+        input.value = replaced ? '' : sourceText(defaults?.[key]);
+      }
+    }
     // Preloaded checks refer to the proposed sketch or the current record,
     // even before the engineer opts in to that attachment's local paths.
     let originalChecksFor = form.elements.adoptSketchGeometry ? 'adoptSketchGeometry' : 'keepDrawings';
     // Core 1.3 starts a new fork with blank checks. Its first independent CSV
     // can accompany a newly entered reading. Later uploads replace evidence.
     let firstForkUpload = document.body.dataset.edition !== 'pmic' && !record.id && !!record.basisSha;
+    const checkSelector = '[data-row="checks"] select[name="status"]';
+    let reverified;
     // Checkbox exclusivity is resolved in the proposal form's preceding input event.
     form.addEventListener('change', ({ target }) => {
+      if (reverified && target.matches(checkSelector)) {
+        if (target.value === 'passed') reverified.add(target);
+        else reverified.delete(target);
+        return;
+      }
       if (['adoptSketchGeometry', 'keepDrawings', 'removeDrawings'].includes(target.name)) {
         defaults = attachmentSource();
-        for (const [key] of sourceFields) {
-          const input = form.elements[key];
-          if (input.dataset.sourceOrigin === 'initial') input.value = sourceText(defaults?.[key]);
-        }
+        refreshInitialSource();
         if (target.checked && target.name === originalChecksFor) return;
       } else if (target === geometryFile || target === waveFile) {
         const firstReading = firstForkUpload && target === waveFile;
@@ -189,7 +204,9 @@
       } else return;
       originalChecksFor = null;
       // Keep the engineer's notes, but never transfer a verdict to different evidence.
-      for (const check of form.querySelectorAll('[data-row="checks"] select[name="status"]')) {
+      const checks = form.querySelectorAll(checkSelector);
+      reverified = revising && checks.length ? new Set() : null;
+      for (const check of checks) {
         check.value = 'unverified';
         check.dispatchEvent(new Event('input', { bubbles: true }));
       }
@@ -217,6 +234,8 @@
         input.value = value;
         input.dataset.sourceOrigin = 'auto';
       }
+      geometryLoaded = true;
+      refreshInitialSource();
       status.textContent = filled.length ? '已从图纸填入 ' + filled.length + ' 项本机信息，请核对。' : '';
       return { geometry, waveFile: geometry.wave && fromFile('waveFile') };
     }
@@ -240,12 +259,12 @@
       };
     }
     filePicker(geometryFile, 'clearGeometryFile', '图纸 JSON', () => {
+      geometryLoaded = false;
       for (const [key] of sourceFields) {
         const input = form.elements[key];
-        if (input.dataset.sourceOrigin !== 'auto') continue;
-        input.value = sourceText(defaults?.[key]);
-        input.dataset.sourceOrigin = 'initial';
+        if (input.dataset.sourceOrigin === 'auto') input.dataset.sourceOrigin = 'initial';
       }
+      refreshInitialSource();
       const error = form.querySelector('#panelError');
       if (error && error.textContent === status.textContent) error.textContent = '';
       status.textContent = '';
@@ -261,6 +280,7 @@
       });
     });
     filePicker(waveFile, 'clearWaveFile', '波形 CSV', () => {
+      refreshInitialSource();
       form.querySelector('#waveReceipt')?.replaceChildren();
     });
     attachments.set(form, async () => {
@@ -277,7 +297,9 @@
         geometryFile: geometryFile.files[0]?.name || previous?.geometryFile,
         waveFile: waveFile.files[0]?.name || (upload ? upload.waveFile : previous?.waveFile),
       });
-      return { geometry: upload?.geometry, localSource, ...(revising ? { expectedLocalSource: initial } : {}) };
+      const checksReverified = reverified && [...reverified].some((check) => form.contains(check) && check.value === 'passed');
+      return { geometry: upload?.geometry, localSource, ...(revising ? { expectedLocalSource: initial } : {}),
+        ...(checksReverified ? { checksReverified: true } : {}) };
     });
   }
   const readAttachments = (form) => attachments.get(form)();
@@ -1830,6 +1852,7 @@
       };
       root.append(drawer);
       if (inShell) {
+        drawer.tabIndex = -1;
         drawer.onkeydown = (ev) => {
           if (ev.key !== 'Escape') return;
           ev.preventDefault();

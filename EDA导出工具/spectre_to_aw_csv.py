@@ -35,11 +35,12 @@ BAD = re.compile(r"[\x00-\x1f\x7f-\x9f\ufeff\u2028-\u202e\u2066-\u2069]")
 NUMBER = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eEdD][+-]?[0-9]+)?)([a-zA-ZµμΩ°%/]*)")
 PREFIX = {"a": -18, "f": -15, "p": -12, "n": -9, "u": -6, "µ": -6, "μ": -6, "m": -3,
           "k": 3, "meg": 6, "g": 9, "t": 12}
-BASES = {base: (0, base) for base in ("s", "v", "a", "w", "hz", "ohm", "f", "h", "degc", "k", "%",
-                                     "db", "dbm", "ppm", "deg", "rad")}
-BASES.update({"vrms": (0, "v"), "vpp": (0, "v"), "ohms": (0, "ohm"), "dbv": (0, "db"),
-              "°c": (0, "degc"), "c": (0, "degc"), "°": (0, "deg")})
-BASES.update({f"{base}/{time}": (-EXP[time], f"{base}/s")
+BASES = {base: (0, base, "") for base in ("s", "a", "w", "hz", "ohm", "f", "h", "degc", "k", "%",
+                                         "ppm", "deg", "rad")}
+BASES.update({name: (0, "v", name) for name in ("v", "vrms", "vpp")})
+BASES.update({name: (0, "db", name) for name in ("db", "dbv", "dbm")})
+BASES.update({"ohms": BASES["ohm"], "°c": BASES["degc"], "c": BASES["degc"], "°": BASES["deg"]})
+BASES.update({f"{base}/{time}": (-EXP[time], f"{base}/s", "")
               for base in ("v", "a") for time in ("s", "ms", "us", "ns")})
 UNIT = r"(?:[afpnumµμkKMGTP]|meg)?(?:V|A|W|s|Hz|F|H|Ω|C|K|(?i:vrms|vpp|ohms?|db[mv]?|degc)|%|ppm|deg|rad|°|°C)"
 ATTACHED_UNIT = re.compile(rf"{UNIT}(?:/{UNIT})?")
@@ -50,7 +51,7 @@ def warn(message):
 
 
 def unit_parts(text, dialect, *, cell=False):
-    """Return the decimal prefix exponent and the physical unit, if specified."""
+    """Return decimal exponent, physical dimension and measurement convention."""
     lower = text.lower().replace("ω", "ohm").replace("µ", "u").replace("μ", "u")
     # In numeric cells a/f are scale factors, while A/F are physical units.
     if lower in BASES and not (cell and lower in PREFIX and text not in ("F", "A")):
@@ -60,8 +61,8 @@ def unit_parts(text, dialect, *, cell=False):
     if prefix not in PREFIX or (base not in BASES and not (cell and not base)):
         raise ValueError(f"未知数值后缀或列单位: {text}")
     exponent = 6 if text[:size] == "M" and dialect != "spice" else PREFIX[prefix]
-    scale, dimension = BASES.get(base, (0, ""))
-    return exponent + scale, dimension
+    scale, dimension, convention = BASES.get(base, (0, "", ""))
+    return exponent + scale, dimension, convention
 
 
 def number(raw, dialect="spectre", unit="", *, time_exp=None, trace=None):
@@ -76,16 +77,18 @@ def number(raw, dialect="spectre", unit="", *, time_exp=None, trace=None):
         # override it, so scale into that unit (always seconds for time).
         if trace is not None:
             unit = trace.unit
-        target, dimension = (0, "s") if time_exp is not None else (
-            unit_parts(unit, "spectre") if unit else (0, ""))
+        target, dimension, convention = BASES["s"] if time_exp is not None else (
+            unit_parts(unit, "spectre") if unit else (0, "", ""))
         # Uppercase K on a temperature axis denotes kelvin, not kilo.
         kelvin = suffix == "K" and (dimension in ("degc", "k") or
                                     (trace is not None and trace.dimension in ("temperature", "degc", "k")))
-        source, base = unit_parts(suffix, dialect, cell=not kelvin)
+        source, base, measure = unit_parts(suffix, dialect, cell=not kelvin)
         if base and dimension and base != dimension:
             raise ValueError(f"数值 {raw} 与列单位 [{unit or 's'}] 量纲不符。")
+        if measure and convention and measure != convention:
+            raise ValueError(f"数值 {raw} 与列单位 [{unit}] 测量方式不符。")
         if base and trace is not None:
-            trace.check_dimension(base)
+            trace.check_dimension(base, measure)
         if not base and dimension in ("v/s", "a/s"):
             # A bare SI prefix scales the numerator in the column's time
             # basis, e.g. 500m in V/us means 500 mV/us.
@@ -121,8 +124,9 @@ class Trace:
     duplicates: int = 0
     last_decimal: Decimal = None
     dimension: str = ""
+    convention: str = ""
 
-    def check_dimension(self, base):
+    def check_dimension(self, base, convention=""):
         # Never infer a scale from one cell. Bare numbers keep their original
         # meaning, and bare SI prefixes do not declare a physical quantity.
         if base == "temperature" and self.dimension in ("degc", "k"):
@@ -130,7 +134,10 @@ class Trace:
         if self.dimension and base != self.dimension and not (
                 self.dimension == "temperature" and base in ("degc", "k")):
             raise ValueError(f"通道 {self.name} 量纲不符：{base} 与 {self.dimension}。")
+        if self.convention and convention and self.convention != convention:
+            raise ValueError(f"通道 {self.name} 测量方式不符：{convention} 与 {self.convention}。")
         self.dimension = base
+        self.convention = convention or self.convention
 
     @property
     def header(self):
@@ -211,7 +218,7 @@ QUOTED = r'"((?:[^"\\]|\\.)*)"'
 PSF_NAME = re.compile(QUOTED)
 PSF_VALUE = re.compile(QUOTED + r"\s+([^\s]+)\s*")
 PSF_TRACE = re.compile(QUOTED + r"\s+" + QUOTED + r"\s*")
-PSF_SCALAR = re.compile(QUOTED + r"\s+(?:FLOAT(?:\s+DOUBLE)?|DOUBLE)\b\s*", re.I)
+PSF_SCALAR = re.compile(QUOTED + r"\s+(FLOAT(?:\s+DOUBLE)?|DOUBLE)\b\s*", re.I)
 PSF_PROP = re.compile(r"PROP\s*\(", re.I)
 PSF_PROPERTY_TOKEN = re.compile(QUOTED + r'|[^"()\s]+|[()]')
 PSF_UNITS = {"potential": "V", "voltage": "V", "current": "A", "v": "V", "i": "A", "a": "A"}
@@ -223,19 +230,30 @@ def psf(lines, wanted, dialect, budget):
     axis = None
     units = {}
     type_units = {}
+    type_kinds, trace_kinds = {}, {}
+    has_trace = False
     type_sweep_unit = None
     seen = set()
     prop_depth, prop_key, axis_exp = 0, None, 0
     stamp, frame, selected = None, {}, {}
 
+    def declare_unit(table, name, unit):
+        expected = table.get(name)
+        if (expected and unit and expected != unit and
+                unit_parts(expected, "spectre") != unit_parts(unit, "spectre")):
+            raise ValueError(f"PSF {section} {name} 的单位 {unit} 与 {expected} 量纲、测量方式或倍率冲突。")
+        table[name] = unit or expected or ""
+
+    def resolve(names):
+        choices = [label(name, units.get(name, "")) for name in names]
+        for i in select(choices, wanted):
+            selected[names[i]] = choices[i]
+
     def commit():
         if stamp is None:
             return
         if not selected:
-            names = list(frame)
-            choices = [label(name, units.get(name, "")) for name in names]
-            for i in select(choices, wanted):
-                selected[names[i]] = choices[i]
+            resolve(list(frame))  # Minimal PSF without a TRACE section.
         if not wanted and frame.keys() != selected.keys():
             raise ValueError(f"PSF 信号集合发生变化，时间 {stamp[0]} s。")
         for name, trace in selected.items():
@@ -264,8 +282,17 @@ def psf(lines, wanted, dialect, budget):
                 raise ValueError("PSF 含多个扫描，请先导出单次瞬态。")
             section = line.upper()
             declaration = None
-            if section == "VALUE" and not axis:
-                raise ValueError("PSF 缺少单一时间轴 SWEEP 声明。")
+            if section == "TRACE":
+                has_trace = True
+            if section == "VALUE":
+                if not axis:
+                    raise ValueError("PSF 缺少单一时间轴 SWEEP 声明。")
+                if has_trace:
+                    if not units:
+                        raise ValueError("PSF TRACE 缺少通道声明。")
+                    # Bind once, before a sparse first frame can mask an exact
+                    # match or make an ambiguous shorthand look unique.
+                    resolve(list(units))
             if section == "END":
                 commit()
             continue
@@ -306,7 +333,7 @@ def psf(lines, wanted, dialect, budget):
                         unit = value
                         if section == "TYPE":
                             if declaration is not None:
-                                type_units[declaration] = unit
+                                declare_unit(type_units, declaration, unit)
                         elif section == "SWEEP":
                             if unit not in EXP:
                                 raise ValueError(f"PSF SWEEP 时间单位无效：{unit}")
@@ -315,11 +342,7 @@ def psf(lines, wanted, dialect, budget):
                             type_sweep_unit = unit
                             axis_exp = EXP[unit]
                         elif declaration in units and unit:
-                            expected = units[declaration]
-                            if (expected and expected != unit and
-                                    unit_parts(expected, "spectre") != unit_parts(unit, "spectre")):
-                                raise ValueError(f"PSF TRACE {declaration} 的单位 {unit} 与 {expected} 量纲不符或倍率冲突。")
-                            units[declaration] = unit
+                            declare_unit(units, declaration, unit)
                     prop_key = None
                     continue
                 prop = PSF_PROP.match(line, pos)
@@ -337,6 +360,9 @@ def psf(lines, wanted, dialect, budget):
                     break
                 if section == "TYPE":
                     declaration, pos = match[1], match.end()
+                    scalar = " ".join(match[2].upper().split())
+                    if type_kinds.setdefault(declaration, scalar) != scalar:
+                        raise ValueError(f"PSF TYPE {declaration} 重复声明的标量类型冲突，第 {line_no} 行。")
                     continue
                 name, kind = match.groups()
                 declaration = name
@@ -355,7 +381,9 @@ def psf(lines, wanted, dialect, budget):
                         type_sweep_unit = kind
                         axis_exp = EXP[kind]
                 else:
-                    units[name] = type_units.get(kind, PSF_UNITS.get(kind.lower(), ""))
+                    if trace_kinds.setdefault(name, kind) != kind:
+                        raise ValueError(f"PSF TRACE {name} 重复声明的类型冲突，第 {line_no} 行。")
+                    declare_unit(units, name, type_units.get(kind, PSF_UNITS.get(kind.lower(), "")))
                 pos = match.end()
         elif section == "VALUE":
             pos = 0
@@ -410,11 +438,22 @@ def time_unit(unit):
     return EXP[unit]
 
 
-VIVA_DIMENSIONS = {**{base: parts[1] for base, parts in BASES.items()},
-                   **{k: v.lower() for k, v in PSF_UNITS.items()}, "ω": "ohm",
+VIVA_DIMENSIONS = {**{k: v.lower() for k, v in PSF_UNITS.items()}, "ω": "ohm",
                    "temperature": "temperature",
                    "time": "s", "frequency": "hz", "resistance": "ohm",
                    "capacitance": "f", "inductance": "h", "power": "w"}
+X_PLACEHOLDERS = {"", "x", "x0", "x1", "time", "t", "时间"}
+Y_PLACEHOLDERS = {"", "y", "y0", "y1", "val", "value"}
+
+
+def paired_name(x, y):
+    x_key, y_key = key(x or ""), key(y or "")
+    if x_key not in X_PLACEHOLDERS:
+        if y_key not in Y_PLACEHOLDERS and x_key != y_key:
+            raise ValueError(f"ViVA X/Y 表头通道 {x} 与 {y} 不一致。")
+        if y_key in Y_PLACEHOLDERS:
+            return x
+    return y or x or ""
 
 
 def viva(comments):
@@ -437,7 +476,7 @@ def viva(comments):
         if n == 1 and len(names) > 1 and re.fullmatch(r"\w+\([^()]+\)", previous):
             names = [previous]
         if len(names) == 2 * n:
-            names = [names[j+1] or names[j] for j in range(0, len(names), 2)]
+            names = [paired_name(names[j], names[j+1]) for j in range(0, len(names), 2)]
         if len(names) != n:
             raise ValueError("ViVA 信号名与 X,Y 列组数量不符。")
         quantities, scales, units = [], None, None
@@ -463,9 +502,14 @@ def viva(comments):
         traces = [label(name, unit) for name, unit in zip(names, units)]
         for row in quantities:
             for tr, quantity in zip(traces, row):
-                base = VIVA_DIMENSIONS.get(quantity.casefold())
-                if base:
-                    tr.check_dimension(base)
+                # Voltage states a dimension, Vrms also states a convention.
+                kind = quantity.casefold()
+                if kind == "db" and tr.unit:
+                    tr.check_dimension(kind)  # The unit row specifies dB, dBV or dBm.
+                elif kind in BASES:
+                    tr.check_dimension(*BASES[kind][1:])
+                elif kind in VIVA_DIMENSIONS:
+                    tr.check_dimension(VIVA_DIMENSIONS[kind])
         return [(2*j, 2*j+1, scales[j], tr) for j, tr in enumerate(traces)]
     return None
 
@@ -527,11 +571,14 @@ def header(fields, comments, require_units=False, declared=None):
             x, y = AXIS.fullmatch(h[j]), AXIS.fullmatch(h[j+1])
             if not x or x[2].upper() != "X":
                 return None
-            name = h[j+1]
             if y and y[2].upper() == "Y":
-                name = y[1] or x[1]
+                name = paired_name(x[1], y[1])
                 if not name and not declared:
                     return viva(comments + [";".join(["X,Y"] * (len(h)//2))])
+                tr = label(name or "Y", y[3] or "")
+            else:
+                tr = label(h[j+1])
+                name = tr.name = paired_name(x[1], tr.name)
             if x[3]:
                 exp = time_unit(x[3])
             elif not name and declared and len(declared) == len(h) // 2:
@@ -539,7 +586,6 @@ def header(fields, comments, require_units=False, declared=None):
                 exp = declared[j // 2][2]
             else:
                 raise ValueError("ViVA 每组 X 轴均须明确标明时间单位，例如 X [s]。")
-            tr = label(name or "Y", y[3] if y and y[3] else "")
         result.append((start + j, start + j + 1, exp, tr))
     return result
 
@@ -547,6 +593,7 @@ def header(fields, comments, require_units=False, declared=None):
 def tabular(lines, wanted, fmt, dialect, budget):
     comments, groups, chosen = [], None, []
     split, expected, headings = None, 0, None
+    pending, pending_times = {}, []
     for line_no, line in lines:
         if line.startswith(";"):
             if groups is not None:
@@ -581,12 +628,14 @@ def tabular(lines, wanted, fmt, dialect, budget):
                     for group, declaration in zip(groups, declared):
                         column, meta = group[3], declaration[3]
                         name = column.name.strip().casefold()
-                        if (name not in ("y", "y0", "y1", "val", "value") and
+                        if (name not in Y_PLACEHOLDERS and
                                 name != meta.name.strip().casefold()):
                             raise ValueError(f"ViVA 表头通道 {column.name} 与元数据通道 {meta.name} 不一致。")
-                        if (column.unit and meta.unit and column.unit != meta.unit and
-                                unit_parts(column.unit, "spectre") != unit_parts(meta.unit, "spectre")):
-                            raise ValueError(f"ViVA 通道 {meta.name} 表头单位 {column.unit} 与元数据单位 {meta.unit} 不一致。")
+                        if column.unit and meta.unit and column.unit != meta.unit:
+                            c_exp, c_dim, c_conv = unit_parts(column.unit, "spectre")
+                            m_exp, m_dim, m_conv = unit_parts(meta.unit, "spectre")
+                            if (c_exp, c_dim) != (m_exp, m_dim) or (c_conv != m_conv and c_conv != c_dim):
+                                raise ValueError(f"ViVA 通道 {meta.name} 表头单位 {column.unit} 与元数据单位 {meta.unit} 不一致。")
                         if not meta.unit and column.unit:
                             meta.unit = column.unit  # number() converts suffixed cells into this unit.
                     groups = declared
@@ -594,7 +643,7 @@ def tabular(lines, wanted, fmt, dialect, budget):
                 continue
             for _, _, _, tr in groups:
                 if tr.dimension and tr.unit:
-                    tr.check_dimension(unit_parts(tr.unit, "spectre")[1])
+                    tr.check_dimension(*unit_parts(tr.unit, "spectre")[1:])
             expected = groups[-1][1] + 1
             chosen = [groups[i] for i in select([group[3] for group in groups], wanted)]
             if not is_data:
@@ -617,6 +666,19 @@ def tabular(lines, wanted, fmt, dialect, budget):
             if x not in stamps:
                 stamps[x] = number(fields[x], dialect, time_exp=exp)
             tr.add(stamps[x], number(fields[y], dialect, trace=tr))
+        if paired and len(chosen) > 1:
+            # Compare the exact times before merging float axes, even if the
+            # matching samples occur on different rows. Retire times as soon
+            # as all selected (monotone) axes have reached them.
+            for exact, stamp in stamps.values():
+                if stamp not in pending:
+                    pending[stamp] = exact
+                    heapq.heappush(pending_times, stamp)
+                elif pending[stamp] != exact:
+                    raise ValueError(f"ViVA 跨通道时间 {pending[stamp]} 与 {exact} s 超出双精度相对分辨率。")
+            reached = min(tr.t[-1] if tr.t else -math.inf for _, _, _, tr in chosen)
+            while pending_times and pending_times[0] <= reached:
+                del pending[heapq.heappop(pending_times)]
     if not chosen:
         raise ValueError("未识别瞬态表头，需 time、time [us] 或 ViVA X,Y 列。")
     return [group[3] for group in chosen]

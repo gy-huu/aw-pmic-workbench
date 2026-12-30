@@ -1261,6 +1261,7 @@ body[data-edition='pmic'] #reviewPage .ci-inline {
   border-radius: 12px;
   overflow: hidden;
 }
+body[data-edition='pmic'] #reviewPage .ci-inline:focus { outline: none; }
 @media (min-width: 971px) {
   body[data-edition='pmic'].pmic-review-wide .core-shell { grid-template-columns: minmax(0, 1fr); }
   body[data-edition='pmic'].pmic-review-wide .core-side { display: none; }

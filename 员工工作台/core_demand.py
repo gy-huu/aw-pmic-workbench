@@ -326,12 +326,12 @@ def apply(db, project, roster, gate, member, event, *, live=False):
 
 
 # PMIC-only, local-owner data. None of this state is a collaboration event.
+import base64
 import copy
 import inspect
 from itertools import islice
 import os
 from pathlib import Path
-import shlex
 import shutil
 import stat
 import subprocess
@@ -399,8 +399,30 @@ def _cadence_probe(payload, local=None, allowed=None):
         return path
 
     def reference(parent, value):
-        value = os.path.expanduser(os.path.expandvars(value.strip().strip("\"'")))
+        value = value.strip()
+        if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            value = value[1:-1]
+        value = os.path.expanduser(os.path.expandvars(value))
         return Path(os.path.normpath(str(parent / value)))
+
+    def uncomment(line):
+        # Keep whitespace, Windows separators and comment tokens inside quoted names.
+        quote = None
+        for i, char in enumerate(line):
+            if quote:
+                if char == quote:
+                    quote = None
+            elif char in "\"'":
+                quote = char
+            elif (not i or line[i - 1].isspace()) and line.startswith(("#", "--"), i):
+                return line[:i]
+        return line
+
+    warnings = []
+
+    def warn(message):
+        if message not in warnings:
+            warnings.append(message)
 
     budget = 100000
 
@@ -408,12 +430,15 @@ def _cadence_probe(payload, local=None, allowed=None):
         nonlocal budget
         # Bound work even for a directory containing millions of simulator outputs.
         if not budget:
+            warn("已达 100000 项扫描上限。")
             return
         if local:
             local(directory, file=False)
         with os.scandir(str(directory)) as children:
             rows = sorted(islice(children, min(10000, budget)), key=lambda x: x.name)
             budget -= len(rows)
+            if next(children, None) is not None:
+                warn("已达单目录 10000 项上限。" if budget else "已达 100000 项扫描上限。")
             for child in rows:
                 if not child.name.isprintable() or child.name.startswith("."):
                     continue
@@ -446,17 +471,20 @@ def _cadence_probe(payload, local=None, allowed=None):
     seen, definitions = set(), {}
 
     def parse(path, depth):
-        if depth > 3 or path in seen or len(seen) >= 64:
+        if path in seen:
             return
-        seen.add(path)
+        if depth > 3 or len(seen) >= 64:
+            warn("已达库定义文件嵌套或数量上限。")
+            return
         with path.open("rb") as stream:
             if local and not os.path.samestat(local(path, file=True).lstat(), os.fstat(stream.fileno())):
                 raise ValueError("库定义文件已变化。")
             data = stream.read(1024 * 1024 + 1)
         if len(data) > 1024 * 1024:
             raise ValueError("库定义文件过大。")
+        seen.add(path)
         for line in data.decode("utf-8-sig", "replace").splitlines():
-            parts = re.split(r"(?:^|\s)(?:#|--)", line, maxsplit=1)[0].strip().split(None, 1)
+            parts = uncomment(line).strip().split(None, 1)
             if len(parts) != 2:
                 continue
             op, arg = parts[0].upper(), parts[1]
@@ -466,11 +494,12 @@ def _cadence_probe(payload, local=None, allowed=None):
                 fields = arg.split(None, 1)
                 if len(fields) == 2 and fields[0].isprintable() and len(fields[0]) <= 255:
                     definitions[fields[0]] = reference(path.parent, fields[1])
-            elif op in ("INCLUDE", "SOFTINCLUDE") and depth < 3:
+            elif op in ("INCLUDE", "SOFTINCLUDE"):
                 try:
                     parse(target(reference(path.parent, arg), file=True), depth + 1)
                 except (OSError, RuntimeError, ValueError):
-                    continue
+                    if op == "INCLUDE":
+                        warn("部分 INCLUDE 库定义文件不可读。")
 
     if cds:
         parse(cds, 0)
@@ -495,6 +524,7 @@ def _cadence_probe(payload, local=None, allowed=None):
             skipped += 1
             continue
         if len(libraries) >= 40:
+            warn("已达 40 个设计库上限。")
             continue
         try:
             path = target(path, file=False)
@@ -513,9 +543,10 @@ def _cadence_probe(payload, local=None, allowed=None):
                         if not folder and oa_file(item):
                             marker = True
                     if views or marker:
+                        if len(cells) >= 80:
+                            warn("已达单库 80 个单元上限。")
+                            break
                         cells.append(dict(name=cell, views=views))
-                    if len(cells) >= 80:
-                        break
                 except (OSError, ValueError):
                     continue
             libraries.append(dict(name=name, cells=cells))
@@ -529,20 +560,24 @@ def _cadence_probe(payload, local=None, allowed=None):
         for name, directory in entries(folder):
             if directory and not prefix:
                 try:
-                    collect(folder / name, name + "/")
+                    if collect(folder / name, name + "/"):
+                        return True
                 except (OSError, ValueError):
                     continue
             elif not directory and name.lower().endswith(extensions):
+                if len(netlists) >= 60:
+                    warn("已达 60 个网表或波形文件上限。")
+                    return True
                 netlists.append(prefix + name)
-            if len(netlists) >= 60:
-                break
 
     collect(base)
     count = sum(len(lib["cells"]) for lib in libraries)
     summary = (("发现 " + cds.name) if cds else "未发现 cds.lib 或 lib.defs")
     summary += "，设计库 {} 个，单元 {} 个，网表或波形文件 {} 个。".format(len(libraries), count, len(netlists))
+    if warnings:
+        summary += " 仅显示部分结果：" + "".join(warnings)
     return dict(ok=True, cdsLibPath=str(cds) if cds else "", libraries=libraries, netlists=netlists,
-                systemLibCount=skipped, summary=summary)
+                systemLibCount=skipped, summary=summary, partial=bool(warnings), warnings=warnings)
 
 
 def scan_local_cadence_tree(workspace_path: str, protected_roots=()) -> dict:
@@ -555,14 +590,18 @@ def scan_local_cadence_tree(workspace_path: str, protected_roots=()) -> dict:
         raise ValueError("本机工程目录或库定义文件不可读，请核对路径。") from None
 
 
-# OpenSSH joins the remote argv with spaces. Quote the fixed program exactly
-# once for the remote POSIX shell. All dynamic probe data travels on stdin.
+# OpenSSH joins argv with spaces. Keep the fixed program on one ASCII line
+# for both POSIX shells and csh/tcsh. Dynamic data only travels on stdin.
+_PROBE_MARKER = "__AW_CADENCE_PROBE_JSON__:"
 _PROBE_SOURCE = (
-    "import json, os, re, shutil, stat, sys\nfrom pathlib import Path\nfrom itertools import islice\n"
-    + inspect.getsource(_cadence_probe).encode("ascii", "backslashreplace").decode("ascii")
-    + "\nprint(json.dumps(_cadence_probe(json.loads(sys.stdin.read()))))\n"
+    "import json, os, shutil, stat, sys\nfrom pathlib import Path\nfrom itertools import islice\n"
+    + inspect.getsource(_cadence_probe)
+    + f"\nprint({_PROBE_MARKER!r} + json.dumps(_cadence_probe(json.loads(sys.stdin.read()))))\n"
 )
-_REMOTE_PROBE_CODE = shlex.quote(_PROBE_SOURCE)
+_REMOTE_PROBE_CODE = (
+    '"import base64;exec(base64.b64decode('
+    + repr(base64.b64encode(_PROBE_SOURCE.encode("utf-8")).decode("ascii")) + '))"'
+)
 
 
 def _ssh_probe(host, payload):
@@ -573,7 +612,9 @@ def _ssh_probe(host, payload):
             input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
         )
-        result = json.loads(proc.stdout)
+        payload_json = next((line[len(_PROBE_MARKER):] for line in reversed(proc.stdout.splitlines())
+                             if line.startswith(_PROBE_MARKER)), proc.stdout.strip())
+        result = json.loads(payload_json)
         if not isinstance(result, dict):
             raise ValueError
         return result
@@ -603,6 +644,8 @@ class PmicAssistantStore:
         self.probe_runner = None
         self.lock = threading.RLock()
         self.stamp = 0
+        self._env_gen = 1
+        self._thread_gen = {}
         self._env = {**_EMPTY_ENV, **_read_object(self.root / "cadence_env.json")}
         self._bindings = _read_object(self.root / "project_bindings.json")
         self._threads = _read_object(self.root / "assistant_threads.json")
@@ -640,17 +683,17 @@ class PmicAssistantStore:
             env = self._snapshot(self._env, _EMPTY_ENV)
             return dict(env, configured=bool(env["sshHost"] if env["mode"] == "ssh" else env["localRoot"]))
 
-    def _environment(self, data):
+    def _environment(self, data, *, check_local=True, require_host=False):
         mode = data.get("mode", self._env["mode"])
         _need(mode in ("ssh", "local"), "请选择 SSH 或本机目录。")
         env = dict(mode=mode)
         for key in ("sshHost", "localRoot", "remoteToolsDir"):
-            value = data.get(key, self._env[key])
-            env[key] = _line(value, key)
-            if key == "sshHost" and mode == "ssh":
-                _need(_HOST.fullmatch(value) and not value.startswith("-"), "请填写有效的 SSH 主机名或别名。")
+            env[key] = _line(data.get(key, self._env[key]), key)
+        host = env["sshHost"]
+        if mode == "ssh" and (host or require_host):
+            _need(_HOST.fullmatch(host) and not host.startswith("-"), "请填写有效的 SSH 主机名或别名。")
         self._guard(env)
-        if mode == "local" and env["localRoot"]:
+        if check_local and mode == "local" and env["localRoot"]:
             _local_target(Path(os.path.expanduser(env["localRoot"])), self.protected_roots, file=False)
         return env
 
@@ -661,6 +704,7 @@ class PmicAssistantStore:
             env["lastCheck"] = self._env["lastCheck"] if same else None
             self._write("cadence_env.json", env)
             self._env = env
+            self._env_gen += 1
             return self.get_env()
 
     def record_check(self, env, result):
@@ -682,16 +726,24 @@ class PmicAssistantStore:
         elif mode == "ssh":
             result = _ssh_probe(env["sshHost"], payload)
         else:
-            result = scan_local_cadence_tree(fields["workspacePath"], self.protected_roots)
+            try:
+                result = scan_local_cadence_tree(fields["workspacePath"], self.protected_roots)
+            except ValueError:
+                # Only a path failure is diagnostic. Credential checks below must still raise.
+                if op != "test":
+                    raise
+                result = dict(ok=False, summary="本机工程目录或库定义文件不可读，请核对路径。")
         _need(type(result) is dict, "环境探测结果无效。")
         self._guard(result)
         return result
 
     def test_env(self, data):
         with self.lock:
-            env = self._environment(data)
+            env = self._environment(data, check_local=False, require_host=False)
         ssh = env["mode"] == "ssh"
         tools = dict.fromkeys(_TOOL_NAMES, False)
+        if ssh and not env["sshHost"]:
+            return dict(ok=False, summary="请先填写 SSH 主机名或别名。", tools=tools, cadenceEnv=self.get_env())
         if not ssh and not env["localRoot"]:
             return dict(ok=False, summary="请先填写本机工程或网表目录。", tools=tools, cadenceEnv=self.get_env())
         try:
@@ -716,15 +768,20 @@ class PmicAssistantStore:
 
     def scan_project(self, data):
         with self.lock:
-            env = self._environment({})
+            env = self._environment({}, require_host=True)
+            env_gen = self._env_gen
         workspace = self._workspace(data.get("workspacePath", ""), env["mode"])
         try:
-            return self._probe(env, "scan", workspacePath=workspace)
+            return dict(self._probe(env, "scan", workspacePath=workspace), envGeneration=env_gen)
         except (OSError, subprocess.SubprocessError):
             raise ValueError("工程扫描失败，请核对路径、只读权限和连接状态。") from None
 
     def validate_binding(self, data, optional_workspace=False):
         with self.lock:
+            generation = data.get("envGeneration")
+            if generation is not None:
+                _match(type(generation) is int and generation == self._env_gen,
+                       "Cadence 环境配置已变更，请重新扫描或确认模块。")
             mode = self._env["mode"]
         preset = data.get("preset", "circuit")
         _need(isinstance(preset, str) and preset in CUTIN_PRESETS, "专项类型无效。")
@@ -747,12 +804,20 @@ class PmicAssistantStore:
             updated = {**self._bindings, project_id: value}
             self._write("project_bindings.json", updated)
             self._bindings = updated
+            self._advance_thread(project_id)
             return dict(value)
 
     def get_binding(self, project_id):
         with self.lock:
             row = self._bindings.get(project_id)
             return self._snapshot(row, None) if row else None
+
+    def thread_generation(self, project_id):
+        with self.lock:
+            return self._thread_gen.get(project_id or "_global", 0)
+
+    def _advance_thread(self, project_id):
+        self._thread_gen[project_id or "_global"] = self.thread_generation(project_id) + 1
 
     def history(self, project_id):
         with self.lock:
@@ -775,6 +840,7 @@ class PmicAssistantStore:
             updated.pop(project_id or "_global", None)
             self._write("assistant_threads.json", updated)
             self._threads = updated
+            self._advance_thread(project_id)
             return []
 
     def delete_project(self, project_id):
@@ -787,6 +853,8 @@ class PmicAssistantStore:
                 self._bindings = updated
             if project_id in self._threads:
                 self.clear_history(project_id)
+            else:
+                self._advance_thread(project_id)
             if self.stamp == previous:
                 self.stamp += 1
 
@@ -795,24 +863,31 @@ _PRIVATE_LOCATION = re.compile(
     r"(?i)(?:[a-z]:[\\/]|[\\/]{2}|~[\\/]|(?:\$\{?home\}?|%userprofile%)[\\/]|"
     # Chinese prose often has no space before an absolute path. Preserve engineering
     # expressions like 环路/驱动 and Buck/OTA while removing filesystem hierarchies.
-    r"(?<![a-z0-9_.+-])/(?:[a-z0-9_.-]{1,255}/|(?:home|tmp|var|etc|opt|usr|mnt|root|data|work|proj|srv)\b)|"
-    r"(?<![\w.+-])(?:\.\.?[\\/]|/(?![\s/])|[\w.+-]{1,64}@[\w.-]+))[^\s,;，。；、）」】\"']*"
+    r"(?<![a-z0-9_.+-])/(?:[a-z0-9_.-]{1,255}/|"
+    r"(?:home|users|tmp|var|etc|opt|usr|mnt|root|data|work|proj|srv|nfs|afs|eda|cad|scratch|volumes)\b)|"
+    r"(?<![\w.+-])\.\.?[\\/]|(?<![a-z0-9_.+-])[a-z0-9_.+-]{1,64}@[a-z0-9_.-]+)[^\s,;，。；、）」】\"']*"
 )
 
 
 def public_text(text, binding=None, env=None):
     """Remove private Cadence locations without treating a lib/cell pair as a filesystem path."""
-    private = set()
+    private, hosts = set(), set()
     for source in (binding, env):
-        for key in ("sshHost", "workspacePath", "cdsLibPath", "localRoot", "remoteToolsDir"):
+        host = (source or {}).get("sshHost")
+        if host:
+            hosts.update((host, host.split("@")[-1]))
+        for key in ("workspacePath", "cdsLibPath", "localRoot", "remoteToolsDir"):
             value = (source or {}).get(key)
             if value:
                 private.update((value, value.replace("\\", "/"), value.replace("\\", "\\\\")))
-                if key == "sshHost" and "@" in value and value.split("@")[-1]:
-                    private.add(value.split("@")[-1])
     for value in sorted(private, key=len, reverse=True):
         text = re.sub(re.escape(value), "〔已隐去〕", text, flags=re.I)
-    return _PRIVATE_LOCATION.sub("〔已隐去〕", text)
+    # Redact user@host and paths as a unit before an alias can split them.
+    text = _PRIVATE_LOCATION.sub("〔已隐去〕", text)
+    for host in sorted(hosts - {""}, key=len, reverse=True):
+        text = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(host)}(?![A-Za-z0-9_.-])", "〔已隐去〕", text,
+                      flags=re.I | re.ASCII)
+    return text
 
 
 def module_label(binding):

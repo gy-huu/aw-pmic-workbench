@@ -5,9 +5,12 @@ py -I -B -X utf8 联调/生成PMIC包.py --source . --out ../AW-PMIC-Workbench-1
 """
 
 import argparse
+import csv
 from html.parser import HTMLParser
 from importlib.util import module_from_spec, spec_from_file_location
+import io
 import json
+import math
 from pathlib import Path
 import stat
 from urllib.parse import urlsplit
@@ -109,6 +112,78 @@ def reject_constant(token):
     raise ValueError(f"{GEOMETRY} 含有无效的 JSON 数值 {token}")
 
 
+def numeric_list(values, size=None):
+    return isinstance(values, list) and (size is None or len(values) == size) and all(
+        (type(x) is int and abs(x) < 2**53) or (type(x) is float and math.isfinite(x)) for x in values)
+
+
+def audit_geometry_template(geometry):
+    # Check the shape of the packaged data without importing code from --source.
+    populated = False
+    for key in ("schematic", "layout"):
+        if key not in geometry:
+            continue
+        view = geometry[key]
+        require(isinstance(view, dict), f"{GEOMETRY} 的 {key} 应为对象")
+        bbox = view.get("bbox")
+        require(numeric_list(bbox, 4) and bbox[0] < bbox[2] and bbox[1] < bbox[3],
+                f"{GEOMETRY} 的 {key} 缺少有效视图边界")
+        for field in ("instances", "shapes"):
+            objects = view.get(field, [])
+            require(isinstance(objects, list) and all(isinstance(obj, dict) for obj in objects),
+                    f"{GEOMETRY} 的 {key}.{field} 应为图元或实例数组")
+            for obj in objects:
+                kind = obj.get("type")
+                if field == "instances" or kind in ("rect", "ellipse"):
+                    valid = numeric_list(obj.get("bbox"), 4)
+                elif kind == "label":
+                    valid = numeric_list(obj.get("at"), 2) and isinstance(obj.get("text"), str)
+                else:
+                    points = obj.get("points")
+                    valid = (kind in ("polygon", "line", "path") and isinstance(points, list)
+                             and len(points) >= (3 if kind == "polygon" else 2)
+                             and all(numeric_list(p, 2) for p in points))
+                require(valid, f"{GEOMETRY} 的 {key}.{field} 坐标或类型错误")
+            populated |= bool(objects)
+    if "wave" in geometry:
+        wave = geometry["wave"]
+        require(isinstance(wave, dict) and wave.get("schema") == "aw.core.wave.v1"
+                and wave.get("unit") == "s" and numeric_list(wave.get("t")) and 2 <= len(wave["t"]) <= 600
+                and all(a < b for a, b in zip(wave["t"], wave["t"][1:]))
+                and isinstance(wave.get("series"), list) and 1 <= len(wave["series"]) <= 8
+                and all(isinstance(s, dict) and numeric_list(s.get("values"), len(wave["t"]))
+                        for s in wave["series"]),
+                f"{GEOMETRY} 的内嵌波形格式错误")
+        populated = True
+    require(populated, f"{GEOMETRY} 缺少图元、实例或内嵌波形")
+
+
+def audit_templates(entries):
+    geometry = json.loads(entries[GEOMETRY].decode("utf-8-sig"), parse_constant=reject_constant)
+    require(isinstance(geometry, dict) and geometry.get("schema") == "aw.design.geometry.v1",
+            f"{GEOMETRY} 格式错误")
+    waveform = entries[WAVEFORM].decode("utf-8-sig")
+    # 旧版打包检查使用这对占位模板。任一侧换成实际数据后，两侧均需完整。
+    if set(geometry) == {"schema"} and waveform.splitlines() == ["time_s,vout", "0,0"]:
+        return
+    audit_geometry_template(geometry)
+    rows = (row for row in csv.reader(io.StringIO(waveform, newline=""), strict=True) if row)
+    count = 0
+    previous = -math.inf
+    try:
+        header = next(rows, [])
+        require(len(header) >= 2 and all(name.strip() for name in header), "缺少时间或信号列")
+        for row in rows:
+            values = [float(value) for value in row]
+            require(len(values) == len(header) and all(map(math.isfinite, values))
+                    and values[0] > previous, "数据列或时间顺序错误")
+            previous = values[0]
+            count += 1
+    except (csv.Error, ValueError) as error:
+        raise ValueError(f"{WAVEFORM} 数据格式错误，{error}") from error
+    require(count >= 2, f"{WAVEFORM} 至少需要两行采样数据")
+
+
 def audit(entries):
     require(set(entries) == set(FILES), "PMIC 包文件与指定清单不一致")
     for name in (MANUAL, *DOWNLOADS):
@@ -127,10 +202,7 @@ def audit(entries):
     fields = lines[1:lines.index("---", 1)]
     names = [line.removeprefix("name:").strip() for line in fields if line.startswith("name:")]
     require(names == ["pmic-workbench"], f"{SKILL} 的技能名应为 pmic-workbench")
-    geometry = json.loads(entries[GEOMETRY].decode("utf-8-sig"), parse_constant=reject_constant)
-    require(isinstance(geometry, dict) and geometry.get("schema") == "aw.design.geometry.v1",
-            f"{GEOMETRY} 格式错误")
-    require(entries[WAVEFORM].decode("utf-8-sig").strip(), f"{WAVEFORM} 缺少数据")
+    audit_templates(entries)
     CORE.audit_organizations(entries)
 
 

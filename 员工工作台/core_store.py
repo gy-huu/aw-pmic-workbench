@@ -372,26 +372,38 @@ def _architecture(db, pid, rev):
         "SELECT * FROM project_architectures WHERE project_id=? AND rev=?", (pid, rev)
     ).fetchone()
     _match(row, "项目架构版本不存在，请刷新后核对。")
-    return _architecture_data(row)
+    return _architecture_data(row, db=db, pid=pid)
 
 
-def _architecture_data(row):
+def _architecture_data(row, db=None, pid=None):
     # Read the sealed text verbatim even if the live topology parser changes later.
     clean = (row["clean_markdown"] if "clean_markdown" in row.keys()
              else _TOPOLOGY_FENCE.sub("", row["markdown"]).strip())
+    refs = json.loads(row["refs"])
+    status, risks = row["status"], json.loads(row["open_risks"])
+    # An archived copy has already been checked before the live project was removed.
+    if db is not None:
+        frozen = [ref for ref in refs if "digest" in ref]
+        actual = _architecture_digests(db, pid, frozen)
+        if any(actual.get(ref["id"]) != ref["digest"] for ref in frozen):
+            if status == "verified":
+                status = "needs_verify"
+            warning = "部分原始引用依据在协同对账中已被同版替换或缺失，请按现行知识重新核实架构。"
+            if warning not in risks:
+                risks.insert(0, warning)
     return dict(rev=row["rev"], title=row["title"], markdown=row["markdown"],
                 cleanMarkdown=clean,
-                topology=json.loads(row["topology"]), status=row["status"],
-                openRisks=json.loads(row["open_risks"]), runId=row["run_id"], jobId=row["job_id"],
+                topology=json.loads(row["topology"]), status=status,
+                openRisks=risks, runId=row["run_id"], jobId=row["job_id"],
                 jobVersion=row["job_version"], goalRev=row["goal_rev"],
-                refs=[dict(id=r["id"], rev=r["rev"]) for r in json.loads(row["refs"])],
+                refs=[dict(id=r["id"], rev=r["rev"]) for r in refs],
                 reason=row["reason"], at=row["at"])
 
 
 def _architecture_history(db, pid):
     if not _architectures_exist(db):
         return []
-    return [_architecture_data(row) for row in db.execute(
+    return [_architecture_data(row, db=db, pid=pid) for row in db.execute(
         "SELECT * FROM project_architectures WHERE project_id=? ORDER BY rev DESC", (pid,)
     )]
 
@@ -426,17 +438,24 @@ def card_digest(card):
     return hashlib.sha256(_dump(content).encode()).hexdigest()
 
 
+def _architecture_digests(db, pid, refs):
+    # Each pin names exactly one revision per id, which need not be the current head.
+    if not refs:
+        return {}
+    # Visit pins first so SQLite uses the full (project_id, id, rev) index.
+    return {row["id"]: card_digest(_card(row)) for row in db.execute(
+        """SELECT r.* FROM json_each(?) p CROSS JOIN card_revisions r
+           ON r.project_id IN (?,?) AND r.id=json_extract(p.value,'$.id')
+           AND r.rev=json_extract(p.value,'$.rev')""", (_dump(refs), pid, PERSONAL_PROJECT_ID)
+    )}
+
+
 def _architecture_pins(db, pid, refs):
     # Only internal version comparisons use digests. Public pins stay {id, rev}.
     # A peer may already have replaced the local row since the work was dispatched.
     pins = {ref["id"]: ref for ref in refs if "digest" not in ref}
-    if pins:
-        for row in db.execute(
-            """SELECT r.* FROM json_each(?) p JOIN card_revisions r
-               ON r.project_id IN (?,?) AND r.id=json_extract(p.value,'$.id')
-               AND r.rev=json_extract(p.value,'$.rev')""", (_dump(list(pins.values())), pid, PERSONAL_PROJECT_ID)
-        ):
-            pins[row["id"]]["digest"] = card_digest(_card(row))
+    for key, digest in _architecture_digests(db, pid, list(pins.values())).items():
+        pins[key]["digest"] = digest
     return _dump(refs)
 
 

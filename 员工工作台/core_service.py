@@ -1,6 +1,7 @@
 """Project memory, bounded work packets and evidence review on the existing employee queue."""
 
 import collections
+from contextlib import ExitStack, nullcontext
 import copy
 from functools import cache
 import hashlib
@@ -2039,6 +2040,9 @@ class CoreService:
         try:
             if self.collab.is_removed_member(meta["coreProject"]):
                 return "已退出协同项目，本机副本只读。"
+            if meta["coreProject"] and self.collab.is_catching_up(meta["coreProject"]):
+                # The scheduler retries transient guard failures without retiring the run.
+                raise core_jobs.GuardUnavailable("正在同步初始交接记录，请稍后再试。")
             if meta.get("coreDemand"):
                 self.collab.check_assignment(meta["coreProject"], meta["coreDemand"])
             if meta.get("coreBasis"):
@@ -2070,9 +2074,9 @@ class CoreService:
         return (core_export._private_material(text) or self.collab.contains_key(text)
                 or self.router._check_keys(text, allow_unreadable=True))
 
-    def _project_latest_architecture(self, latest):
-        topology = _clean_onchip_topology(latest.pop("_latest_topology"))
-        risks = latest.pop("_latest_risks")
+    def _project_latest_architecture(self, latest, architecture):
+        topology = _clean_onchip_topology(architecture["topology"])
+        risks = architecture["openRisks"]
 
         def records(key):
             values = topology.get(key)
@@ -2293,17 +2297,21 @@ class CoreService:
             ordered = []
             for (pid, run_id), steps in grouped.items():
                 states = {s["state"] for s in steps}
-                priority = 0 if "asking" in states else 1 if states & PENDING else 2
-                ordered.append((priority, max(map(updated, steps)), pid, run_id, steps))
+                paused = summary_status(steps) == "review" and not states & {"asking", "queued", "running"}
+                priority = 0 if "asking" in states else 1 if states & PENDING and not paused else 2
+                ordered.append((priority, max(map(updated, steps)), pid, run_id, steps, paused))
             ordered.sort(key=lambda item: item[1], reverse=True)
             ordered.sort(key=lambda item: item[0])
             runs = []
-            for priority, at, pid, run_id, steps in ordered[:40]:
+            for priority, at, pid, run_id, steps, paused in ordered[:40]:
                 steps.sort(key=lambda s: s.get("coreStep", 0))
                 first = steps[0]
                 active = max(steps, key=lambda s: (s["state"] == "asking", s["state"] == "running",
+                                                   paused and s["state"] == "review", paused and bool(s.get("summaryPaused")),
                                                    updated(s), s.get("coreStep", 0)))
-                if priority < 2:
+                if paused:
+                    state = "review"
+                elif priority < 2:
                     state = "asking" if priority == 0 else "running"
                 else:
                     state = "review" if any(s["state"] == "delivered" for s in steps) else summary_status(steps)
@@ -2354,15 +2362,18 @@ class CoreService:
         ]
 
     @staticmethod
-    def _architecture_updates(view, versions, architecture=None):
+    def _architecture_updates(view, versions, architecture=None, *, runs=(), check_basis=None):
         """Compare immutable pins to one live snapshot, keeping summary rows compact."""
         goal_rev = view["project"]["rev"] if view["project"] else 0
         cards = {c["id"]: c for c in view["cards"]}
+        linked = {version["runId"] for version in versions if version["runId"]}
+        stale_drawings = {run["id"] for run in runs if run["id"] in linked
+                          and any(check_basis(step) for step in run["steps"])}
         for version in versions:
             outdated = bool(version["goalRev"] and version["goalRev"] < goal_rev)
             selected = architecture and version["rev"] == architecture["rev"]
             changed = []
-            count = int(outdated)
+            count = int(outdated) + int(version["runId"] in stale_drawings)
             for ref in version.pop("refs"):
                 card = cards.get(ref["id"])
                 replaced = bool(card and ref.get("digest") and ref["digest"] != core_store.card_digest(card))
@@ -2403,44 +2414,50 @@ class CoreService:
             data, check_basis = self._live_view(pid, allow_unreadable=True)
             runs = self._runs(data, check_basis)
             models = self.router.snapshot(synthetic=self.desk.custom_executor)
-            collaboration = self.collab.snapshot(data["project"]["id"] if data["project"] else "")
+            selected = data["project"]["id"] if data["project"] else ""
+            collaboration = self.collab.snapshot(selected)
             data["archiveStats"] = self.store.archive_summary()
             data["architectures"] = (
-                self.store.list_architectures(data["project"]["id"], include_refs=True, include_latest=self.pmic_only)
-                if data["project"] else []
+                self.store.list_architectures(selected, include_refs=True, include_latest=False) if selected else []
             )
             if data["architectures"]:
-                self._architecture_updates(data, data["architectures"])
+                self._architecture_updates(data, data["architectures"], runs=runs, check_basis=check_basis)
             snapshot = [models, collaboration]
             if self.pmic_only:
-                selected = data["project"]["id"] if data["project"] else ""
                 cross_runs = self._cross_project_runs(data["projects"])
                 data["crossProjectRuns"] = cross_runs
-                with self.pmic_assist.lock:
-                    local = dict(cadenceEnv=self.pmic_assist.get_env(),
-                                 projectCadence=self.pmic_assist.get_binding(selected),
-                                 assistantHistory=self.pmic_assist.history(selected))
-                    snapshot.append(self.pmic_assist.stamp)
-                self.router.protect(local, allow_unreadable=True)
-                need(not self.collab.contains_key(local), "本机助手资料含协同凭据，请先脱敏。")
-                data.update(local)
                 snapshot.append([(r["runId"], r["state"], r["updatedAt"], r["hasAsking"]) for r in cross_runs])
                 # Desk timestamps can have second resolution even across multiple replies.
                 snapshot.append([(r["stepId"], r["pendingQuestion"], r["conclusionBrief"], r["activeModel"])
                                  for r in cross_runs])
                 advisory = self._advisory_profile(models)
+                data["assistantModel"] = model_router.label(advisory) if advisory else ""
                 data["ingestReady"] = bool(advisory)
                 data["ingestModel"] = model_router.label(
                     _ingest_profile(advisory, routing=models["routing"], fast_model=fast_model)
                 ) if advisory else ""
-                snapshot.extend((data["ingestReady"], data["ingestModel"]))
+                snapshot.extend((data["ingestReady"], data["ingestModel"], data["assistantModel"]))
                 snapshot.append([(r["milestoneTitle"], r["producedCardCount"], r["conclusionBrief"], r["nextStep"])
                                  for r in runs])
-            cursor = self._version_tag(data, runs, snapshot)
-            if after and after == cursor:
-                return None
+            # Keep the local snapshot consistent with its stamp even during an unlocked model reply.
+            assist = self.pmic_assist
+            with assist.lock if assist else nullcontext():
+                if assist:
+                    snapshot.append(assist.stamp)
+                cursor = self._version_tag(data, runs, snapshot)
+                if after and after == cursor:
+                    return None
+                if assist:
+                    local = dict(cadenceEnv=assist.get_env(), projectCadence=assist.get_binding(selected),
+                                 assistantHistory=assist.history(selected))
+            if assist:
+                self.router.protect(local, allow_unreadable=True)
+                need(not self.collab.contains_key(local), "本机助手资料含协同凭据，请先脱敏。")
+                data.update(local)
             if self.pmic_only and data["architectures"]:
-                self._project_latest_architecture(data["architectures"][0])
+                latest = data["architectures"][0]
+                architecture = self.store.get_architecture(selected, latest["rev"])["architecture"]
+                self._project_latest_architecture(latest, architecture)
             # Never send other projects' goals or the body of a long record in the list.
             data["projects"] = [dict(id=p["id"], name=p["name"], rev=p["rev"]) for p in data["projects"]]
             for card in data["cards"]:
@@ -2589,12 +2606,18 @@ class CoreService:
                       "项目绑定内容已变化，请刷新后核对。")
                 project = self.store.view(pid)["project"]
             else:
-                # Leave no empty project if writing the local binding fails.
-                with self.store._open(write=True) as db:
-                    receipt = self.store.change(fields, _db=db)
-                    pid = receipt["projectId"]
-                    saved = self.pmic_assist.bind_project(pid, binding)
-                    project = dict(id=pid, name=name, goal=goal, rev=receipt["rev"])
+                # Roll back either side if the binding write or SQLite commit fails.
+                saved = None
+                try:
+                    with self.store._open(write=True) as db:
+                        receipt = self.store.change(fields, _db=db)
+                        pid = receipt["projectId"]
+                        saved = self.pmic_assist.bind_project(pid, binding)
+                        project = dict(id=pid, name=name, goal=goal, rev=receipt["rev"])
+                except BaseException:
+                    if saved is not None:
+                        self.pmic_assist.delete_project(pid)
+                    raise
             return self._protect_material(dict(ok=True, projectId=pid, project=project, projectCadence=saved,
                                                presetSpec=dict(spec, projectId=pid)))
 
@@ -2616,12 +2639,15 @@ class CoreService:
         return answer
 
     def _ask_assistant(self, d):
+        need(set(d) <= {"action", "projectId", "message", "scope", "forceModel", "includeCardIds", "basis", "requestId"}
+             and type(d.get("forceModel", False)) is bool, "助手请求参数有误。")
         pid = d.get("projectId", "")
         message = plain(d.get("message"), 4000)
-        self.pmic_assist._guard(message)
+        assist = self.pmic_assist
+        assist._guard(message)
         scope = d.get("scope", "current")
         need(scope in ("current", "all"), "请选择当前项目或全部项目。")
-        force_model = bool(d.get("forceModel", False))
+        force_model = d.get("forceModel", False)
         include_ids = d.get("includeCardIds", [])
         need(type(include_ids) is list and len(include_ids) <= 24
              and all(core_jobs.match(core_jobs.ENTRY, key) for key in include_ids), "请手选最多 24 张知识卡。")
@@ -2637,9 +2663,11 @@ class CoreService:
             else:
                 project, cards, projects = None, [], self._assistant_projects()
             runs = self._cross_project_runs(projects)
-            binding = self.pmic_assist.get_binding(pid)
-            env = self.pmic_assist.get_env()
-            history = self.pmic_assist.history(pid)
+            with assist.lock:
+                gen = assist.thread_generation(pid)
+                binding = assist.get_binding(pid)
+                env = assist.get_env()
+                history = assist.history(pid)
             drawing = core_basis.describe(self._drawing(pid, basis))[0] if basis else ""
 
         lookup = {c["id"]: c for c in cards}
@@ -2661,10 +2689,17 @@ class CoreService:
                 reply = None
             if reply is None:
                 reply = _assistant_local(*args, fallback=True)
-        with self.desk.lock:
-            self._ensure_open(pid)
-            fresh(not pid or self.store.has_project(pid), "项目已结项，未保存本次回复。")
-            history = self.pmic_assist.append_turn(pid, user, reply)
+        # Acquire locks in desk -> assistant order, then release the desk before fsync.
+        with ExitStack() as stack:
+            with self.desk.lock:
+                stack.enter_context(assist.lock)
+                stale = assist.thread_generation(pid) != gen
+                if not stale:
+                    self._ensure_open(pid)
+                    fresh(not pid or self.store.has_project(pid), "项目已结项，未保存本次回复。")
+            if stale:
+                return dict(ok=True, reply=reply, history=assist.history(pid), stale=True)
+            history = assist.append_turn(pid, user, reply)
             return dict(ok=True, reply=reply, history=history)
 
     def _ingest_document(self, d):
@@ -3076,7 +3111,7 @@ class CoreService:
             if audit["verdict"] == "conflict":
                 first = audit["conflicts"][0]
                 raise ValueError(f"{card['code']} 与现行或同批 {first['code']} 冲突：{first['issue']}")
-            if library == "project" and audit["verdict"] in ("merge", "needs_detail"):
+            if audit["verdict"] != "clean":
                 raise ValueError(f"{card['code']} {_batch_summary(audit)}")
 
             change = dict(action="activate", projectId=pid, id=card["id"], rev=card["rev"], reason=reason,
@@ -3506,7 +3541,11 @@ class CoreService:
             data = self.store.get_architecture(pid, rev, include_refs=True)
             if data["architecture"]:
                 data["architecture"]["topology"] = _clean_onchip_topology(data["architecture"]["topology"])
-                self._architecture_updates(self.view(pid), data["versions"], data["architecture"])
+                view = self.view(pid)
+                check_basis = self._basis_check(pid)
+                runs = self._runs(view, check_basis) if any(v["runId"] for v in data["versions"]) else ()
+                self._architecture_updates(view, data["versions"], data["architecture"],
+                                           runs=runs, check_basis=check_basis)
             return self._protect_material(dict(ok=True, **data))
 
     def _save_architecture(self, d):
@@ -3655,6 +3694,7 @@ class CoreService:
             # Keep an earlier auto-published version intact without replaying its verified status.
             source += "|interrupted"
         if stale_reasons:
+            source += f"|stale:{core_jobs.fingerprint(sorted(dict.fromkeys(stale_reasons)))[:16]}"
             if status == "verified":
                 status = "needs_verify"
             risks.insert(0, f"本架构稿基于目标 R{task['coreGoalRev']} 生成，当前依据已更新"
@@ -4109,7 +4149,16 @@ class CoreService:
         # Keep machine-local locators out of public preview fields and archive stats.
         revisions = [(a["rev"], a["at"]) for a in architectures]
         counts = dict(runCount=len({step[0] for step in steps}), drawingCount=len(drawings))
-        return counts, core_jobs.fingerprint([drawings, revisions, steps])
+        private = [drawings, revisions, steps]
+        if self.pmic_only:
+            assist = self.pmic_assist
+            with assist.lock:
+                history = assist.history(pid)
+                private.append((assist.get_binding(pid) is not None, len(history), assist.thread_generation(pid)))
+                # Once the 24-turn window is full its length no longer tracks new replies.
+                if len(history) == 24:
+                    private.append(history[-1].get("id"))
+        return counts, core_jobs.fingerprint(private)
 
     @staticmethod
     def _archive_digest(data, preview, counts, drawing_digest):
@@ -4225,7 +4274,7 @@ class CoreService:
                 status = self.router.save_key(d)
                 # Keep V1.1's mutation receipt stable. The full provider status is in state().
                 return dict(ok=True, gemini={k: status[k] for k in ("configured", "source")})
-        self.router.protect(d)
+        self.router.protect(d, allow_unreadable=action in ("saveModelRouting", "setModelRouting", "collabClearCorruptKeys"))
         if self.pmic_only:
             if action == "saveCadenceEnv":
                 return dict(ok=True, cadenceEnv=self.pmic_assist.save_env(d))
@@ -4263,7 +4312,17 @@ class CoreService:
                 if "expectedRouting" in d:
                     need(type(d["expectedRouting"]) is dict, "请提交原模型路由表。")
                     fresh(d["expectedRouting"] == self.router.public_config(), "模型配置已在其他窗口更新，请刷新后重试。")
-                return dict(ok=True, modelRouting=self.router.save(d["routing"]))
+                try:
+                    routing = self.router.save(d["routing"])
+                except model_router.VaultUnavailable:
+                    # Router.save also checks the normalized table. Permit only this
+                    # local repair, preserving schema, known-key and atomic file checks.
+                    routing = model_router.normalize(d["routing"], self.router.roster)
+                    self.router.protect(routing, allow_unreadable=True)
+                    need(not self.collab.contains_key(routing), "配置含协同密钥，请先脱敏。")
+                    raw = json.dumps(routing, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+                    self.router._write(model_router.ROUTES, raw)
+                return dict(ok=True, modelRouting=routing)
         if action in ("stage", "decide", "wave", "cleanupOrphans", "updateLocalSource"):
             return self.reviews.change(d)
         if action == "ingestDocument":

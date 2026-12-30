@@ -28,6 +28,22 @@ python3 "$SKILL/scripts/spectre_to_aw_csv.py" --input tran.tran.tran --signals V
 
 修订已有稿件时，在 `proposal` 或 `sketch` 内传 `expectedLocalSource` 做乐观并发校验，值为打开原稿时的完整标注快照（无标注用 `{}`）。另用 `localSource` 提交新标注。单独补标的 `updateLocalSource` 要求 `localSource` 为字典，建议同传 `expectedLocalSource`。遇到并发冲突，先重读当前版本并核实差异。
 
+## PMIC 专用状态与动作
+
+下列扩展仅适用于 PMIC V1.0，Core 1.3 不提供。读取 `GET /api/core?read=state` 后，按项目核对字段。写入或查询动作通过 `POST /api/core` 的 `action` 选择。
+
+| 状态字段 | 含义与相关动作 |
+|---|---|
+| `cadenceEnv` | 本机环境和最近检查结果。用 `testCadenceEnv` 测试、`saveCadenceEnv` 保存、`scanCadenceProject` 只读扫描。 |
+| `projectCadence` | 当前项目绑定的库、单元、预设等。用 `quickCutInProject` 新建局部项目或 `bindProjectCadence` 绑定已有项目。扫描返回整数 `envGeneration` 时原样传回，冲突后重扫。 |
+| `assistantHistory` | 当前项目的对话记录。`askAssistant` 提问，`clearAssistant` 仅清空当前项目的对话。 |
+| `assistantModel` | 本次咨询路由解析出的模型标签，无可用标签时为空字符串。 |
+| `crossProjectRuns` | 跨项目作业摘要，按 `projectId`、`runId` 查回原作业。 |
+
+「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
+
+按 `Alt+A` 打开左下角「芯助」，在「进度」查看跨项目未读收件箱。「对话」查询进度或现行规格时即时返回 `source="local"`，不调用模型。工程咨询走 `assistantModel`，预算 95 秒。「直派局部专项」启动后台 `analysis` 作业。「记入随手记草稿」仅保存待核笔记。「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。保存回复和随手记走 `capture`，直派作业走 `dispatch`。
+
 ## 图纸与波形
 
 ```json

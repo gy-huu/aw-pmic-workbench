@@ -12,6 +12,18 @@
 
 两个 Python 工具都先在目标目录暂存文件。若共享挂载不支持硬链接，工具会独占新建目标并复制内容，遇到同名文件立即停止。复制期间目录中可能已出现文件名，请等命令成功结束后再读取主文件和旁路。
 
+### 从 PMIC 工作台定位已有设计
+
+「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+
+例如要查 SW 过冲，先选对测试平台和已保存的版次，再用第 3 节导出 VIN、SW 与负载电流。仅有库名、单元名和视图列表时，不能据此报告峰值或时刻。
+
+按 `Alt+A` 打开左下角「芯助」，在「进度」查看跨项目未读收件箱。「对话」查询进度或现行规格时即时返回 `source="local"`，不调用模型。工程咨询走 `assistantModel`，预算 95 秒。「直派局部专项」启动后台 `analysis` 作业。「记入随手记草稿」仅保存待核笔记。「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。
+
+环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
+
+仅 PMIC 版提供这些接口。`GET /api/core?read=state` 返回环境 `cadenceEnv`、当前项目绑定 `projectCadence`、对话记录 `assistantHistory`、咨询模型标签 `assistantModel` 和跨项目作业摘要 `crossProjectRuns`。`POST /api/core` 支持保存环境 `saveCadenceEnv`、测试连接 `testCadenceEnv`、只读扫描 `scanCadenceProject`、新建局部项目 `quickCutInProject`、绑定现有项目 `bindProjectCadence`、问答 `askAssistant` 和清空本项目对话 `clearAssistant`。
+
 ## 1　Virtuoso 只读导出
 
 面向 IC6.1.8 / IC23.1 / IC26.1 的经典 SKILL。配置好 `cds.lib`、工艺与 PDK、UTF-8 locale。确认设计已保存，并核对是否有打开的未保存编辑；优先使用独立批进程。唯一的 OA 打开模式是 `dbOpenCellViewByType(lib cell view nil "r")`，通过 `ddGetObjReadPath` 记录目录，不改写或保存 OA。
@@ -62,8 +74,10 @@ python3 "$TOOLS/virtuoso_to_aw.py" --from-netlist input.cdl --out top.json
 - `.scs` 默认使用 Spectre 规则，`.sp` 和 `.cdl` 默认使用 SPICE 规则，`simulator lang=spectre` 或 `simulator lang=spice` 可切换。Spectre 区分大小写，无括号实例默认以命名参数前最后一个位置词为 master。只有 M/J 候选模型后的尾项全部可识别为倍乘、面积或 OFF 时才提前截取模型。例如 `M_DRV EN IN VDD mp_gate 0 buck_drv_logic` 保留全部 5 个网和模型 `buck_drv_logic`。有歧义时请用括号标出引脚。
 - SPICE 对网名和子电路名忽略大小写，完整 deck 的首行标题按常见语法识别，遇到 `.END` 停止。请核对标题识别告警和首个实例。CDL 保留 `$[MODEL]` 模型及 `$SUB`、`$W`、`$L` 等属性。按名称核对模型、端序和 net，尤其外部子电路的占位引脚。不会执行表达式、递归展开或打开 include 文件。
 - SPICE/CDL 三端 R、C、L 按 `P/N/SUB` 核对衬底，五端高压 MOS 按 `D/G/S/B/SUB` 区分体端和衬底。例 `RR1 VOUT VFB VSS 200K $[rppoly3t]` 中，`VSS` 是衬底网，`rppoly3t` 是模型，`200K` 是电阻值。端数有歧义时用括号标明引脚，并回原网表核对。
+- 数字地也占一个引脚位置。`M2 D G S B 0 $[hv]` 的第五端接地。`RR1 A B 0 $[rppoly3t] 200K` 和 `RR1 A B 0 200K $[rppoly3t]` 都是带接地衬底的 200 kΩ 电阻。若报告分隔符、续行或子电路未闭合，请按原始文件行号补齐导出，勿用截断网表推断连接。
 - 网表连线和标签按实例名与引脚名编号（例如 `wire:R1:P`），重复引脚名追加引脚序号。`--in-json` 要求同一视图中图元与实例 ID 唯一，含实例内部图元。标签和 CDF 文本可含换行与制表符，字段名及本机定位信息须为单行。
 - `--in-json` 始终拒绝嵌套的 `sourceMeta` 或 `localSource`，包括将被筛除或裁剪的对象。两者只允许出现在顶层，同名字段以 `localSource` 优先。`--strip-source-meta` 从输出几何中移除这两个顶层字段。
+- `expectedLocalSource` 只用于工作台修订时核对原标注，几何输入的任意层级均禁止出现。名称、网络、单位和直接写在实例上的尺寸、倍乘与阻容参数须为标量。
 - `sourceMeta.designPath` 默认含网表绝对路径与 SHA-256 前 12 位，`digests.netlist` 为完整原文指纹。显式传入 `--design-path` 将替换该字段。`--strip-source-meta` 移出本地字段到 `clean.json.source.json`。其余正文、网名及额外属性仍需独立检查保密范围。
 
 ## 3　Spectre / ViVA 瞬态
@@ -71,9 +85,10 @@ python3 "$TOOLS/virtuoso_to_aw.py" --from-netlist input.cdl --out top.json
 - PSF ASCII 支持 libpsf 将长层次名单独写在一行、下一行给出类型或采样值。名称在段尾仍未配对时，请核查原始导出是否截断。信号名为 `T` 或 `time` 时请注明量纲，例如 `T [degC]`、`T [K]` 或 `T [V]`。无单位或时间单位会与时间列冲突。
 - 导出器依次从 `time`、`t`、`时间` 中选择未被信号占用的时间轴名称，保留原信号名。三个名称都被占用时，用 `--signals` 分批导出。
 - PSF ASCII 的时间轴沿用 `SWEEP` 引用的 `TYPE` 单位。例如 `"sweep" FLOAT DOUBLE PROP("units" "ns")` 配合 `"time" "sweep"`，时间值 2 表示 2 ns。非时间单位或两处时间单位倍率冲突会中止转换。
+- `--signals` 先对照整个 `TRACE` 声明表选通道，只有省去该段的最小 PSF 才从首帧取名。每帧都要有选中的通道。重复的 `TYPE` 和 `TRACE` 声明须一致。
 - ViVA 分号元数据与显式列头须逐组一致。Y 列名允许大小写差异和 Y、Y0、Y1、val、value 占位符，两处都有单位时量纲与倍率须相同。若元数据为 VOUT（V），列头写成 ILOAD（mA）或 VOUT（mV），请回原件确认后重新导出。
 - 压摆率和电流变化率分别按 `V/s`、`A/s` 核对量纲，分母支持 s、ms、us（µs、μs）、ns。换到每秒依次乘 1、10³、10⁶、10⁹。例如 `1mV/ns` 在 `V/us` 列输出 1。电流与电压变化率不能混用。
-- ViVA 支持摄氏度 `°C`、`degC`、`C`，以及 `Vrms`、`Vpp`、`Ω`、`Ohm`、`Ohms`、`dB`、`dBV`。保留原列单位，工具不计算有效值与峰峰值之间的关系，也不换算对数参考电平或摄氏与开尔文温标。
+- ViVA 成对 X/Y 表头中明确写出的信号名必须一致。`°C`、`degC`、`C` 等价，`Ω`、`Ohm`、`Ohms` 等价。元数据、表头和带单位读数须使用相同的测量方式，不能混用 `V`、`Vrms`、`Vpp` 或混用 `dB`、`dBV`、`dBm`。各通道不同的十进制时刻若合并后会落在同一个双精度时间点，转换也会中止。
 
 ```sh
 python3 "$TOOLS/spectre_to_aw_csv.py" --input tran.tran.tran --output tran.csv --format psfascii --signals VIN,VOUT,ILOAD --time-unit us --tstart 0 --tstop 2e-4 --max-rows 50000 --sim-condition "TT 27C VIN 5V" --write-source-meta

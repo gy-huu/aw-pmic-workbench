@@ -360,7 +360,7 @@
     inboxExpanded = false,
     drawer = null,
     pendingRender = false,
-    pointerDownInFlowForm = false,
+    pointerDownActive = false,
     renderFailed = false,
     sessionExpired = false,
     sessionEpoch = 0,
@@ -4182,14 +4182,23 @@
       (local ? 'title="100% 本机离线查重，不调用模型，内容不外发" ' : '') +
       (batch?.busy || batch?.adopting ? 'disabled' : '')) : '';
     const bar = $(prefix + 'Bar');
-    const editing = bar.contains(document.activeElement) && document.activeElement.matches('[data-batch-reason]');
-    const position = editing && document.activeElement.selectionStart;
-    bar.innerHTML = batchBar(key, batch);
-    if (editing) {
-      const input = bar.querySelector('[data-batch-reason]');
-      input?.focus({ preventScroll: true });
-      input?.setSelectionRange(position, position);
-    }
+    const activeInput = document.activeElement;
+    const next = document.createElement('template');
+    next.innerHTML = batchBar(key, batch);
+    const replacement = next.content.querySelector('[data-batch-reason]');
+    if (bar.contains(activeInput) && activeInput.dataset.batchReason === key && replacement && !replacement.disabled) {
+      // Moving within the document preserves the live IME composition and selection.
+      const previous = [...bar.childNodes];
+      bar.append(next.content);
+      if (replacement.parentElement.moveBefore) {
+        replacement.parentElement.moveBefore(activeInput, replacement);
+        replacement.remove();
+      } else {
+        replacement.replaceWith(activeInput);
+        activeInput.focus({ preventScroll: true });
+      }
+      previous.forEach((node) => node.remove());
+    } else bar.replaceChildren(next.content);
     for (const input of document.querySelectorAll('#content [data-batch-select]')) {
       input.disabled = !!(batch?.busy || batch?.adopting);
       input.checked = !!batch?.selected.has(input.dataset.batchSelect);
@@ -5094,6 +5103,7 @@
  ${canDistillNote(c) ? btn('distill', '整理这条意见', id) : ''}</div>`;
     modal(c.code + ' · ' + c.title, desc);
     $('panelForm').dataset.cardid = id;
+    return true;
   }
   function cardAtRevision(id, rev) {
     const c = card(id);
@@ -5347,8 +5357,8 @@
     const picks = (name) => [...f.querySelectorAll('[name="' + name + '"]:checked')].map((a) => a.value);
     const val = (k) => f.elements[k].value,
       flow = val('flow');
-    const rule = (mode) =>
-      [...f.querySelectorAll('[data-policy]')].filter((x) => x.value === mode).map((x) => x.dataset.policy);
+    const policies = [...f.querySelectorAll('[data-policy]')];
+    const rule = (mode) => policies.filter((x) => x.value === mode && !x.disabled).map((x) => x.dataset.policy);
     return {
       flow,
       task: val('task'),
@@ -5359,6 +5369,9 @@
       tags: listText(val('tags')),
       include: rule('include'),
       exclude: rule('exclude'),
+      ...(pmic && draft ? { personalIncludeRevs: new Map(policies
+        .filter((x) => x.value === 'include' && x.dataset.personalRev)
+        .map((x) => [x.dataset.policy, x.dataset.personalRev])) } : {}),
       notes: picks('notes'),
       ...(pmic && (draft || flow !== 'distill') ? skillPolicies(f) : {}),
       ...(pmic ? { deliveryTarget: formDeliveryTarget(f, f.elements.deliveryTarget?.value) } : {}),
@@ -5440,17 +5453,36 @@
     return `<summary>未核的人工意见 · ${drafts.length} 条，仅选中项随本轮发送</summary>
       <div class="sourceList">${drafts.map((c) => flowChoice('notes', c.id, selected.includes(c.id), c.code + ' · ' + short(c.title, 120))).join('') || '<p class="muted">没有可选的未核人工意见。</p>'}</div>`;
   }
+  const basisLabel = (c) => c.code + ' · ' + short(c.title, 48);
+  function syncPersonalPolicies() {
+    // The form can remain mounted while the engineer types through a background refresh.
+    const policies = document.querySelectorAll('#flowForm [data-personal-rev]');
+    if (!policies.length) return;
+    const live = new Map(state.cards.filter((c) => cardLibrary(c) === 'personal' &&
+      c.state === 'active' && !c.stale).map((c) => [c.id, c]));
+    for (const policy of policies) {
+      const c = live.get(policy.dataset.policy);
+      policy.disabled = !c;
+      if (c && policy.dataset.personalRev === String(c.rev)) continue;
+      if (policy.value === 'include') policy.value = 'auto';
+      if (c) {
+        policy.dataset.personalRev = String(c.rev);
+        policy.previousElementSibling.textContent = basisLabel(c);
+      }
+    }
+  }
   function basisPicker(d, cards, title, personal = false) {
     const open = pmic ? d.include.some((id) => cards.some((c) => c.id === id)) : d.include.length;
     const choices = personal ? [['auto', '默认不自动带入'], ['include', '手动随包带入'], ['exclude', '本轮排除']] :
       [['auto', '按相关性'], ['include', '必须带入'], ['exclude', '本次排除']];
     const rows = cards.map((c) => {
-      const selected = d.include.includes(c.id) ? 'include' : d.exclude.includes(c.id) ? 'exclude' : 'auto';
+      const current = !personal || !d.personalIncludeRevs || d.personalIncludeRevs.get(c.id) === String(c.rev);
+      const selected = current && d.include.includes(c.id) ? 'include' : d.exclude.includes(c.id) ? 'exclude' : 'auto';
       const policy = fixedBasis(c) ? tag(!pmic ? '常驻' : isSpecBaselineCard(c) ? '常驻必带' : '项目固定', 'ok') +
         (pmic && selected === 'include' ? `<input type="hidden" data-policy="${h(c.id)}" value="include">` : '') :
-        `<select aria-label="${h(c.code)} 纳入方式" data-policy="${h(c.id)}">
+        `<select aria-label="${h(c.code)} 纳入方式" data-policy="${h(c.id)}"${personal ? ` data-personal-rev="${h(c.rev)}"` : ''}>
           ${choices.map(([k, v]) => option(k, v, selected)).join('')}</select>`;
-      return `<div class="row lineage"><span>${h(c.code + ' · ' + short(c.title, 48))}</span>${policy}</div>`;
+      return `<div class="row lineage"><span>${h(basisLabel(c))}</span>${policy}</div>`;
     }).join('');
     return `<details ${open ? 'open' : ''}><summary>${title} · ${cards.length} 条</summary>
       ${personal ? '<p class="notice-text">默认不外发，仅手动选为「手动随包带入」时随工作包发给所选模型。</p>' : ''}
@@ -6023,10 +6055,10 @@
       const editing = focused?.closest('[data-choice]')?.dataset.choice;
       const priorSelection = editing && focused.tagName === 'TEXTAREA' ?
         [focused.selectionStart, focused.selectionEnd] : null;
-      const open = [...pane.querySelectorAll('.task-block')].map((s) => s.open);
+      const open = new Map([...pane.querySelectorAll('.task-block')].map((s) => [s.dataset.step, s.open]));
       pane.innerHTML = body;
-      [...pane.querySelectorAll('.task-block')].forEach((x, i) => {
-        if (open[i]) x.open = true;
+      pane.querySelectorAll('.task-block').forEach((x) => {
+        if (open.has(x.dataset.step)) x.open = open.get(x.dataset.step);
       });
       const activeSubStepId = companion?.stepId;
       if (activeSubStepId) pane.querySelector('[data-step="' + CSS.escape(activeSubStepId) + '"]')?.classList.add('is-acting');
@@ -6355,7 +6387,7 @@
       field('推演名称', 'title', src.title || '', 160, '如 镜像支路共心布局', 0, true) + '</div>' +
       field('推演方案与设计理由', 'summary', src.summary || '', 6000, '写明预期效果、接口影响与待验证事项。', 4, true) +
       reviewGroup('changes', '参数与变更 · 请写明单位', s.changes || []) +
-      reviewGroup('checks', '本机独立验证记录 · 后仿 / 前仿 / DRC / LVS 实测', s.checks || []) +
+      reviewGroup('checks', '本机独立验证记录 · 后仿 / 前仿 / DRC / LVS 实测', s.checks ?? join?.checks ?? []) +
       attachmentFields(s, true);
     const form = modal('本机独立验证与微调 · 沙盒稿', body, '保存到本机沙盒', async (fd, f) => {
       if (pid !== project()) throw Error('项目已变，请重新提交。');
@@ -6597,12 +6629,16 @@
   const drawerHasDraft = () => !!drawer?.instance?.hasDraft?.();
   const confirmSourceDiscard = () => confirm('放弃尚未保存的本机原始文件位置标注？');
   function flushFlowPendingRender() {
-    if (pmic && (pointerDownInFlowForm || document.activeElement?.closest('#flowForm'))) return;
+    if (pointerDownActive || document.activeElement?.closest('#flowForm')) return;
     if (pendingRender && page === 'flow' && !drawer && !viewing && boundToProject($('flowForm')) &&
         !ingestingOrCreating() && !$('draftPlanBtn')?.disabled && !$('preview')?.disabled &&
         !planDraft.doc?.saving && !$('panel')?.open) {
+      const open = [...$('flowForm').querySelectorAll('details')].map((el) => el.open);
       rememberTask();
       render();
+      $('flowForm')?.querySelectorAll('details').forEach((el, i) => {
+        if (i < open.length) el.open = open[i];
+      });
     }
   }
   function closeDrawer(restore = true, confirmed = false) {
@@ -7208,13 +7244,13 @@
       cockpitArchCache = null;
     }
   }
-  function clearProjectTimers() {
+  function clearProjectTimers(cancelUploads = true) {
     clearTimeout(suggestTimer);
     clearTimeout(timerSearch);
     clearTimeout(specSearchTimer);
     specSearchReq++;
     cardSearchReq++;
-    for (const task of attachedUploads) task.cancel();
+    if (cancelUploads) for (const task of attachedUploads) task.cancel();
     if (stopped) {
       for (const job of activeBgImports.values()) job.controller.abort();
       activeBgImports.clear();
@@ -7351,7 +7387,7 @@
     page = key;
     render();
     window.scrollTo(0, 0);
-    if (pmic && page === 'flow') return $('flowReader')?.ready;
+    if (pmic && page === 'flow') return $('flowReader')?.ready ?? true;
   }
   function startFlow(d = defaultTask(), { carryingReview = false } = {}) {
     if (projectReadOnly()) { tell(readOnlyHint); return false; }
@@ -7440,6 +7476,7 @@
   function isWriting() {
     const n = document.activeElement;
     return (
+      pointerDownActive ||
       ingestingOrCreating() ||
       $('panel').open ||
       viewing ||
@@ -7449,6 +7486,22 @@
       !!$('firstProject') ||
       !!$('flowForm')
     );
+  }
+  const frozenSurfaces = new Map();
+  function freezeProjectSurfaces() {
+    for (const id of ['shell', 'knowledgeDrawer', 'inspector', 'panel', 'pmicAssistRoot']) {
+      const el = $(id);
+      if (!el || frozenSurfaces.has(el)) continue;
+      frozenSurfaces.set(el, { inert: el.inert, activeDrawer: el === drawer?.el });
+      el.inert = true;
+    }
+  }
+  function restoreProjectSurfaces() {
+    for (const [el, { inert, activeDrawer }] of frozenSurfaces) {
+      // A successful switch can close a drawer that was interactive before the reads.
+      el.inert = inert || (activeDrawer && el !== drawer?.el);
+    }
+    frozenSurfaces.clear();
   }
   function beginProjectChange() {
     rememberTask();
@@ -7486,7 +7539,7 @@
         }
         // A poll discovered that the open project disappeared. Stop its live review
         // before reading another project's materials, but keep the reader mounted.
-        $('shell').inert = true;
+        freezeProjectSurfaces();
         if (viewing) leaveReview();
         switching = true;
       }
@@ -7544,7 +7597,7 @@
   async function refreshProject(pid, force, preserveFocus) {
     const key = ++seq, previous = project(), switching = pid !== previous;
     // Keep the old architecture/run and its reading position until both reads succeed.
-    if (switching) $('shell').inert = true;
+    if (switching) freezeProjectSurfaces();
     let current = guardUI();
     let failureDelay;
     updating = key;
@@ -7584,6 +7637,7 @@
         state.architectures?.[0]?.rev === next.architectures?.[0]?.rev;
       const prev = state, prevReviews = reviewData, wasReadOnly = pmic && projectReadOnly();
       state = next;
+      if (pmic && data && was === id && $('flowForm')) syncPersonalPolicies();
       if (pmic) for (const [part, batch] of batchAudits) pruneBatch(part, batch);
       acceptReviews(rd, sourcesChanged);
       if (pmic) syncAssistant(); // Polling can update the reader or defer render while typing.
@@ -7596,8 +7650,8 @@
         return current() && id === pid;
       }
       if (!changed && !force && !(pendingRender && !isWriting())) return;
-      const background = pmic && !force && was === id && !viewing && !drawer && !$('panel').open &&
-        wasReadOnly === projectReadOnly();
+      const background = (pmic || inArchive()) && !force && was === id && !viewing && !drawer && !$('panel').open &&
+        (!pmic || wasReadOnly === projectReadOnly());
       if (pmic && was === id && page === 'flow' && !viewing && !drawer) {
         if (flowView === 'run' && selectedRunId && !run(selectedRunId)) {
           render();
@@ -7681,7 +7735,7 @@
       );
     } finally {
       if (key === seq) {
-        $('shell').inert = false;
+        restoreProjectSurfaces();
         updating = 0;
         if (!failureDelay) pollFailures = 0;
         arm(failureDelay);
@@ -8186,7 +8240,8 @@
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing) return;
     if (pmic && !locked && !stopped && event.altKey && !event.ctrlKey && !event.metaKey &&
-        event.key.toLowerCase() === 'a' && !$('panel').open) {
+        event.key.toLowerCase() === 'a' && !drawer && !$('panel')?.open && !$('pmicAssistRoot')?.inert &&
+        !(window.matchMedia('(max-width: 970px)').matches && document.body.classList.contains('sideOpen'))) {
       event.preventDefault();
       if (!event.repeat) assistant.toggle();
       return;
@@ -8263,35 +8318,30 @@
     if (companion) return closeSubPanel();
     if (discardPanel()) close();
   });
-  if (pmic) {
-    window.addEventListener('pointerdown', (event) => {
-      pointerDownInFlowForm = !!event.target.closest?.('#flowForm');
-    }, true);
-    const releasePointer = () => { pointerDownInFlowForm = false; };
-    window.addEventListener('pointerup', releasePointer, true);
-    window.addEventListener('pointercancel', releasePointer, true);
-    window.addEventListener('blur', releasePointer);
-  }
+  window.addEventListener('pointerdown', () => { pointerDownActive = true; }, true);
+  const releasePointer = () => { pointerDownActive = false; };
+  window.addEventListener('pointerup', releasePointer, true);
+  window.addEventListener('pointercancel', releasePointer, true);
+  window.addEventListener('blur', releasePointer);
   document.addEventListener('focusout', () => {
     if (pendingRender && page === 'flow') setTimeout(() => {
-      if (!document.activeElement?.closest('#flowForm input, #flowForm textarea, #flowForm select'))
-        flushFlowPendingRender();
-    }, pmic ? 150 : 0);
+      if (!pointerDownActive) flushFlowPendingRender();
+    }, 150);
     if (pendingRender && !renderFailed && !viewing && !$('panel').open)
       setTimeout(() => {
         if (pendingRender && !renderFailed && !isWriting() && !document.activeElement?.matches('button,[role=button]')) render();
       }, 150);
   });
-  function invalidateSession() {
+  function invalidateSession(cancelUploads = true) {
     sessionEpoch++;
     seq++;
     updating = 0;
     token = '';
     handshake = null;
-    $('shell').inert = false;
+    restoreProjectSurfaces();
     clearTimeout(pollHandle);
     cancelWatch();
-    clearProjectTimers();
+    clearProjectTimers(cancelUploads);
   }
   function expireSession() {
     if (sessionExpired || stopped || locked) return;
@@ -8299,7 +8349,7 @@
     invalidateSession();
     online(false, loginHint);
     tell(loginHint);
-    if (viewing) {
+    if (viewing && $('shell').hidden) {
       const banner = document.createElement('div');
       banner.id = 'loginAlert';
       banner.className = 'alert';
@@ -8331,9 +8381,14 @@
   window.addEventListener('aw-session-expired', expireSession);
   window.addEventListener('aw-session-renewed', () => {
     if (stopped || locked) return;
-    invalidateSession();
+    invalidateSession(false);
     sessionExpired = false;
     $('loginAlert')?.remove();
+    const status = document.querySelector('#reviewPage .cr-status');
+    if (status?.textContent === loginHint) {
+      status.textContent = '';
+      status.hidden = true;
+    }
     if ($('panelError')?.textContent === loginHint) $('panelError').textContent = '';
     if ($('toast').textContent === loginHint) $('toast').hidden = true;
     resumePolling();
@@ -8360,8 +8415,9 @@
     pmic, isSpecBaselineCard, specEditorKinds, knowledgeKinds, baselineTags, reusableTags,
   });
   const assistant = pmic ? window.PmicAssistant({
-    pmic, $, h, uid, toast, tell, modal, close, nav, project, state: () => state, refresh, projectReadOnly, isWriting,
-    openCard, reusableTags, smallDate, reviews: () => reviewData, referenceKey, sandboxKey, canSwitch, boundToProject,
+    pmic, $, h, uid, toast, tell, modal, close, project, state: () => state, refresh, projectReadOnly, isWriting,
+    nav: async (key) => !!(await nav(key)), openCard: async (id) => !!(await openCard(id)),
+    reusableTags, smallDate, reviews: () => reviewData, referenceKey, sandboxKey, canSwitch, boundToProject,
     api: ({ action, previewDigest, ...args }) => action === 'dispatch'
       ? post({ action, ...args, digest: previewDigest, confirmed: true }) : post({ action, ...args }),
     startFlow: (spec) => startFlow({ ...defaultTask(), ...spec }),
@@ -8374,7 +8430,9 @@
       return pid === project() && !renderFailed;
     },
     openRunInFlow: async (runId, pid) => {
-      if (pid === project()) await nav('runs', { runId });
+      if (pid !== project() || !run(runId)) return false;
+      const pane = await nav('runs', { runId });
+      return pid === project() && pane?.dataset?.runid === runId && pane.isConnected;
     },
   }) : null;
   refresh(firstKey(), true);

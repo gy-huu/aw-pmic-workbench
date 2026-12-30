@@ -33,6 +33,16 @@
 | 复用经验、查本人知识或回放结项架构 | 知识库 |
 | 邀请同事、分配职责和交接材料 | 团队协同（第七项，个人项目默认隐藏。从顶栏「个人项目 · 邀请同事」启用内网协同后显示） |
 
+### ⚡ 已有项目局部切入
+
+已有 Buck 工程只想复查驱动级时，在主控台选「⚡ 已有项目局部切入」，无需从整机规格书开始。
+
+1. 选择本地工程根目录或 SSH 主机。SSH 采用 `BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘。先测试连接，再保存环境。
+2. 只读扫描 `cds.lib` 或 `lib.defs`，选定库和单元，核对视图与保存版本。连接检查通过只说明环境可用。要核实器件尺寸或开关尖峰，仍需按第 05 章另行导出 OA 几何或仿真波形。
+3. 新建局部项目或绑定到当前项目。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+
+环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
+
 ### 关闭窗口、重新打开与退出
 关闭窗口后，服务默认静默常驻 Windows 右下角系统托盘。双击托盘图标或桌面图标即可重新打开工作台。空闲 CPU 占用 0% 和双击秒开是设计目标，实际表现取决于本机负载。
 
@@ -202,6 +212,20 @@ python3 /opt/aw/EDA导出工具/spectre_to_aw_csv.py --input tran.tran.tran --ou
 | 复查 | 降采样保护去重与截窗后的各通道全局 min/max 时刻。核对 `tran.csv.source.json` 原始 SHA-256 与秒制极值。界面摘要最多 600 点，局部脉宽须回原波形 |
 
 ## 06　AI 作业、双通道模型与工程师拍板
+
+### 从左下角「芯助」查进度或发起专项
+
+按 `Alt+A` 打开「芯助」。「进度」是跨项目未读收件箱，可只看当前项目，也可切换到全部项目。发送前确认当前项目和所选模式。
+
+| 模式 | 示例 | 结果 |
+|---|---|---|
+| 对话 | 现行硬边界有哪些？ | 本机即时查询，`source="local"`，不调用模型。工程咨询如“怎样区分振铃和采样误差？”使用 `assistantModel`，预算 95 秒。 |
+| 直派局部专项 | 对照两版 SW 走线和过孔 | 在后台发起 `analysis` 作业，到「AI 作业」跟进交付。 |
+| 记入随手记草稿 | 下次复测补齐负载阶跃条件 | 将输入保存为待核随手记，不启动模型。 |
+
+「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。 如需采用答复，请先核对工况、单位和原始记录。
+
+仅 PMIC 版提供这些接口。`GET /api/core?read=state` 返回环境 `cadenceEnv`、当前项目绑定 `projectCadence`、对话记录 `assistantHistory`、咨询模型标签 `assistantModel` 和跨项目作业摘要 `crossProjectRuns`。`POST /api/core` 支持保存环境 `saveCadenceEnv`、测试连接 `testCadenceEnv`、只读扫描 `scanCadenceProject`、新建局部项目 `quickCutInProject`、绑定现有项目 `bindProjectCadence`、问答 `askAssistant` 和清空本项目对话 `clearAssistant`。
 
 ### 四级路由
 打开「设置 · 主题与模型路由」。选择本机 Codex CLI 或 Gemini，按**岗位 > 部门 > 中心 > 全局**解析。Gemini 密钥只在专用输入框填写，Windows 使用当前用户 DPAPI 保险箱加密，核对密钥来源及额度。配置变更用于新派工，已入队或重试沿用派工时的配置。禁止把密钥粘进提示、卡片、文件名和截图。

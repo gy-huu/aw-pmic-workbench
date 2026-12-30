@@ -717,7 +717,7 @@ body[data-edition="pmic"] #pmicAssistPanel {
   box-shadow: var(--pa-shadow);
   scrollbar-width: thin;
 }
-@media (min-width: 921px) {
+@media (min-width: 971px) {
   body[data-edition="pmic"]:not([data-review-fullscreen="1"]) :is(#pmicAssistFab, #pmicAssistPanel) {
     left: calc(var(--side-width, 248px) + 18px);
   }
@@ -732,8 +732,12 @@ body[data-edition="pmic"] #pmicAssistPanel {
     min-height: 28px;
   }
 }
+body[data-edition="pmic"]:is(.drawer-open, :has(> #panel[open])) #pmicAssistRoot {
+  visibility: hidden;
+  pointer-events: none;
+}
 @media (max-width: 970px) {
-  body[data-edition="pmic"].sideOpen #pmicAssistRoot { visibility: hidden; }
+  body[data-edition="pmic"].sideOpen #pmicAssistRoot { visibility: hidden; pointer-events: none; }
 }
 body[data-edition="pmic"] #pmicAssistFab[data-running="1"]::before {
   content: "";
@@ -962,6 +966,7 @@ body[data-edition="pmic"] .pa-send {
   gap: 6px;
 }
 body[data-edition="pmic"] #pmicAssistPanel .pa-send select { width: 100%; padding-inline: 5px; }
+body[data-edition="pmic"] .pa-send:has(#pmicAssistPreset[hidden]) { grid-template-columns: minmax(0, 1fr) 34px; }
 body[data-edition="pmic"] .pa-send:has(#pmicAssistMode option[value="dispatch"]:checked) #pmicAssistPreset {
   color: var(--mint);
   border-color: var(--mint-line);
@@ -1010,7 +1015,7 @@ body[data-edition="pmic"] .pa-row {
 body[data-edition="pmic"] .pa-row :is(label, button, span) { max-width: 100%; }
 body[data-edition="pmic"] .pa-row > :is(label, span) { flex: 1 1 210px; }
 body[data-edition="pmic"] .pa-row > label:not(:has(input[type=radio])) { display: grid; gap: 4px; }
-body[data-edition="pmic"] .pa-row :is(input:not([type=radio]), select) { width: 100%; font-size: 14px; }
+body[data-edition="pmic"] .pa-row :is(input:not([type=radio]), select, textarea) { width: 100%; font-size: 14px; }
 body[data-edition="pmic"] .pa-row:has(input:not([type=radio])) > button { align-self: flex-end; }
 body[data-edition="pmic"] .pa-check {
   padding: 10px 12px;

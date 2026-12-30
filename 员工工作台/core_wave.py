@@ -59,9 +59,7 @@ def _is_time_column(raw):
     parsed = _TIME.fullmatch(text)
     if not parsed:
         return False
-    name, a, b, c = parsed.groups()
-    if name.casefold() == "t" and c is not None and "_" in text:
-        return False
+    _, a, b, c = parsed.groups()
     return (a or b or c or "s").lower() in _TIME_EXPONENT
 
 

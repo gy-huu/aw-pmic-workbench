@@ -27,6 +27,8 @@ _CODEX_CONFIG_LIMIT = 256 * 1024
 _MODELS_CACHE_LIMIT = 4 * 1024 * 1024
 _INGEST_MODEL_LOCK = threading.Lock()
 _INGEST_MODEL_CACHE = None
+_EXE_LOCK = threading.Lock()
+_EXE_CACHE = None
 _PROFILE_LOCK = threading.Lock()
 _CREATE_SUSPENDED = 0
 
@@ -401,7 +403,7 @@ def _windows_exe(environ):
     return max(candidates, default=(0, None))[1]
 
 
-def _exe():
+def _resolve_exe():
     if os.name != "nt":
         return shutil.which("codex")
     folders = []
@@ -421,6 +423,27 @@ def _exe():
         except (OSError, RuntimeError, ValueError):
             pass
     return _windows_exe(os.environ)
+
+
+def _exe():
+    """Cache successful lookups only. Recheck Windows path safety on every use."""
+    global _EXE_CACHE
+    with _EXE_LOCK:
+        env = tuple(os.environ.get(k) for k in ("CODEX_CLI", "PATH", "PATHEXT", "LOCALAPPDATA", "ProgramFiles"))
+        key = (os.name, env, shutil.which, _windows_exe)
+        now = time.monotonic()
+        if _EXE_CACHE is not None:
+            previous, stamp, path = _EXE_CACHE
+            if key == previous and 0 <= now - stamp < 15:
+                try:
+                    valid = _plain_path(Path(path), file=True) if os.name == "nt" else os.path.isfile(path)
+                    if valid and os.access(path, os.X_OK):
+                        return path
+                except (OSError, RuntimeError, ValueError):
+                    pass
+        path = _resolve_exe()
+        _EXE_CACHE = (key, now, path) if path and Path(path).is_absolute() else None
+        return path
 
 
 def available():

@@ -19,7 +19,7 @@ import stat
 import threading
 import time
 from contextlib import closing
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 
 import team
 import core_agent
@@ -155,13 +155,23 @@ def arithmetic(msg):
 
 def preserve_failed_checks(t, rows):
     """Retiring a failed calculation requires a matching corrected row, not its omission."""
-    old=(current(t) or {}).get("checks", [])
-    outstanding=[r for r in old if r["status"]!="pass"]
+    old = (current(t) or {}).get("checks", [])
+    outstanding = [r for r in old if r["status"] != "pass"]
     if not outstanding:
         return rows
-    from collections import Counter
-    available=Counter((r["label"],r["unit"]) for r in rows)
-    unresolved=[]
+
+    def identity(row):
+        return tuple(row[k] for k in ("label", "expression", "claimed", "unit", "tolerance"))
+
+    # A surviving pass on another rail cannot stand in for a missing correction.
+    passed = Counter(identity(r) for r in old if r["status"] == "pass")
+    available = Counter()
+    for row in rows:
+        if row["status"] == "pass" and passed[key := identity(row)]:
+            passed[key] -= 1
+        else:
+            available[row["label"], row["unit"]] += 1
+    unresolved = []
     for prior in outstanding:
         key=(prior["label"],prior["unit"])
         if available[key]:
@@ -208,7 +218,7 @@ def _check_receipt(t, output):
          and type(step["attempt"]) is int and type(step["step"]) is int
          and step["attempt"] == t["attempts"] and step["step"] == previous["steps"] + 1
          and action in core_agent.actions(previous, t["mode"], t.get("systemRoots"), t.get("sysReadChars", 0),
-                                         bool(t.get("coreSkills"))),
+                                         bool(t.get("coreSkills")), t.get("coreFlow")),
          BAD_RECEIPT)
     base = {"agentStep", "engine", "proof"}
     if action == "deliver":
@@ -233,9 +243,19 @@ def _check_receipt(t, output):
              and core_agent._choice(q) == turn["choice"], BAD_RECEIPT)
     elif action == "search_knowledge":
         info = turn["result"]
+        limit = core_agent.MAX_SEARCH_HITS
+        if "bundleSizes" in output:
+            sizes = output["bundleSizes"]
+            need(type(sizes) is list and len(sizes) <= core_agent.MAX_SEARCH_HITS
+                 and all(type(n) is int and n > 0 for n in sizes)
+                 and sum(sizes) == len(output["refs"]), BAD_RECEIPT)
+            base.add("bundleSizes")
+            limit = core_agent.MAX_SEARCH_CARDS
         need(output.keys() == base | {"refs"} and type(output["refs"]) is list
              and type(info["cards"]) is list and type(info["notices"]) is list
-             and len(output["refs"]) == len(info["cards"]) <= 4
+             and len(output["refs"]) == len(info["cards"]) <= limit
+             and all(type(c["body"]) is str for c in info["cards"])
+             and sum(len(c["body"]) for c in info["cards"]) <= core_agent.MAX_SEARCH_CHARS
              and step["hits"] == [f"{c['code']}@r{c['rev']}" for c in info["cards"]], BAD_RECEIPT)
         prior = core_jobs.question_refs(t) if t["mode"] == "ask" else t.get("coreDynamicRefs", [])
         pins = {r["id"]: r for r in prior}
@@ -259,6 +279,35 @@ def _check_receipt(t, output):
              and output["chars"] <= core_sysread.MAX_BATCH
              and output["chars"] + t.get("sysReadChars", 0) <= core_sysread.MAX_TOTAL, BAD_RECEIPT)
         core_sysread.audit_records(output["audit"])
+
+
+def _limit_search_refs(output, pins):
+    """Trim at a complete group boundary. Later groups may depend on earlier ones."""
+    refs = output["refs"]
+    keep = groups = 0
+    for size in output.get("bundleSizes", [1] * len(refs)):
+        group = {r["id"] for r in refs[keep:keep + size]}
+        if len(pins | group) > core_agent.MAX_RUN_REFS:
+            break
+        pins.update(group)
+        keep += size
+        groups += 1
+    if keep == len(refs):
+        return output
+    # Preserve the staged receipt for a retry if the ledger commit fails.
+    output = copy.deepcopy(output)
+    refs = output["refs"]
+    if "bundleSizes" in output:
+        del output["bundleSizes"][groups:]
+    state = output["agentState"]
+    info = state["turns"][-1]["result"]
+    for ref in refs[keep:]:
+        state.get("refDigests", {}).pop(ref["id"], None)
+    del refs[keep:]
+    del info["cards"][keep:]
+    del output["agentStep"]["hits"][keep:]
+    info["notices"].append("已达本轮 64 项引用上限，并发超额条目已略过。")
+    return output
 
 
 class Desk:
@@ -1343,8 +1392,7 @@ class Desk:
         # without changing the report mode or interpreting ordinary prose as arithmetic.
         if (
             (t.get("reportMode") == "engineering" or t.get("coreRun"))
-            and (t["phase"] in ("work", "manual", "summary")
-                 or (t["phase"] == "check" and t.get("coreTarget") == "analysis"))
+            and t["phase"] in ("work", "manual", "summary", "check")
             and t["mode"] != "ask"
         ):
             checks = preserve_failed_checks(t,arithmetic(parsed[0]))
@@ -1396,7 +1444,7 @@ class Desk:
                 t["pendingFixes"] = dict(extra)
                 t["summaryPaused"] = False
                 t.pop("summaryAuthorization", None)
-                if extra:
+                if extra and not t.get("mathPending"):
                     group = {k: self.rows[k] for k in t["deps"]}
                     if t["cycles"] == 0 and all(_can_correct(group[k]) for k in extra):
                         t["cycles"] += 1
@@ -1497,6 +1545,11 @@ class Desk:
         inputs = self._versions(t)
         if t.get("coreRun"):
             t["coreInputs"] = inputs.copy()
+            if t.get("coreFlow") == "distill" and t["mode"] == "ask":
+                # A selected-material follow-up has no tool turn to checkpoint.
+                # Keep it retryable without admitting any additional knowledge.
+                t["agentState"] = core_agent.initial()
+                t["agentSeal"] = core_jobs.checkpoint(t)
         self.log(
             t,
             "assign",
@@ -1667,8 +1720,7 @@ class Desk:
                 if not conflict and result.get("refs"):
                     pins = {r["id"] for m in self.members(t) for r in core_jobs.refs(m)}
                     pins.update(r["id"] for r in core_jobs.question_refs(t))
-                    if len(pins | {r["id"] for r in result["refs"]}) > 64:
-                        conflict = "并行检索超过本轮 64 条引用上限，请拆分任务。"
+                    result = _limit_search_refs(result, pins)
                 if conflict:
                     result = {"coreConflict": conflict}
                     self._pending[tid] = (key, result)

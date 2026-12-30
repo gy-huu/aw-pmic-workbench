@@ -47,10 +47,13 @@ FULL_EDITION_IMPORTS = {
 
 def audit_python(name, source, backend, staff, mode):
     compile(source, name, "exec", dont_inherit=True)
-    tree = ast.parse(source, filename=name)
-    modules = sys.stdlib_module_names
     if name.startswith(staff) or name == "launch.py":
-        modules = modules | {Path(f).stem for f in backend}
+        tree = ast.parse(source, filename=name)
+        modules = sys.stdlib_module_names | {Path(f).stem for f in backend}
+    else:
+        # Standalone exporters and the skill installer also run on Python 3.9.
+        tree = ast.parse(source, filename=name, feature_version=(3, 9))
+        modules = sys.stdlib_module_names - {"tomllib"}
     loaders = {"__import__", "import_module"}
     loaders.update(alias.asname for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
                    for alias in n.names if alias.name in loaders and alias.asname)

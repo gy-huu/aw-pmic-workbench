@@ -326,7 +326,7 @@
     };
     // Exchange native centres and pixels per drawing unit, never CSS offsets or fit percentages.
     const listeners = new Set(), peers = new Set();
-    const connection = { peers, setView, selection: () => selected };
+    const connection = { peers, setView, fitScale, selection: () => selected };
     const camera = () => ({ cx, cy, scale });
     function onView(callback) {
       if (!disposed && typeof callback === 'function') listeners.add(callback);
@@ -810,8 +810,12 @@
         b = [Math.min(b[0], box[0]), Math.min(b[1], box[1]), Math.max(b[2], box[2]), Math.max(b[3], box[3])];
       }
       tracked = b;
+      // A moved pair can span more than either drawing. Fit the union in both panes.
+      let boxScale = fitScale(b);
+      for (const peer of peers) boxScale = Math.min(boxScale, peer.fitScale(b));
+      const minScale = Math.min(base, boxScale);
       scale = b[2] === b[0] && b[3] === b[1] ? base * 3 :
-        Math.max(base, Math.min(base * 128, fitScale(b) * (compact ? 0.84 : 0.68)));
+        Math.max(minScale, Math.min(base * 128, boxScale * (compact ? 0.84 : 0.68)));
       cx = b[0] + (b[2] - b[0]) / 2;
       cy = b[1] + (b[3] - b[1]) / 2;
       moved();

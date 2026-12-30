@@ -13,5 +13,9 @@ Codex CLI / Desktop、Claude Code、Antigravity / Gemini、Cursor 等助手进�
 - 工作台内置「全局模型技能库」（`%LOCALAPPDATA%\AW-PMIC-Workbench\core\skills`），支持解析原生 `SKILL.md` / `.zip` 技能包或扫描接入本机技能，由 AI 员工按岗位授权通过原生 `use_skill` 工具按需调用并记入步骤轨迹。
 - 本机路径只填在「本机原始文件位置」的 `localSource` 标注区。验证记录 `checks` 仅写脱敏工况与验证读数。
 - `spectre_to_aw_csv.py` 遇到重复时间戳会告警并保留最后值。网页直接上传 CSV 时严格拒绝重复时间戳。
+- 「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+- 按 `Alt+A` 打开左下角「芯助」，在「进度」查看跨项目未读收件箱。「对话」查询进度或现行规格时即时返回 `source="local"`，不调用模型。工程咨询走 `assistantModel`，预算 95 秒。「直派局部专项」启动后台 `analysis` 作业。「记入随手记草稿」仅保存待核笔记。「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。
+- 环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
+- 仅 PMIC 版提供这些接口。`GET /api/core?read=state` 返回环境 `cadenceEnv`、当前项目绑定 `projectCadence`、对话记录 `assistantHistory`、咨询模型标签 `assistantModel` 和跨项目作业摘要 `crossProjectRuns`。`POST /api/core` 支持保存环境 `saveCadenceEnv`、测试连接 `testCadenceEnv`、只读扫描 `scanCadenceProject`、新建局部项目 `quickCutInProject`、绑定现有项目 `bindProjectCadence`、问答 `askAssistant` 和清空本项目对话 `clearAssistant`。
 - [EDA导出工具/](EDA导出工具/README.md) 提供只读 Virtuoso、Spectre 转换和模板。工程师可打开 [离线指南](工程师使用指南.html) 或内置 `/manual`。
 - [pmic-workbench](ai-skills/pmic-workbench/SKILL.md) 可独立安装。工程师可双击 `安装AI技能.exe` 或从托盘右键菜单选择「AI 技能安装与状态管理」，在图形界面一键安装。用户要求 AI 代理安装时，在安装版或便携版根目录使用随包 Python 执行 `runtime\python.exe 安装AI技能.py --install`，可先用 `--detect` 或 `--install --dry-run`。未自动读取本文件的客户端请在项目指令中显式引用它。
