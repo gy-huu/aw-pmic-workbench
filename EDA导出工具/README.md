@@ -12,9 +12,26 @@
 
 两个 Python 工具都先在目标目录暂存文件。若共享挂载不支持硬链接，工具会独占新建目标并复制内容，遇到同名文件立即停止。复制期间目录中可能已出现文件名，请等命令成功结束后再读取主文件和旁路。
 
+### Windows 审阅与 Linux 导出
+
+**工作台主程序仅在 Windows 运行。** 安装包 `AW-PMIC-Workbench-1.0-Setup-<tag>.exe` 和便携包 `AW-PMIC-Workbench-1.0-Portable-<tag>.zip` 均内置 Windows x64 原生程序和 `runtime\python.exe`。工作台默认仅监听 `127.0.0.1:18746`，用 Windows DPAPI 加密保存本机凭据。不能用 `.exe` 或 `runtime\` 在 Linux 上启动工作台服务。
+
+**只定位库无需上传工具。** 需要导出时，Linux EDA 服务器无需部署工作台主服务。转换和技能安装脚本仅需 Python 3.9+ 标准库，无第三方依赖。读取 OA 视图仍需 Virtuoso 或 dbAccess。
+
+在 Windows 安装目录或解压后的便携包根目录执行以下命令，将 `eda_server` 换成获授权的 SSH 主机别名。
+
+```powershell
+ssh eda_server "mkdir -p ~/aw-pmic-tools"
+scp -r EDA导出工具 安装AI技能.py ai-skills eda_server:~/aw-pmic-tools/
+```
+
+若便携 ZIP 已在 Linux，只需将包内 `AW-PMIC-Workbench-1.0/` 下的 `EDA导出工具/`、`安装AI技能.py` 和 `ai-skills/` 原样提取到 `~/aw-pmic-tools/`，三项保持同级。需要为服务器侧 Codex 或 Claude Code 安装 `pmic-workbench` 时，在 Linux 执行 `python3 ~/aw-pmic-tools/安装AI技能.py --install`。
+
 ### 从 PMIC 工作台定位已有设计
 
-「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+在 Windows 主控台打开「⚡ 已有项目局部切入」，可通过免密 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）只读扫描 Linux 上的 `cds.lib` 或 `lib.defs` 以选择库和单元，也可从本地目录接入。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+
+审阅几何或波形时，在 Linux 用 `EDA导出工具/` 将 Virtuoso 几何或 Spectre 波形导出为新的 JSON 或 CSV 文件，取回 Windows 后导入「图纸与验证」。按上述方式上传时，下文示例中的 `/opt/aw/EDA导出工具` 请换成 `~/aw-pmic-tools/EDA导出工具` 的实际绝对路径。
 
 例如要查 SW 过冲，先选对测试平台和已保存的版次，再用第 3 节导出 VIN、SW 与负载电流。仅有库名、单元名和视图列表时，不能据此报告峰值或时刻。
 

@@ -196,6 +196,16 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <li><strong>第 2 分钟 · 建立项目</strong>　确认窗口显示「AW PMIC辅助工作台 V1.0」，填项目名、长期目标和不可违反的约束。选择个人项目并创建。在侧栏进入「目标与规格」，点「新增规格或硬边界」，选「立项待拍板疑问」，将“负载跳变时，VOUT 最低值和恢复时间的验收限值是多少？”存为待核草稿。</li>
 <li><strong>第 3 分钟 · 试读材料</strong>　点「图纸与验证」进入工程审阅，以训练对象导入 <code>EDA导出工具/模板/</code> 内的 JSON 与 CSV。检查两张图和三个通道。演示数据不要作为真实工程证据。回到主控台，在快速记录中写下测量方法，按 Ctrl + Enter 保存，再到「知识库」查看。</li></ol>
 <p><strong>0 秒立项</strong>　新建项目时上传规格书，提炼过程中可点「立即创建项目（后台自动导入规格）」。<strong>后台自动导入规格期间请保持工作台窗口开启。</strong>目标留空时，系统先显示后台提炼的占位提示。占位目标仍在时，工作包预览、派工和结项归档均被拦截。等后台填入目标，或由工程师在「修订项目目标」中核对并保存实际目标后再继续。导入的规格卡仍须逐张核实。</p>
+<h3>Windows 主控端与 Linux EDA 服务器双端分工</h3>
+<p><strong>便携 ZIP 可以上传到 Linux，按<a href="#ch05">第 05 章</a>只解压所需工具即可。</strong> 约 11 MB 的便携包中，<code>PMIC辅助工作台.exe</code>、<code>安装AI技能.exe</code> 和 <code>卸载PMIC辅助工作台.exe</code> 都是 Windows x64 程序。切勿用包内的 <code>.exe</code> 或 <code>runtime\</code> 在 Linux 上启动工作台服务。</p>
+<div class="gridwrap"><table><thead><tr><th scope="col">运行环境</th><th scope="col">在这一端做什么</th></tr></thead><tbody>
+<tr><td>Windows 主控端（10/11 x64）</td><td><strong>工作台主程序仅在 Windows 运行。</strong> 安装 <code>AW-PMIC-Workbench-1.0-Setup-&lt;tag&gt;.exe</code> 或解压 <code>AW-PMIC-Workbench-1.0-Portable-&lt;tag&gt;.zip</code> 后，启动 <code>PMIC辅助工作台.exe</code>。工作台自带 <code>runtime\python.exe</code> 和 <code>.dll</code>，可常驻系统托盘，管理服务仅监听 <code>127.0.0.1:18746</code>。本机会话票据、Gemini 和团队凭据由 Windows DPAPI（<code>crypt32.dll</code>）加密保存。</td></tr>
+<tr><td>Linux EDA 服务器（Python 3.9+）</td><td>无需安装或启动工作台主程序。按需上传 <code>EDA导出工具/</code>，只读导出 Virtuoso OA 几何 JSON、网表框图和 Spectre/ViVA 瞬态波形 CSV。要给服务器上的 Codex / Claude Code 安装 <code>pmic-workbench</code>，再带上 <code>安装AI技能.py</code> 和 <code>ai-skills/</code>。Python 脚本只用标准库，无需第三方包。</td></tr>
+</tbody></table></div>
+<ol>
+<li><strong>免传脚本快速定位</strong>　在 Windows 主控台点「⚡ 已有项目局部切入」，通过免密 SSH（<code>BatchMode=yes</code>，兼容 <code>bash</code> 与 <code>tcsh</code>）只读扫描 Linux 上的 <code>cds.lib</code> / <code>lib.defs</code>，选库和单元。扫描不会导入几何或波形。</li>
+<li><strong>传轻量工具导出审阅件</strong>　按<a href="#ch05">第 05 章</a>用 <code>scp -r</code> 上传到 <code>~/aw-pmic-tools</code> 等授权目录，在 Linux 生成并检查脱敏的 <code>.json</code> / <code>.csv</code>，取回 Windows 后在「图纸与验证」导入审阅。需要外部 AI 助手时，再按<a href="#ch09">第 09 章</a>安装技能。</li>
+</ol>
 <h3>6+1 工作区 · 从主控台找下一步</h3>
 <p>个人项目常驻六个工作区。在「主控台」先看顶置全链路进度条，点对应项可回到该阶段。<strong>目标 R* · 项目架构 V* · 现行规格 · 图纸基线 · AI 作业 · 模块经验</strong> 中的 R 和 V 分别标明目标与架构版本。</p>
 <p><strong>双栏研发主控台</strong>　窄窗口下两栏上下排列。</p>
@@ -305,19 +315,42 @@ footer{display:flex;justify-content:space-between;gap:10px}
 </section>
 <section id="ch05" aria-labelledby="h05">
 <h2 id="h05"><span>05</span>Virtuoso / Spectre 导出实操</h2>
+<h3>第一步：把导出工具传到 Linux EDA 服务器</h3>
+<p>以下三种方式任选一种。把 <code>eda_server</code> 换成已配置的 SSH 别名，确认账号和目标目录已获授权。仅扫描库和单元时可跳过本章。</p>
+<p><strong>方式一（推荐内网离线使用）· 从 Windows 上传轻量组件</strong>　在 Windows 安装目录或便携包解压后含 <code>PMIC辅助工作台.exe</code> 的目录打开 PowerShell。先建远端目录，再传约 200 KB 的工具、模板和技能，不传 <code>.exe</code> 与 <code>runtime\</code>。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>ssh eda_server &quot;mkdir -p ~/aw-pmic-tools&quot;
+scp -r EDA导出工具 安装AI技能.py ai-skills eda_server:~/aw-pmic-tools/</code></pre></div>
+<p><strong>如果整个便携 ZIP 已在 Linux 上</strong>，无需重复上传。在 ZIP 所在目录把 <code>&lt;tag&gt;</code> 换成实际构建标签后执行 <code>unzip</code>。只提取 <code>EDA导出工具/</code>、<code>安装AI技能.py</code> 和 <code>ai-skills/</code>，忽略 <code>.exe</code> 与 <code>runtime/</code>。解压目标是 <code>~/AW-PMIC-Workbench-1.0</code>，<code>-n</code> 会跳过已有文件。请核对版本，并将下文和<a href="#ch09">第 09 章</a>中的 <code>~/aw-pmic-tools</code> 换成该目录。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>unzip -n 'AW-PMIC-Workbench-1.0-Portable-&lt;tag&gt;.zip' \
+  'AW-PMIC-Workbench-1.0/EDA导出工具/*' 'AW-PMIC-Workbench-1.0/安装AI技能.py' \
+  'AW-PMIC-Workbench-1.0/ai-skills/*' -d ~</code></pre></div>
+<p><strong>方式二 · 按需下载单个脚本</strong>　在 Windows 工作台「图纸与验证」附件区或本章「模板与脚本下载」选取脚本。OA 几何需要 <code>virtuoso_export.il</code> 和 <code>virtuoso_to_aw.py</code>，网表框图只需后者。仅转波形时，在下载目录打开 PowerShell，将 <code>spectre_to_aw_csv.py</code> 上传至服务器独立工作目录。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>ssh eda_server &quot;mkdir -p ~/aw-pmic-tools/EDA导出工具&quot;
+scp spectre_to_aw_csv.py eda_server:~/aw-pmic-tools/EDA导出工具/</code></pre></div>
+<p><strong>方式三 · 在 Linux 直接克隆纯净仓</strong>　服务器可访问 GitHub 时，登录 Linux 执行下列命令。目标目录应为空或尚未创建。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>git clone --depth 1 https://github.com/gy-huu/aw-pmic-workbench.git ~/aw-pmic-tools</code></pre></div>
+<h3>第二步：在 Linux 导出审阅件</h3>
+<p>在 Windows 运行 <code>ssh eda_server</code> 登录 Linux。若当前是 <code>tcsh</code>，先运行 <code>bash</code>。在同一 Bash 会话中设置工具目录并进入已授权的独立输出目录（示例为 <code>/work/export</code>）。若工具由管理员统一部署，可改用 <code>TOOLS=/opt/aw/EDA导出工具</code>。确认 Python 3.9+ 和目录无误后再导出。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 --version
+TOOLS=~/aw-pmic-tools/EDA导出工具
+cd /work/export</code></pre></div>
+<p>将示例输入文件换成实际只读路径，按工程修改库、单元、工艺层名和波形信号。所有输出须为新文件。Python 转换脚本也可用 Windows 桌面版内置 Python 运行。</p>
 <h3>设计几何与网表框图</h3>
-<p>在独立输出目录操作，所有输出须为新文件。以下示例以 Linux 的 Python 3.9+ 为例，按实际位置替换工具目录、工艺层名及单元。Windows 桌面版可用内置 Python。工具均在 <code>EDA导出工具/</code>，也可在工程审阅附件区下载。</p>
 <ol><li>在 UTF-8、库映射和 PDK 已就绪的独立 Cadence 进程中，使用只读 <code>virtuoso_export.il</code>。确认是已保存版，导出后检查缺失 CDF、未展开层次、裁剪、单位及无坐标引脚。过孔以整体外框表示，逐孔尺寸和金属包围量须回原版图核对。单独导原理图可设 <code>AW_LAY_VIEW=-</code>。</li><li>用 <code>virtuoso_to_aw.py</code> 规范化双视图并补标。<code>--layers</code> 只筛版图，原理图连接保留。<code>--strip-source-meta</code> 可另存本地位置到 <code>&lt;out.json&gt;.source.json</code>，其余图名和文字仍须检查。</li><li>若只有网表，改用 <code>--from-netlist</code> 读取 Spectre、SPICE 或 CDL，必要时传 <code>--subckt</code>。自动框图仅供连接与参数对照。查看原网表路径、SHA-256 前 12 位和未识别语句。</li></ol>
 <p>图形 CIW 中加载脚本前确保未设置 <code>AW_BATCH=1</code>，再手动调用 <code>awExportSchematic(...)</code> 或 <code>awExportLayout(...)</code>。只在独立批进程中设置 <code>AW_BATCH=1</code>，以便导出后退出。Spectre 参数名区分大小写，未识别的外部单元用 P1、P2 等标注端序，须回原件核对。</p>
-<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>TOOLS=/opt/aw/EDA导出工具
-AW_BATCH=1 AW_LIB=demo AW_CELL=buck AW_OUT_JSON=&quot;$PWD/raw.json&quot; AW_LAYERS=M1,M2,VIA1 dbAccess -load &quot;$TOOLS/virtuoso_export.il&quot;
-python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.json --layers M1,M2,VIA1 --verify-hint &quot;回原库核对 SW 过孔&quot;</code></pre></div>
-<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 /opt/aw/EDA导出工具/virtuoso_to_aw.py --from-netlist input.scs --subckt buck --out block.json</code></pre></div>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>AW_BATCH=1 AW_LIB=demo AW_CELL=buck AW_OUT_JSON=&quot;$PWD/raw.json&quot; AW_LAYERS=M1,M2,VIA1 dbAccess -load &quot;$TOOLS/virtuoso_export.il&quot;
+python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.json --layers M1,M2,VIA1 --verify-hint &quot;回原库核对 SW 过孔&quot; --strip-source-meta</code></pre></div>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --from-netlist input.scs --subckt buck --out block.json --strip-source-meta</code></pre></div>
 <h3>仿真波形与尖峰保留</h3>
 <p>使用 <code>spectre_to_aw_csv.py</code> 读取 PSF ASCII、ViVA / ADE .vcsv、常规 CSV 或 ASCII print 表。二进制 PSF 先在 ViVA 导出实数瞬态。每组 X 轴都须明确为时间轴并标注时间单位。<code>--dialect auto</code> 采用 Spectre 倍率（<code>1M</code> 为一百万，<code>1m</code> 为千分之一），SPICE 表请指定 <code>--dialect spice</code>。多组 X,Y 在共同区间按时间并集线性插值。截窗参数始终用秒，输出时间列可选 s、ms、us、ns。</p>
 <p>PSF ASCII 时间轴按 <code>SWEEP</code> 引用的 <code>TYPE</code> 单位缩放。若两处时间单位冲突，或 ViVA 注释与显式列头的通道名、量纲或倍率矛盾，转换会中止。请核对原始导出设置。</p>
-<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 /opt/aw/EDA导出工具/spectre_to_aw_csv.py --input tran.tran.tran --output tran.csv --format auto --signals VIN,VOUT,ILOAD --time-unit us --tstart 0 --tstop 2e-4 --max-rows 50000 --sim-condition &quot;TT 27C VIN 5V&quot; --write-source-meta</code></pre></div>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 &quot;$TOOLS/spectre_to_aw_csv.py&quot; --input tran.tran.tran --output tran.csv --format auto --signals VIN,VOUT,ILOAD --time-unit us --tstart 0 --tstop 2e-4 --max-rows 50000 --sim-condition &quot;TT 27C VIN 5V&quot; --write-source-meta</code></pre></div>
 <div class="gridwrap"><table><thead><tr><th scope="col">检查项</th><th scope="col">限制与动作</th></tr></thead><tbody><tr><td>图纸</td><td><code>aw.design.geometry.v1</code>，Y 轴向上，图元和实例合计 ≤ 30,000。也允许只提交含有效 <code>wave</code> 摘要（<code>aw.core.wave.v1</code>）的审阅材料，无需图元或实例。几何 JSON 最大嵌套深度为 24 层（根为 0），总节点数不超过 600,000。几何含波形摘要 ≤ 8 MiB，完整随单示意稿 ≤ 4 MiB</td></tr><tr><td>波形</td><td>UTF-8 CSV，时间严格递增，1～8 个有限数值通道，2～100,000 行样本，≤ 8 MiB。<code>spectre_to_aw_csv.py</code> 遇到重复时间戳会告警并保留最后值。网页直接上传 CSV 时严格拒绝重复时间戳。</td></tr><tr><td>复查</td><td>降采样保护去重与截窗后的各通道全局 min/max 时刻。核对 <code>tran.csv.source.json</code> 原始 SHA-256 与秒制极值。界面摘要最多 600 点，局部脉宽须回原波形</td></tr></tbody></table></div>
+<h3>第三步：取回 Windows 审阅</h3>
+<p>在 Linux 检查图名、网名、信号名和自由文本，确认已脱敏。<code>--strip-source-meta</code> 把图纸定位信息分开保存，<code>--write-source-meta</code> 另存波形来源和极值。<code>raw.json</code> 和所有 <code>.source.json</code> 旁路文件只留在导出端本地，不回传、不共享。</p>
+<p>在 Windows 的空接收目录打开 PowerShell，只取回生成的审阅件。末尾的 <code>.</code> 表示当前目录。只导出一项时删去另一项，网表框图则把 <code>review.json</code> 换成 <code>block.json</code>。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>scp eda_server:/work/export/review.json eda_server:/work/export/tran.csv .</code></pre></div>
+<p>在 Windows「图纸与验证」附件区导入 JSON 和 CSV，核对图层、通道、时间单位与极值。原始路径只填入「本机原始文件位置」的 <code>localSource</code>，<code>checks</code> 只写脱敏工况与验证读数。</p>
 <h3>模板与脚本下载</h3><div class="downloads"><a href="/eda-tools/template_geometry.json" data-file="EDA导出工具/模板/原理图与版图标准模板.geometry.json" download>↓ 几何模板 · JSON</a><a href="/eda-tools/template_waveform.csv" data-file="EDA导出工具/模板/仿真波形标准模板.csv" download>↓ 波形模板 · CSV</a><a href="/eda-tools/virtuoso_export.il" data-file="EDA导出工具/virtuoso_export.il" download>↓ Virtuoso · SKILL</a><a href="/eda-tools/virtuoso_to_aw.py" data-file="EDA导出工具/virtuoso_to_aw.py" download>↓ 几何与网表 · Python</a><a href="/eda-tools/spectre_to_aw_csv.py" data-file="EDA导出工具/spectre_to_aw_csv.py" download>↓ 波形 · Python</a></div><p class="muted">离线下载使用发行包中的同级 EDA导出工具 目录。单独复制指南后仍可阅读和检索。</p></section>
 <section id="ch06" aria-labelledby="h06">
 <h2 id="h06"><span>06</span>AI 作业 · 从派工到复算与拍板</h2>
@@ -392,11 +425,30 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <p>在 Windows 桌面版应用目录中打开命令提示符。<code>--detect</code> 按 SHA-256 比对随包文件，<code>outdated</code> 表示可升级。下面先检测并预演安装到外部工程，确认位置后再去掉 <code>--dry-run</code>。</p>
 <div class="snippet"><div><span>CMD</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>runtime\python.exe 安装AI技能.py --detect --json
 runtime\python.exe 安装AI技能.py --install --workspace D:\PMIC_Design_Project --dry-run</code></pre></div>
-<p>Linux 服务器需要 Python 3.9+。使用获授权的账号与目录，确认写入范围。传递 <code>安装AI技能.py</code>、<code>ai-skills/</code> 和 <code>EDA导出工具/</code> 并保持层次。在发行包目录运行下列命令，把示例路径换成独立的工程根目录。</p>
-<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 安装AI技能.py --install --workspace /work/PMIC_Design_Project --dry-run
-python3 安装AI技能.py --install --workspace /work/PMIC_Design_Project</code></pre></div>
+<p><strong>第 1 步 · 从 Windows 上传技能和工具</strong>　在含 <code>PMIC辅助工作台.exe</code> 的应用根目录打开 PowerShell，把 <code>eda_server</code> 换成已授权的 SSH 别名。已按<a href="#ch05">第 05 章</a>上传完整组件、从 ZIP 提取三项内容或克隆仓库时，跳到第 2 步。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>ssh eda_server &quot;mkdir -p ~/aw-pmic-tools&quot;
+scp -r EDA导出工具 安装AI技能.py ai-skills eda_server:~/aw-pmic-tools/</code></pre></div>
+<p>保留相对层级。<code>安装AI技能.py</code> 会在同级查找 <code>ai-skills/pmic-workbench/</code> 和 <code>EDA导出工具/</code>，其中的 <code>references/</code> 和 <code>模板/</code> 都要保留。只上传单个转换脚本无法安装技能。</p>
+<p><strong>第 2 步 · 在 Linux EDA 服务器检测并选择安装范围</strong>　用 <code>ssh eda_server</code> 登录，在工具根目录确认 Python 3.9+，检查客户端和已有技能。若从 ZIP 提取，按<a href="#ch05">第 05 章</a>替换工具根目录。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>cd ~/aw-pmic-tools
+python3 --version
+python3 ~/aw-pmic-tools/安装AI技能.py --detect --json</code></pre></div>
+<p>以下两种范围任选一种。先预演，核对回执中的目标路径，确认有写入权限后再执行安装命令。</p>
+<p><strong>A · 当前用户的命令行客户端</strong>　从工具根目录预演。默认选择已检测到的客户端，未发现时使用 <code>~/.codex/skills</code>。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 ~/aw-pmic-tools/安装AI技能.py --install --dry-run</code></pre></div>
+<p>确认目标后安装到当前用户。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 ~/aw-pmic-tools/安装AI技能.py --install</code></pre></div>
+<p><strong>B · 仅指定工程</strong>　把 <code>/work/PMIC_Design_Project</code> 换成工具目录以外的授权工程根目录。预演时确认目标为该工程下的 <code>.agents/skills/pmic-workbench</code>。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 ~/aw-pmic-tools/安装AI技能.py --install --workspace /work/PMIC_Design_Project --dry-run</code></pre></div>
+<p>确认目标后安装到此工程。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 ~/aw-pmic-tools/安装AI技能.py --install --workspace /work/PMIC_Design_Project</code></pre></div>
+<p>若当前目录已是 <code>~/aw-pmic-tools</code>，也可用下面的相对路径逐行预演和安装。已执行 B 的工程无需重复安装。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 安装AI技能.py --install --workspace /work/PMIC_Design_Project --dry-run</code></pre></div>
+<p>确认预演结果后再安装。</p>
+<div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 安装AI技能.py --install --workspace /work/PMIC_Design_Project</code></pre></div>
 <h3>如何确认和撤销</h3>
-<p>重开助手或刷新技能，确认 <code>pmic-workbench</code> 中含 SKILL.md、references、scripts 和 templates。在支持的客户端明确调用 <code>$pmic-workbench</code>，让助手只读转换模板。未自动发现时指向发行包的 <code>AGENTS.md</code> 和 <code>AI接入与协作指南.md</code>。卸载时沿用安装所选的位置，先预演，确认后去掉 <code>--dry-run</code>。</p>
+<p>在 Linux 重新运行 <code>--detect --json</code>，工程安装时追加 <code>--workspace /work/PMIC_Design_Project</code>，核对目标的 <code>status</code> 为 <code>installed</code>。重开助手或刷新技能，确认 <code>pmic-workbench</code> 中含 SKILL.md、references、scripts 和 templates。在支持的客户端明确调用 <code>$pmic-workbench</code>，让助手只读转换模板。未自动发现时，直接引用工具目录内的 <code>ai-skills/pmic-workbench/SKILL.md</code> 和同一技能下的 <code>references/data_contracts.md</code>。</p>
+<p>卸载时沿用安装所选的位置。以下在工具根目录预演卸载工程副本，确认后去掉 <code>--dry-run</code>。</p>
 <div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 安装AI技能.py --uninstall --workspace /work/PMIC_Design_Project --dry-run</code></pre></div>
 </section>
 <section id="ch10" aria-labelledby="h10">

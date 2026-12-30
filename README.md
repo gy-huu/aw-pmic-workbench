@@ -12,8 +12,24 @@
 | `AW-PMIC-Workbench-1.0-Setup-<tag>.exe` | 双击单文件原生安装器，完成后从桌面打开工作台。 |
 | `AW-PMIC-Workbench-1.0-Portable-<tag>.zip` | 免安装便携包。完整解压后双击 `PMIC辅助工作台.exe`。 |
 
-两版均内置独立 Python 3.12 和 `pypdf`，启动时不弹出命令行黑框。默认仅监听本机 `127.0.0.1:18746`。
+**工作台主程序仅在 Windows 运行。** 两版均内置 Windows x64 原生程序、独立 Python 3.12（`runtime\python.exe`）和 `pypdf`，启动时不弹出命令行黑框。工作台默认仅监听本机 `127.0.0.1:18746`，用 Windows DPAPI 加密保存本机凭据。不能用 `.exe` 或 `runtime\` 在 Linux 上启动工作台服务。
 升级时 100% 保留 `%LOCALAPPDATA%\AW-PMIC-Workbench` 下的用户 SQLite 数据。升级前请从托盘彻底退出后台服务。
+
+## Linux EDA 服务器需要哪些文件
+
+仅定位已有库时可直接从 Windows 通过 SSH 只读扫描，无需上传文件。Linux 无需部署工作台主服务，转换和技能安装脚本仅需 Python 3.9+ 标准库，无第三方依赖。
+
+需要导出或安装技能时，在 Windows 安装目录或解压后的便携包根目录执行以下命令，将 `eda_server` 换成获授权的 SSH 主机别名。
+
+```powershell
+ssh eda_server "mkdir -p ~/aw-pmic-tools"
+scp -r EDA导出工具 安装AI技能.py ai-skills eda_server:~/aw-pmic-tools/
+```
+
+若便携 ZIP 已在 Linux，只需从包内 `AW-PMIC-Workbench-1.0/` 提取 `EDA导出工具/`、`安装AI技能.py` 和 `ai-skills/`，在 `~/aw-pmic-tools/` 下保持三项同级。
+
+- 审阅几何或波形时，在 Linux 用 `EDA导出工具/` 导出新的 Virtuoso 几何 JSON 或 Spectre 波形 CSV，取回 Windows 后导入「图纸与验证」。
+- 为服务器侧 Codex 或 Claude Code 安装 `pmic-workbench` 时，在 Linux 执行 `python3 ~/aw-pmic-tools/安装AI技能.py --install`。
 
 ## 6+1 芯片研发生命周期工作区
 
@@ -29,7 +45,7 @@
 
 ## 接续已有设计与跟进作业
 
-「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+在 Windows 主控台打开「⚡ 已有项目局部切入」，可通过免密 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）只读扫描 Linux 上的 `cds.lib` 或 `lib.defs` 以选择库和单元，也可从本地目录接入。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
 
 按 `Alt+A` 打开左下角「芯助」，在「进度」查看跨项目未读收件箱。「对话」查询进度或现行规格时即时返回 `source="local"`，不调用模型。工程咨询走 `assistantModel`，预算 95 秒。「直派局部专项」启动后台 `analysis` 作业。「记入随手记草稿」仅保存待核笔记。「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。
 
@@ -69,10 +85,3 @@ py -B -X utf8 联调/生成PMIC桌面软件.py --source . --out-dir ../dist
 - [Virtuoso/Spectre 只读导出工具](EDA导出工具/README.md)
 - [pmic-workbench AI 技能说明](ai-skills/pmic-workbench/SKILL.md)
 - [模型运行配置说明](docs/模型运行配置.md)
-
-### 当前最新版（`@57d1863`）发行件 SHA-256
-
-| Windows x64 发行件 | SHA-256 |
-| --- | --- |
-| `AW-PMIC-Workbench-1.0-Setup-57d1863.exe` | `6037855d3375d4a875bc2ff0b64b75b2114d63f7e3584bee8fd0738b379f5a12` |
-| `AW-PMIC-Workbench-1.0-Portable-57d1863.zip` | `f93df30a8d30f1a2d012a30beec970cf5ec94e74d0d920b58c3c47ed566bfd98` |

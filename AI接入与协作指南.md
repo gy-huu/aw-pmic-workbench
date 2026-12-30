@@ -48,7 +48,7 @@
 
 ### 1.4　从已有项目或芯助接续
 
-「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。核对库、单元、视图、测试平台与版本后再准备材料。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+在 Windows 主控台打开「⚡ 已有项目局部切入」，可通过免密 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）只读扫描 Linux 上的 `cds.lib` 或 `lib.defs` 以选择库和单元，也可从本地目录接入。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。核对库、单元、视图、测试平台与版本后再准备材料。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
 
 按 `Alt+A` 打开左下角「芯助」，在「进度」查看跨项目未读收件箱。「对话」查询进度或现行规格时即时返回 `source="local"`，不调用模型。工程咨询走 `assistantModel`，预算 95 秒。「直派局部专项」启动后台 `analysis` 作业。「记入随手记草稿」仅保存待核笔记。「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。核对项目 ID、原回复和引用版次。答复只能作待核线索。
 
@@ -58,13 +58,13 @@
 
 ## 2　工具发现与交付路线
 
-**Windows 桌面应用**　发行版按构建标签 `<tag>` 命名。运行 `AW-PMIC-Workbench-1.0-Setup-<tag>.exe` 安装，或完整解压 `AW-PMIC-Workbench-1.0-Portable-<tag>.zip` 后双击 `PMIC辅助工作台.exe`。两版均自带 `runtime\python.exe`，无需另装 Python，包内没有 `.cmd` 启动脚本。`生成PMIC包.py` 只生成脚本试用包，运行它需要自备 Python。
+**Windows 桌面应用**　工作台主程序仅在 Windows 运行。发行版按构建标签 `<tag>` 命名。运行 `AW-PMIC-Workbench-1.0-Setup-<tag>.exe` 安装，或完整解压 `AW-PMIC-Workbench-1.0-Portable-<tag>.zip` 后双击 `PMIC辅助工作台.exe`。两版均内置 Windows x64 原生程序和 `runtime\python.exe`，无需另装 Python，包内没有 `.cmd` 启动脚本。工作台默认仅监听 `127.0.0.1:18746`，用 Windows DPAPI 加密保存本机凭据。不能用 `.exe` 或 `runtime\` 在 Linux 上启动工作台服务。`生成PMIC包.py` 只生成脚本试用包，运行它需要自备 Python。
 
 **托盘与服务状态**　关闭窗口后，服务默认静默常驻 Windows 右下角系统托盘。双击托盘图标或桌面图标可重新打开工作台。空闲 CPU 占用 0% 和双击秒开是设计目标，实际表现取决于本机负载。右键单击托盘图标可切换「开机自动后台静默运行」或选择「彻底退出后台服务」。
 
 **外部 AI 助手调用工作台技能**　双击 `安装AI技能.exe`，或从托盘右键菜单打开「AI 技能安装与状态管理」。安装器在发行包根目录运行时默认选择已存在的 Codex、Claude Code、Gemini / Antigravity 客户端，未发现客户端时安装到 `~/.codex/skills`。每处只管理 `pmic-workbench` 子目录。
 
-在 Windows 桌面版根目录按需执行。`--detect` 按 SHA-256 比对随包文件，`outdated` 表示可升级。Linux EDA 服务器使用获授权的目录和 `python3`（3.9+）。
+在 Windows 桌面版根目录按需执行。`--detect` 按 SHA-256 比对随包文件，`outdated` 表示可升级。
 
 ```cmd
 runtime\python.exe 安装AI技能.py --detect --json
@@ -81,6 +81,18 @@ runtime\python.exe 安装AI技能.py --uninstall --workspace D:\PMIC_Design_Proj
 ```
 
 安装后刷新技能列表或重开会话，在支持的客户端用 `$pmic-workbench` 指定。客户端若不自动发现，显式引用 `ai-skills/pmic-workbench/SKILL.md` 和 `references/data_contracts.md`。不要承诺所有客户端会自动加载同一指令文件。安装目录内带 `scripts/`、`templates/`，完整资源随安装器复制，无需从其他工程猜测依赖。
+
+**Linux EDA 服务器**　无需部署工作台主服务。仅定位已有库时按第 1.4 节只读扫描即可。导出转换和技能安装脚本仅需 Python 3.9+ 标准库，无第三方依赖。需要这些工具时，在 Windows 安装目录或解压后的便携包根目录执行以下命令，`eda_server` 代表获授权的 SSH 主机。
+
+```powershell
+ssh eda_server "mkdir -p ~/aw-pmic-tools"
+scp -r EDA导出工具 安装AI技能.py ai-skills eda_server:~/aw-pmic-tools/
+```
+
+若便携 ZIP 已在 Linux，只需从包内 `AW-PMIC-Workbench-1.0/` 提取 `EDA导出工具/`、`安装AI技能.py` 和 `ai-skills/`，在 `~/aw-pmic-tools/` 下保持三项同级。
+
+- 需要审阅几何或波形时，在 Linux 按第 2.2 节用 `EDA导出工具/` 导出新的 Virtuoso 几何 JSON 或 Spectre 波形 CSV，取回 Windows 后导入「图纸与验证」。
+- 需要为服务器侧 Codex 或 Claude Code 安装 `pmic-workbench` 时，在 Linux 执行 `python3 ~/aw-pmic-tools/安装AI技能.py --install`。
 
 ### 2.1　全局模型技能库 · AI 员工可调用
 
