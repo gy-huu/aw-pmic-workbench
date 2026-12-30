@@ -59,6 +59,13 @@ def _retry_move(operation, target):
     return operation(target)
 
 
+def _durable_write(path, data):
+    with path.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def _slug(name):
     key = unicodedata.normalize("NFKC", name).casefold()
     slug = re.sub(r"[\W_]+", "-", key).strip("-")
@@ -297,13 +304,21 @@ def _local():
 
 
 class SkillLibrary:
-    def __init__(self, root, protect):
+    def __init__(self, root, protect, *, committed=None):
         self.root = Path(os.path.abspath(root))
         _need(not self.root.drive.startswith("\\\\"), "技能库需要本机目录。")
         self.registry = self.root / "registry.json"
         self.protect = protect
+        self._pending = self.root / ".pending-import"
+        self._committed = committed
+        self._importing = False
 
     def _index(self):
+        if not self._importing and self._pending.exists():
+            self.recover()
+        return self._read_index()
+
+    def _read_index(self):
         try:
             index = json.loads(_read(self.registry, MAX_INDEX))
         except FileNotFoundError:
@@ -323,6 +338,29 @@ class SkillLibrary:
         with _LOCK:
             return sorted(self._index()["skills"].values(), key=lambda s: s["name"].casefold())
 
+    def preload_snapshot(self, ids, roles, excluded=()):
+        """Bind role grants and preloaded bodies to one locked registry snapshot."""
+        with _LOCK:
+            index = self._index()
+            enabled = {sid: s for sid, s in index["skills"].items()
+                       if s["enabled"] and sid not in excluded}
+            remaining = dict.fromkeys(roles, core_jobs.PRELOAD_BUDGET)
+            preloads = {role: [] for role in remaining}
+            bodies = {}
+            for sid in ids:
+                skill = enabled.get(sid)
+                if not skill:
+                    continue
+                for role, budget in remaining.items():
+                    if budget <= 0 or (skill["roles"] and role not in skill["roles"]):
+                        continue
+                    if sid not in bodies:
+                        bodies[sid] = self._contents(index, sid)[0]["body"]
+                    body = bodies[sid][:budget]
+                    preloads[role].append(dict(name=skill["name"], body=body))
+                    remaining[role] -= len(body)
+            return sorted(enabled.values(), key=lambda s: s["name"].casefold()), preloads
+
     @staticmethod
     def _summary(index, sid, expected=None):
         skill = index["skills"].get(sid) if type(sid) is str else None
@@ -338,7 +376,7 @@ class SkillLibrary:
             refs = _references({p: _read(folder / _reference(p)) for p in skill["refFiles"]})
         except OSError:
             raise ValueError(_CHANGED) from None
-        _need(core_jobs.fingerprint([skill, doc["markdown"], refs]) == index["digests"][sid], _CHANGED)
+        _need(core_jobs.fingerprint([skill, doc["markdown"], refs]) == index["digests"].get(sid), _CHANGED)
         return doc, refs
 
     def get(self, sid):
@@ -405,7 +443,7 @@ class SkillLibrary:
             installed_by_slug = {_slug(s["name"]): s for s in self.summaries()}
         return dict(_external_preview(doc, refs, installed_by_slug, origin, origin, True), aiGenerated=True)
 
-    def inspect_skill_entries(self, raw_entries, *, root_name=""):
+    def inspect_skill_entries(self, raw_entries, *, root_name="", incomplete_roots=()):
         """Reserve bundle paths before decoding so rejected bundles never become knowledge cards."""
         entries = list(raw_entries)
         roots = {}
@@ -414,6 +452,7 @@ class SkillLibrary:
             if name.casefold() == "skill.md":
                 roots.setdefault(root.casefold(), []).append((path, data))
         claimed = set()
+        incomplete = set(incomplete_roots)
         by_root = {}
         for path, data in entries:
             parts = path.split("/")
@@ -424,6 +463,8 @@ class SkillLibrary:
                         claimed.add(path)
                         if i == len(parts) - 2:
                             by_root.setdefault(root, []).append((path, data))
+                        else:
+                            incomplete.add(root)
                         break
 
         installed = {_slug(s["name"]): s for s in self.summaries()}
@@ -447,7 +488,7 @@ class SkillLibrary:
                 _need(path.count("/") <= 5 and len(docs) == 1, "技能目录过深或 SKILL.md 重名。")
                 _need(len(data) <= MAX_BYTES, "技能文件不能超过 2 MiB。")
                 refs, omitted = _folder_references(by_root.get(key, []))
-                fallback = root.rsplit("/", 1)[-1] or root_name
+                fallback = root.rsplit("/", 1)[-1] or ("" if root_name.casefold() == "skill.md" else root_name)
                 doc, refs, synthesized = self._external_bundle(data.decode("utf-8-sig"), refs, fallback)
             except UnicodeError:
                 skipped.append(dict(file=label, reason="技能和参考文件须使用 UTF-8。"))
@@ -457,7 +498,12 @@ class SkillLibrary:
                 continue
             if omitted:
                 skipped.append(dict(file=path, reason=f"已略过 {omitted} 个超出数量或字数上限的参考文件。"))
-            skills.append(_external_preview(doc, refs, installed, path, root, synthesized))
+            preview = _external_preview(doc, refs, installed, path, root, synthesized)
+            if omitted or key in incomplete:
+                preview["incomplete"] = True
+                if not omitted:
+                    skipped.append(dict(file=path, reason="参考目录超过扫描深度或未完整读取，技能包不完整，无法覆盖已装技能。"))
+            skills.append(preview)
         return skills, claimed, skipped
 
     def discover(self):
@@ -475,7 +521,9 @@ class SkillLibrary:
     def _prepare(self, index, action, d, previous):
         if action == "importSkill":
             markdown, refs = _upload(d)
-            doc = _parse(markdown)
+            direct_heading = (d["fileName"].casefold() == "skill.md" and not markdown.startswith("---")
+                              and re.search(r"^[ \t]{0,3}#[ \t]+\S", markdown, re.M))
+            doc = _parse(markdown, fallback_name="" if direct_heading else None)
             origin = "upload"
         elif action == "importLocalSkill":
             candidate = next(((doc, refs) for key, _, doc, refs in _local() if key == d.get("key")), None)
@@ -522,8 +570,112 @@ class SkillLibrary:
         index["digests"][sid] = core_jobs.fingerprint([skill, doc["markdown"], refs])
         return skill, (sid, {"SKILL.md": doc["markdown"], **refs}, bool(previous))
 
+    def _replay_import(self, index, request, signature, count):
+        key = sha256(request.encode()).hexdigest()
+        receipt = index["requests"].get(key)
+        if type(receipt) is not list or len(receipt) != 3 or receipt[0] != signature:
+            raise Conflict("同一请求编号不可用于不同操作，或技能回执已变化。")
+        _, ids, revs = receipt
+        _need(type(ids) is list and type(revs) is list and len(ids) == len(revs) == count
+              and all(core_jobs.match(core_jobs.SKILL, sid) for sid in ids) and len(set(ids)) == count
+              and all(type(rev) is int for rev in revs), _CHANGED)
+        saved = []
+        for sid, rev in zip(ids, revs):
+            saved.append(self._summary(index, sid, rev))
+            self._contents(index, sid)  # Recompute the installed document and reference digest.
+        return saved
+
+    def verify_import(self, request, signature, saved):
+        with _LOCK:
+            if self._replay_import(self._index(), request, signature, len(saved)) != saved:
+                raise Conflict(_CHANGED)
+
+    def _registry_bytes(self):
+        try:
+            return _read(self.registry, MAX_INDEX).encode("utf-8")
+        except FileNotFoundError:
+            return b""
+
+    def _finish_import(self):
+        # Retire the journal atomically before best-effort cleanup of its contents.
+        retired = self.root / (".retired-" + uuid.uuid4().hex)
+        _retry_move(self._pending.rename, retired)
+        shutil.rmtree(retired, ignore_errors=True)
+
+    def recover(self):
+        """Resolve an interrupted import by the same request and fingerprint in SQLite."""
+        with _LOCK:
+            if self._importing or not self._pending.exists():
+                return
+            _need(self._committed is not None, "技能导入待恢复，请重新打开工作台。")
+            plan = json.loads(_read(self._pending / "plan.json"))
+            self._settle_import(plan, self._committed(plan["request"], plan["signature"]))
+
+    def _settle_import(self, plan, committed):
+        # A missing backup means the original was never moved or was already restored.
+        changes = plan["changes"]
+        _need(type(changes) is dict and 0 < len(changes) <= 120
+              and all(core_jobs.match(core_jobs.SKILL, sid) and type(replace) is bool
+                      for sid, replace in changes.items()), "技能恢复记录无效。")
+        current = sha256(self._registry_bytes()).hexdigest()
+        if committed:
+            _need(current == plan["after"], _CHANGED)
+            self._replay_import(self._read_index(), plan["request"], plan["signature"], len(changes))
+        else:
+            _need(current in (plan["before"], plan["after"]), _CHANGED)
+            for sid, replace in changes.items():
+                folder, backup = self.root / sid, self._pending / (".backup-" + sid)
+                if replace and not backup.exists():
+                    continue
+                if folder.exists():
+                    _checked(folder)
+                    _retry_move(folder.rename, self._pending / (".discard-" + sid))
+                if replace:
+                    _checked(backup)
+                    _retry_move(backup.rename, folder)
+            if current != plan["before"]:
+                if plan["before"] == sha256(b"").hexdigest():
+                    _retry_move(Path.unlink, self.registry)
+                else:
+                    prior = self._pending / "prior"
+                    _need(sha256(_read(prior, MAX_INDEX).encode()).hexdigest() == plan["before"], _CHANGED)
+                    _retry_move(prior.replace, self.registry)
+        self._finish_import()
+
     @contextmanager
-    def _commit(self, index, updates, *, restore_registry=False):
+    def _publish_import(self, stage, updates, request, signature, payload):
+        """Publish the journal before any swap. Keep it separate from staging until DB commit."""
+        prior = self._registry_bytes()
+        plan = dict(request=request, signature=signature, before=sha256(prior).hexdigest(),
+                    after=sha256(payload).hexdigest(), changes={sid: replace for sid, _, replace in updates})
+        if prior:
+            _durable_write(stage / "prior", prior)
+        _durable_write(stage / "plan.json", _dump(plan).encode())
+        _retry_move(stage.rename, self._pending)
+        self._importing = True
+        published = False
+        try:
+            for sid, _, replace in updates:
+                folder = self.root / sid
+                if replace:
+                    _checked(folder)
+                    _retry_move(folder.rename, self._pending / (".backup-" + sid))
+                _retry_move((self._pending / sid).rename, folder)
+            _retry_move((self._pending / "registry").replace, self.registry)
+            published = True
+            yield
+        except BaseException:
+            # An exception while closing the DB can follow an already successful commit.
+            committed = published and self._committed is not None and self._committed(request, signature)
+            self._settle_import(plan, committed)
+            raise
+        else:
+            self._finish_import()
+        finally:
+            self._importing = False
+
+    @contextmanager
+    def _commit(self, index, updates, *, transaction=None):
         # Stage all directories before swapping any of them, then publish a single index.
         for path in (*reversed(self.root.parents), self.root):
             try:
@@ -537,13 +689,14 @@ class SkillLibrary:
                 for name, content in files.items():
                     target = stage / sid / name
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(content.encode("utf-8"))
+                    _durable_write(target, content.encode("utf-8"))
             payload = _dump(index).encode("utf-8")
             _need(len(payload) <= MAX_INDEX, "技能库索引过大。")
-            (stage / "registry").write_bytes(payload)
-            prior = stage / "prior"
-            if restore_registry and self.registry.exists():
-                prior.write_bytes(_read(self.registry, MAX_INDEX).encode("utf-8"))
+            _durable_write(stage / "registry", payload)
+            if transaction is not None:
+                with self._publish_import(stage, updates, *transaction, payload):
+                    yield
+                return
             backups = []
             with ExitStack() as undo:
                 for sid, files, replace in updates:
@@ -559,17 +712,12 @@ class SkillLibrary:
                         _retry_move(new.rename, folder)
                         undo.callback(_retry_move, folder.rename, new)
                 _retry_move((stage / "registry").replace, self.registry)
-                if restore_registry:
-                    if prior.exists():
-                        undo.callback(_retry_move, prior.replace, self.registry)
-                    else:
-                        undo.callback(Path.unlink, self.registry)
                 yield
                 undo.pop_all()
             for backup in backups:
                 shutil.rmtree(backup, ignore_errors=True)
 
-    def import_bundles(self, items, *, enabled=True, request_id=None, rollback=None):
+    def import_bundles(self, items, *, enabled=True, request_id=None, request_fingerprint=None, rollback=None):
         """Pass an outer ExitStack to hold the lock and backups until the card transaction commits."""
         _need(type(items) is list and 0 < len(items) <= 120 and all(type(d) is dict for d in items),
               "请选择 1 至 120 个技能包。")
@@ -578,15 +726,13 @@ class SkillLibrary:
             stack = local if rollback is None else rollback
             stack.enter_context(_LOCK)
             index = self._index()
+            signature = request_fingerprint or core_jobs.fingerprint(["importExternalLibrary", enabled, items])
+            req = ""
             if request_id is not None:
                 req = _text(request_id, 128, "请求编号", required=True)
                 key = sha256(req.encode()).hexdigest()
-                signature = core_jobs.fingerprint(["importExternalLibrary", enabled, items])
                 if key in index["requests"]:
-                    digest, ids, revs = index["requests"][key]
-                    if digest != signature:
-                        raise Conflict("同一请求编号不可用于不同操作。")
-                    return [self._summary(index, sid, rev) for sid, rev in zip(ids, revs)]
+                    return self._replay_import(index, req, signature, len(items))
             installed = {_slug(s["name"]): s for s in index["skills"].values()}
             saved, updates, seen = [], [], set()
             for item in items:
@@ -599,6 +745,7 @@ class SkillLibrary:
                 if "existingId" in item and item["existingId"] != previous.get("id", ""):
                     raise Conflict(_CHANGED)
                 if previous:
+                    _need(item.get("incomplete", False) is False, "技能包不完整，无法覆盖已装技能。")
                     if expected is None:
                         raise Conflict(_CHANGED)
                     _check_revision(previous, expected)
@@ -610,7 +757,8 @@ class SkillLibrary:
             index["stamp"] += 1
             if request_id is not None:
                 index["requests"][key] = [signature, [s["id"] for s in saved], [s["rev"] for s in saved]]
-            stack.enter_context(self._commit(index, updates, restore_registry=rollback is not None))
+            tx = (req, signature) if rollback is not None else None
+            stack.enter_context(self._commit(index, updates, transaction=tx))
             return saved
 
     def mutate(self, action, d):
@@ -628,6 +776,7 @@ class SkillLibrary:
                     if not rev:
                         return dict(id=sid)
                     _need(self._summary(index, sid)["rev"] == rev, _CHANGED)
+                    self._contents(index, sid)
                     return dict(skill=index["skills"][sid])
             previous = {}
             if "id" in d or action in ("toggleSkill", "deleteSkill"):

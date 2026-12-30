@@ -38,8 +38,9 @@ from design_gate import DOMAINS
 ACTIONS = {
     "collabAddresses": set(),
     "collabClearCorruptKeys": {"confirmed"},
-    "collabHost": {"ip", "port", "name", "domains", "autoShareCards"},
+    "collabHost": {"ip", "port", "name", "domains", "autoShareCards", "shareArchitecture"},
     "collabRebind": {"ip", "port"},
+    "collabRetarget": {"ip", "port", "code"},
     "collabPublishArch": {"rev"},
     "collabInvite": set(),
     "collabInspect": {"code"},
@@ -1160,8 +1161,8 @@ class _Runtime:
 
     def start(self, target, *args):
         worker = threading.Thread(target=target, args=args, daemon=True, name="aw-collab-" + target.__name__)
-        self.threads.append(worker)
         worker.start()
+        self.threads.append(worker)
 
     def notify_workers(self):
         self.kick.set()
@@ -1240,9 +1241,18 @@ class Collaboration:
     def _start(self, room, runtime=None):
         project = room["project"]
         self.gate.wal = True
+        previous = self.rooms.get(project)
         runtime = self.rooms[project] = runtime or _Runtime(room)
         try:
             self.unavailable_rooms.discard(project)
+            if previous and not previous.stop.is_set():
+                # A live endpoint swap runs inside the receipt transaction. Recovery
+                # owns a separate writer and has already run for this same seat.
+                runtime.recovery_issue = previous.recovery_issue
+                runtime.unmark_issue = previous.unmark_issue
+                runtime.architecture_pending = previous.architecture_pending
+                self._start_workers(room, runtime)
+                return
             member = room["roster"].get(room["member"])
             if not member or room["last_seq"] < room["initial_seq"]:
                 self._clean_peer_materials(project)
@@ -1267,14 +1277,10 @@ class Collaboration:
                 self._recover_publications(project)
             if runtime.is_host:
                 runtime.restore_poll_nonces(self.store)
-                runtime.start(self._listen, runtime, room)
-            else:
-                if member and room["last_seq"] >= room["initial_seq"]:
-                    # Recover a shutdown between committing the cursor and seeding the local copy.
-                    self._seed_architecture(runtime)
-                for lane in ("poll", "push"):
-                    runtime.start(self._replicate, runtime, room, lane)
-            self._signal(project)
+            elif member and room["last_seq"] >= room["initial_seq"]:
+                # Recover a shutdown between committing the cursor and seeding the local copy.
+                self._seed_architecture(runtime)
+            self._start_workers(room, runtime)
         except BaseException:
             self.rooms.pop(project, None)
             self.unavailable_rooms.add(project)
@@ -1283,6 +1289,14 @@ class Collaboration:
             if runtime.server:
                 runtime.server.server_close()
             raise
+
+    def _start_workers(self, room, runtime):
+        if runtime.is_host:
+            runtime.start(self._listen, runtime, room)
+        else:
+            for lane in ("poll", "push"):
+                runtime.start(self._replicate, runtime, room, lane)
+        self._signal(room["project"])
 
     def _bind(self, rt, ip, port):
         def accept(room, member, path, packet):
@@ -1301,6 +1315,8 @@ class Collaboration:
                             return
                         rt.server = server
                 with self.lock:
+                    if rt.stop.is_set():
+                        return
                     rt.online, rt.connection_issue = True, ""
                     self._signal(rt.project)
                 rt.server.timeout = 0.05
@@ -1324,10 +1340,17 @@ class Collaboration:
                 client.close()
             rooms = list(self.rooms.values())
             for rt in rooms:
-                rt.interrupt()
+                try:
+                    rt.interrupt()
+                except Exception:
+                    # Still attempt finish() for this room and all others.
+                    continue
             self.changed.notify_all()
         for rt in rooms:
-            rt.finish()
+            try:
+                rt.finish()
+            except Exception:
+                continue
 
     def project_delete_blockers(self, pid) -> list[str]:
         store._identifier(pid, "P")
@@ -1454,6 +1477,20 @@ class Collaboration:
                 (project_id,),
             ).fetchone()
             return bool(row and row["member"] not in json.loads(row["roster"]))
+
+    def removed_member_projects(self, db=None) -> set[str]:
+        """Read the same completed-replay seats as is_removed_member in one snapshot."""
+        if db is None:
+            return set()
+        try:
+            return {row[0] for row in db.execute(
+                """SELECT project FROM collab_rooms AS r WHERE last_seq>=initial_seq
+                   AND NOT EXISTS (SELECT 1 FROM json_each(r.roster) WHERE key=r.member)"""
+            )}
+        except sqlite3.OperationalError as exc:
+            if str(exc) == "no such table: collab_rooms":
+                return set()
+            raise
 
     def approver_identity(self, project):
         me = self.identity(project)
@@ -1623,6 +1660,8 @@ class Collaboration:
         self.keys.require_available()
         project, ip, port = d["projectId"], d["ip"], d.get("port", 0)
         _need(type(d.get("autoShareCards", False)) is bool, "是否自动共享项目知识应为布尔值。")
+        share_arch = d.get("shareArchitecture", bool(d.get("autoShareCards", False)))
+        _need(type(share_arch) is bool, "是否共享项目架构应为布尔值。")
         _match(project not in self.rooms, "本项目已在协同房间内。")
         _match(project not in self._pairings.values(), "本项目正在配对，请稍候。")
         # Reject placeholders before binding, then recheck in the publication transaction.
@@ -1643,6 +1682,7 @@ class Collaboration:
                 self._seat_event(db, project, {key: member})
                 if d.get("autoShareCards"):
                     self._auto_share_cards(db, project)
+                if share_arch:
                     with _bundle_item(db, "aw_bundle_architecture"):
                         self._publish_architecture(db, project, member)
                 saved = _room(db, project)
@@ -1683,65 +1723,82 @@ class Collaboration:
 
     def _rebind(self, d, cleanup):
         project = store._identifier(d.get("projectId"), "P")
-        ip, port = d.get("ip"), d.get("port")
         rid = store._request_id(d.get("requestId"))
         fingerprint = hashlib.sha256(peer.wire(d)).hexdigest()
-
-        def bind(replacement):
-            try:
-                replacement.server = self._bind(replacement, ip, port)
-            except OSError:
-                raise ValueError("无法监听所选内网地址，请核对本机网卡和端口占用。") from None
-            cleanup.callback(replacement.server.server_close)
-
+        ip, port = d.get("ip"), d.get("port")
         with self.lock:
             _need(not self.closed, "工作台正在关闭。")
             self.core._ensure_open(project)
             self.keys.require_available()
             rt = self.rooms.get(project)
-            _match(rt and rt.is_host, "只有协同主机可更换监听地址。")
-            with self.store._open() as db:
-                prior = self.store._receipt(db, rid, fingerprint)
-                if prior:
-                    return prior
-                room = _room(db, project)
-            replacement = _Runtime(room)
-            # Reserve a different endpoint first. A busy port must not disrupt a working room.
-            if (ip, port) != (room["ip"], room["port"]):
-                bind(replacement)
+            if d["action"] == "collabRetarget":
+                _match(rt and not rt.is_host and not self.is_removed_member(project),
+                       "只有仍在团队中的非主机成员可更新主机地址。")
             else:
-                peer.endpoint(ip, port, allow_loopback=self.allow_loopback, bind=True)
-                _need(ip in peer.local_addresses(allow_loopback=self.allow_loopback), "请选择本机当前可用的内网地址。")
+                _match(rt and rt.is_host, "只有协同主机可更换监听地址。")
             was_paused = rt.stop.is_set()
-            rt.interrupt()
-            self._signal(project)
-        # The old listener and long polls need the desk lock to exit. Persist their
-        # replay window before starting a replacement, including on the same port.
-        rt.finish()
-        with self.lock:
-            _need(not self.closed, "工作台正在关闭。")
-            self.core._ensure_open(project)
-            self.keys.require_available()
+            replacement = None
             try:
                 with self.store._open(write=True) as db:
                     prior = self.store._receipt(db, rid, fingerprint)
                     if prior:
                         return prior
-                    _match(self.rooms.get(project) is rt, "协同监听已变化，请刷新后重试。")
-                    if not replacement.server:
-                        bind(replacement)
-                    answer = dict(ok=True, ip=ip, port=replacement.server.server_port)
-                    # host is the immutable host member ID. The endpoint lives in ip/port.
-                    db.execute("UPDATE collab_rooms SET ip=?,port=? WHERE project=?", (ip, answer["port"], project))
+                    room = _room(db, project)
+                    replacement = _Runtime(room)
+                    if not rt.is_host:
+                        if "code" in d:
+                            _need("ip" not in d and "port" not in d, "请只提交配对码或主机地址与端口。")
+                            ip, port, room_id, _ = peer.parse_invite(d["code"], allow_loopback=self.allow_loopback)
+                            _match(room_id == room["room"], "配对码与当前协同房间不符。")
+                        else:
+                            peer.endpoint(ip, port, allow_loopback=self.allow_loopback)
+                    elif was_paused or (rt.server and (ip, port) == (room["ip"], room["port"])):
+                        # A paused room must not even reserve a socket. Port zero
+                        # keeps the last chosen port so peers have a usable address.
+                        peer.endpoint(ip, port, allow_loopback=self.allow_loopback, bind=True)
+                        _need(ip in peer.local_addresses(allow_loopback=self.allow_loopback),
+                              "请选择本机当前可用的内网地址。")
+                        if port == 0:
+                            port = room["port"]
+                            peer.endpoint(ip, port, allow_loopback=self.allow_loopback)
+                        if not was_paused:
+                            # The requested endpoint already owns the exclusive listener.
+                            replacement = rt
+                    else:
+                        try:
+                            replacement.server = self._bind(replacement, ip, port)
+                        except OSError:
+                            raise ValueError("无法监听所选内网地址，请核对本机网卡和端口占用。") from None
+                        port = replacement.server.server_port
+                    answer = dict(ok=True, ip=ip, port=port)
+                    db.execute("UPDATE collab_rooms SET ip=?,port=? WHERE project=?", (ip, port, project))
                     db.execute("INSERT INTO requests VALUES(?,?,?)", (rid, fingerprint, _dump(answer)))
-                    saved = _room(db, project)
+                    if was_paused:
+                        replacement.stop.set()
+                    elif replacement is not rt:
+                        # Both replication lanes and the listener take the desk lock
+                        # before doing work. Keep the old runtime live through COMMIT.
+                        saved = dict(room, ip=ip, port=port)
+                        self._start(saved, replacement)
+                        _match(self.rooms.get(project) is replacement and not replacement.stop.is_set(),
+                               "协同连接启动失败，请重试。")
             except BaseException:
-                cleanup.close()
-                if not was_paused and self.rooms.get(project) is rt:
-                    self._start(room)
+                if replacement is not None and replacement is not rt:
+                    self.rooms[project] = rt
+                    self.unavailable_rooms.discard(project)
+                    replacement.interrupt()
+                    cleanup.callback(replacement.finish)
                 raise
-            cleanup.pop_all()  # _start owns the socket, including on failure.
-            self._start(saved, replacement)
+            if replacement is not rt:
+                if rt.is_host and not was_paused:
+                    # Transfer the live replay window and its sole persistence owner.
+                    replacement.poll_nonces = rt.poll_nonces
+                    replacement._poll_store, rt._poll_store = rt._poll_store, None
+                self.rooms[project] = replacement
+                rt.interrupt()
+                self._signal(project)
+                # Workers may need the desk lock to exit.
+                cleanup.callback(rt.finish)
             return answer
 
     def _invite(self, project):
@@ -3312,6 +3369,9 @@ class Collaboration:
                                 packet = _outgoing_packet(db, pid, json.loads(row["body"]))
                         else:
                             after = _room(db, pid)["last_seq"]
+                            # A retargeted replica may already be current. Confirm
+                            # reachability before entering the first long poll.
+                            wait = 20 if rt.online or not after else 0
                 if lane == "push":
                     if row is None:
                         if rt.unmark_issue:
@@ -3329,7 +3389,7 @@ class Collaboration:
                         delay = _backoff(wake, delay)
                         continue
                 else:
-                    result = client.send(f"/peer/poll?after={after}&wait=20", dict(after=after, wait=20))
+                    result = client.send(f"/peer/poll?after={after}&wait={wait}", dict(after=after, wait=wait))
                     if result.get("released"):
                         # A long poll can predate the leave command. Recheck the
                         # durable outbox before treating a release as host removal.
@@ -3398,13 +3458,21 @@ class Collaboration:
         deferred_marks = self._auto_share_materials(db, project, owner_me, parent_id)
         return bundled_cards, deferred_marks
 
-    def share_adopted(self, db, project, adopted):
+    def share_adopted(self, db, project, adopted) -> int:
+        status = self.share_adopted_status(db, project, adopted)
+        return status["sharedCount"] + status["queuedCount"]
+
+    def share_adopted_status(self, db, project, adopted) -> dict:
         """Publish only this batch's approved project heads within its receipt transaction."""
-        if not can_approve_knowledge(_me(_room(db, project))):
-            return 0
+        room = _room(db, project)
+        if not can_approve_knowledge(_me(room)):
+            return dict(sharedCount=0, queuedCount=0)
         selected = {item["id"]: item["rev"] for item in adopted
                     if item["library"] == "project" and item["state"] == "active"}
-        return len(self._auto_share_cards(db, project, selected=selected))
+        count = len(self._auto_share_cards(db, project, selected=selected))
+        if room["member"] == room["host"]:
+            return dict(sharedCount=count, queuedCount=0)
+        return dict(sharedCount=0, queuedCount=count)
 
     def _auto_share_cards(self, db, project, *, preferred_domain="", parent_id=None, takeover_id=None, selected=None):
         shared = {row[0] for row in db.execute("SELECT id FROM collab_cards WHERE project=?", (project,))}
@@ -3639,7 +3707,7 @@ class Collaboration:
             return self._join(d)
         if action == "collabInvite":
             return self._invite(project)
-        if action == "collabRebind":
+        if action in ("collabRebind", "collabRetarget"):
             with ExitStack() as cleanup:
                 return self._rebind(d, cleanup)
         with self.lock:

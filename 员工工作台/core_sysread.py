@@ -561,7 +561,7 @@ def read_system_files(
                 limited = True
                 break
             before = len(audit)
-            listed = 0
+            listed = scanned = 0
             try:
                 directory = locate(alias)
                 for name, size in _tree(directory, limits, stop=stop, deadline=deadline):
@@ -579,6 +579,7 @@ def read_system_files(
                         break
                     except (OSError, ValueError):
                         continue
+                    scanned += 1
                     first = last = 0
                     for number, line in enumerate(_checked_lines(_lines(text), stop, deadline), 1):
                         snippet = _search_snippet(line, terms, stop, deadline)
@@ -604,9 +605,10 @@ def read_system_files(
             if listed:
                 audit.append(dict(_audit(op, alias, status="listed"), count=listed))
             elif len(audit) == before:
-                audit.append(_audit(op, alias, status="limit" if limited else "empty"))
-            if limits["limited"] or limited:
-                limited = True
+                no_scan = limited or (limits["limited"] and not scanned)
+                audit.append(_audit(op, alias, status="limit" if no_scan else "empty"))
+            limited = limited or limits["limited"]
+            if limited:
                 break
     _check_active(stop, deadline)
     return dict(text="".join(output), audit=audit, limited=limited)

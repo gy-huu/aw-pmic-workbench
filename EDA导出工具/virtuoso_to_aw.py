@@ -50,13 +50,20 @@ def scalar(x):
     return x is None or isinstance(x, str) or finite(x)
 
 
-def check_tree(obj, depth=0):
+def check_params(params):
+    require(type(params) is dict and all(type(x) in (str, int) or (type(x) is float and math.isfinite(x))
+                                         for x in params.values()), "params 需要文字或有限数值的参数字典")
+
+
+def check_tree(obj, depth=0, is_params=False):
     """Also apply the limits in design_gate._geometry to opaque extra fields."""
     require(depth <= 24, "JSON 嵌套过深")
+    if is_params:
+        check_params(obj)
     if isinstance(obj, dict):
         for k in obj:
             require(k.strip() and len(k) <= 256 and not BAD_SINGLE_LINE.search(k), "几何字段名无效")
-        return 1 + sum(check_tree(x, depth + 1) for x in obj.values())
+        return 1 + sum(check_tree(v, depth + 1, not is_params and k == "params") for k, v in obj.items())
     if isinstance(obj, list):
         return 1 + sum(check_tree(x, depth + 1) for x in obj)
     if isinstance(obj, str):
@@ -182,6 +189,7 @@ def normalize(data, layers, limit):
         devices = records(v, "instances")
         # Check even objects that will be clipped or filtered out.
         for inst in devices:
+            check_params(inst.get("params", {}))
             for key in DEVICE_KEYS:
                 require(scalar(inst.get(key)), f"实例参数 {key} 须为标量")
         fill_ids(v, devices)
@@ -190,9 +198,7 @@ def normalize(data, layers, limit):
         remaining -= len(v["instances"])
         for inst in v["instances"]:
             box(inst)
-            params = inst.setdefault("params", {})
-            require(isinstance(params, dict) and all(scalar(x) for x in params.values()),
-                    "params 需要标量参数字典")
+            inst.setdefault("params", {})
             for pin in records(inst, "pins"):
                 xy = [pin.get("x"), pin.get("y")]
                 require(xy == [None, None] or point(xy), "引脚必须同时提供 x、y 或均留空")
@@ -362,7 +368,7 @@ def statements(text, dialect, start_line=1):
             yield dialect, statement, statement_line
 
 
-def assignments(line, *, dialect="spice", allow_off=False):
+def assignments(line, *, dialect="spice", allow_off=False, subckt=False):
     hits = []
     for i in outer_indices(line):
         if i == 0 or line[i - 1].isspace() or line[i - 1] == ",":
@@ -371,13 +377,14 @@ def assignments(line, *, dialect="spice", allow_off=False):
                 hits.append(match)
     prefix = line[:hits[0].start()] if hits else line
     params = {}
-    model_index = None
+    cdl_model = None
     for i, hit in enumerate(hits):
         end = hits[i + 1].start() if i + 1 < len(hits) else len(line)
         value = line[hit.end():end].strip().rstrip(",").rstrip()
         if hit["model"]:  # CDL $[MODEL] may occur before or after $KEY attributes.
-            model_index = len(words(prefix))
-            params["model"] = hit["model"]
+            cdl_model = (len(words(prefix)), hit["model"])
+            if not subckt:
+                params["model"] = hit["model"]
             prefix += " " + value
         else:
             require(value, f"{hit['key']} 缺少参数值")
@@ -387,11 +394,15 @@ def assignments(line, *, dialect="spice", allow_off=False):
                 if (len(fields) == 2 and fields[1].lower() == "off"
                         and fields[0][-1] not in "+-*/%^=<>!&|?:~"):  # e.g. en ? ON : OFF
                     value, params["off"] = fields[0], "OFF"
-            key = hit["key"] if dialect == "spectre" else hit["key"].lower()
+            key = hit["key"]
+            if subckt and key.lower().startswith("params:"):
+                key = key[7:]
+            if dialect == "spice" and not (subckt and key.lower() == "model"):
+                key = key.lower()
             if dialect == "spectre":
                 require(key not in params, f"重复参数赋值：{hit['key']}")
             params[key] = value
-    return prefix.strip(), params, model_index
+    return prefix.strip(), params, cdl_model
 
 
 def words(s):
@@ -572,10 +583,6 @@ def spice_device(name, args, params, *, pin_count=None, diagnostics=None):
     if k in "qd" and len(args) > (pin_count or 0) and args[-1].lower() == "off":
         args.pop()
         params["off"] = "OFF"
-    if k == "x" and model:
-        return model, args[:pin_count]
-    if k == "x" and len(args) >= 2:
-        return args[-1], args[:-1]
     if k == "s" and len(args) >= (4 if model else 5):
         # Sname n+ n- nc+ nc- model [ON|OFF]
         rest = args[4:] if model else args[5:]
@@ -659,12 +666,26 @@ def spice_device(name, args, params, *, pin_count=None, diagnostics=None):
     return None, []
 
 
-def device(line, cells, dialect, diagnostics=None):
+def device(line, cells, dialect, diagnostics=None, *, numeric_substrates=None):
     kind = line[0].lower()
-    prefix, params, model_index = assignments(
-        line, dialect=dialect, allow_off=kind in "mj" or (dialect == "spice" and kind in "qd"))
+    subckt = dialect == "spice" and kind == "x"
+    prefix, params, cdl_model = assignments(
+        line, dialect=dialect, subckt=subckt, allow_off=kind in "mj" or (dialect == "spice" and kind in "qd"))
     match = pin_list(prefix, dialect)
-    if match:
+    if subckt:
+        # MODEL= is an ordinary X instance parameter. Only $[master] marks
+        # a CDL master, otherwise the positional master follows the pins.
+        if match:
+            name, nets, tail = match
+            master = cdl_model[1] if cdl_model else (tail[0] if tail else None)
+        else:
+            parts = words(prefix)
+            if not parts:
+                return None
+            name = parts[0]
+            boundary, master = cdl_model or (-1, parts[-1])
+            nets = parts[1:boundary]
+    elif match:
         name, nets, parts = match
         if dialect == "spice" and ((kind in TWO_PIN and len(nets) == 2)
                                    or (kind in PASSIVE and len(nets) == 3)
@@ -717,7 +738,8 @@ def device(line, cells, dialect, diagnostics=None):
                     break
         else:
             pin_count = None
-            if model_index is not None:
+            if cdl_model:
+                model_index = cdl_model[0]
                 # Everything before $[MODEL] after the instance name is a node,
                 # except a passive's optional value (A B [SUB] value $[MODEL]).
                 pin_count = model_index - 1
@@ -725,6 +747,9 @@ def device(line, cells, dialect, diagnostics=None):
                     if (model_index == len(parts) >= 4 and parts[3] != "0"
                             and SPICE_AREA.fullmatch(parts[3]) and kind not in params):
                         pin_count = 2
+                        if (numeric_substrates is not None and len(parts) == 5
+                                and parts[3].isdecimal() and SPICE_AREA.fullmatch(parts[4])):
+                            numeric_substrates.append((name, parts[3], parts[4]))
                     else:
                         pin_count = min(pin_count, 3)
             master, nets = spice_device(name, parts[1:], params, pin_count=pin_count, diagnostics=diagnostics)
@@ -767,7 +792,7 @@ def device(line, cells, dialect, diagnostics=None):
         pins = ["D", "G", "S", "B", "SUB"]
     elif spice_kind == "q" or (infer_transistor and model.startswith(("bjt", "npn", "pnp"))):
         pins = ["C", "B", "E", "SUB"]
-    if cell or model not in TWO_PIN.values():
+    if (cell or model not in TWO_PIN.values()) and not (subckt and any(k.lower() == "model" for k in params)):
         params.setdefault("model", master)
     channels = [{"name": pins[i] if i < len(pins) else f"P{i+1}", "net": net}
                 for i, net in enumerate(nets)]
@@ -819,20 +844,26 @@ def connectivity(circuit, cells, diagnostics=None):
     terminals = [{"name": p, "net": p, "dir": hints.get(name_key(p, circuit.dialect), "")}
                  for p in (circuit.ports or circuit.directions)]
     nets = {t["net"].casefold(): t["net"] for t in terminals}
-    devices = []
-    seen = set()
+    devices = {}
+    numeric_substrates = []
     for dialect, line in circuit.body:
-        inst = device(line, cells, dialect, diagnostics)
+        inst = device(line, cells, dialect, diagnostics, numeric_substrates=numeric_substrates)
         if not inst:
             continue
         key = name_key(inst["id"], dialect)
-        require(key not in seen, f"实例名重复，请核对网表层级：{inst['id']}")
-        seen.add(key)
+        require(key not in devices, f"实例名重复，请核对网表层级：{inst['id']}")
+        devices[key] = inst
         if dialect == "spice":
             for pin in inst["pins"]:
                 pin["net"] = nets.setdefault(pin["net"].casefold(), pin["net"])
-        devices.append(inst)
-    return devices, terminals
+    # Distinguish SUB value from a two-pin value and multiplier using actual
+    # circuit nets, including ports and pins on devices later in the deck.
+    for name, candidate, value in numeric_substrates:
+        if candidate in nets:
+            inst = devices[name.casefold()]
+            inst["pins"].append({"name": "SUB", "net": nets[candidate]})
+            inst["params"][name[0].lower()] = value
+    return list(devices.values()), terminals
 
 
 def netlist(path, raw, selected, limit):

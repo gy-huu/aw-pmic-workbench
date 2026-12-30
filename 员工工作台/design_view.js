@@ -18,8 +18,10 @@
     instance: '实例',
   };
   const palette = Array.from({ length: 8 }, (_, i) => 'layer' + (i + 1));
+  const pinLimit = 120;
   const swatch = (key) => 'var(--dv-' + key + ')';
   const str = (v) => (['string', 'number', 'boolean'].includes(typeof v) ? String(v) : '');
+  const childId = (owner, id) => owner && id && !id.startsWith(owner + '/') ? owner + '/' + id : id;
   // Ignore blank nets, but preserve exact names for connectivity.
   const netName = (value) => (str(value).trim() ? str(value) : '');
   const fmt = (v) => (Number.isFinite(v) ? String(+v.toPrecision(8)) : '—');
@@ -118,6 +120,7 @@
       rows = [],
       layers = new Map(),
       byId = new Map(),
+      legacyIds = new Map(),
       pins = [],
       allPins = [],
       devices = [];
@@ -129,13 +132,20 @@
         invalid++;
         if (!o || kind !== 'instance') return;
       }
-      const id = str(o.id);
+      const localId = str(o.id) || str(o.name);
+      const id = childId(owner, localId);
       const row = { o, box, kind, id, owner, key: rows.length };
       const fields = [id, owner, o.name, o.master, o.net, o.text, o.layer];
       if (kind === 'instance') for (const pin of list(o.pins)) fields.push(pin?.net, pin?.name);
       row.searchKey = searchText(fields.map(str).join('\0'));
-      if (!id || byId.has(id)) duplicates++;
-      else byId.set(id, row);
+      if (!str(o.id) || byId.has(id)) duplicates++;
+      if (id && !byId.has(id)) byId.set(id, row);
+      // Older comments stored a child without its instance. Keep the original
+      // first match as a fallback, never shadowing a real top-level ID.
+      if (owner && id) {
+        const bare = id.slice(owner.length + 1);
+        if (bare && !legacyIds.has(bare)) legacyIds.set(bare, row);
+      }
       if (kind !== 'instance') {
         const name = str(o.layer) || '未标图层',
           purpose = str(o.purpose) || '未标用途';
@@ -156,9 +166,11 @@
       row.parameters = sortedParams(inst);
       row.keyParams = row.parameters.filter(([k, value]) => keyParams.includes(k.toLowerCase()) && str(value));
       devices.push(row);
+      row.pinEntries = [];
       list(inst.pins).forEach((p, i) => {
         if (!p) return;
         const anchor = { p, row, i };
+        row.pinEntries.push(anchor);
         allPins.push(anchor);
         if (point([p.x, p.y])) pins.push(anchor);
       });
@@ -172,6 +184,7 @@
       rows,
       layers: [...layers.values()],
       byId,
+      lookup: (id) => byId.get(id) || legacyIds.get(id),
       pins,
       allPins,
       devices,
@@ -928,8 +941,26 @@
       cy = b[1] + (b[3] - b[1]) / 2;
       moved();
     }
+    function emitSelection(pin, parameter) {
+      if (typeof options.onSelect !== 'function') return;
+      options.onSelect(selected?.o || null, {
+        mode,
+        net,
+        kind: selected?.kind,
+        ...(selected?.owner && selected.id ? { objectId: selected.id } : {}),
+        ...(pin ? { pin: str(pin.name) } : {}),
+        ...(parameter ? { parameter } : {}),
+      });
+    }
     function pick(row, emit = false, locate = false, signal = '', pin = null, parameter = '') {
       if (!locate) tracked = null;
+      // A positioned pin takes hit-test priority over the shapes underneath.
+      // Keep its own shape's identity when both describe the same contact.
+      if (pin && !parameter && row?.kind === 'instance' && row.id && !logical(mode) && point([pin.x, pin.y])) {
+        const shape = view.byId.get(childId(row.id, str(pin.id) || str(pin.name)));
+        if (shape?.owner === row.id && visible(shape) && contains(shape, pin.x, pin.y, 0) &&
+            (!shape.o.net || !pin.net || shape.o.net === pin.net)) row = shape;
+      }
       selected = row || null;
       net = netName(signal || row?.o.net);
       activePin = pin;
@@ -943,14 +974,7 @@
       if (mode === 'topology') topology?.sync(locate);
       if (mode === 'pinmap') mapController?.sync(locate);
       repaint();
-      if (emit && typeof options.onSelect === 'function')
-        options.onSelect(row?.o || null, {
-          mode,
-          net,
-          kind: row?.kind,
-          ...(pin ? { pin: str(pin.name) } : {}),
-          ...(parameter ? { parameter } : {}),
-        });
+      if (emit) emitSelection(pin, parameter);
     }
     function select(id) {
       if (disposed) return false;
@@ -960,10 +984,9 @@
       }
       for (const code of [mode, ...available.filter((k) => k !== mode)]) {
         const target = views.get(code), key = str(id);
-        let row = target?.byId.get(key);
+        let row = target?.lookup(key);
         if (!row && key && (compact || options.focusId != null)) {
-          // Some captures identify an instance by name or a child shape by its local path.
-          const named = target?.rows.filter((r) => str(r.o.name) === key || (r.owner && r.owner + '/' + r.id === key));
+          const named = target?.rows.filter((r) => str(r.o.name) === key);
           if (named?.length === 1) row = named[0];
         }
         if (row) {
@@ -1526,6 +1549,36 @@
         },
       };
     }
+    function pinDetails(title, pins, makePin, addShapes, open = false) {
+      const hit = el('details', 'terms');
+      hit.append(el('summary', 'subtitle', title));
+      hit.ontoggle = () => {
+        if (!hit.open || !panel.contains(hit)) return;
+        hit.ontoggle = null;
+        const fragment = document.createDocumentFragment();
+        const count = Math.min(pinLimit, pins.length);
+        for (let i = 0; i < count; i++) fragment.append(makePin(pins[i]));
+        if (count < pins.length) {
+          const expand = button('展开全部 ' + pins.length + ' 个引脚', 'expandPins');
+          expand.onclick = () => {
+            const rest = document.createDocumentFragment();
+            for (let i = count; i < pins.length; i++) rest.append(makePin(pins[i]));
+            const first = rest.firstElementChild;
+            expand.replaceWith(rest);
+            first?.focus({ preventScroll: true });
+          };
+          fragment.append(expand);
+        }
+        addShapes?.(fragment);
+        hit.append(fragment);
+      };
+      panel.append(hit);
+      if (open) {
+        // Choosing a small network's column explicitly opens its destinations.
+        hit.open = true;
+        hit.ontoggle();
+      }
+    }
     function details() {
       if (net) {
         const match = view.rows.filter((r) => str(r.o.net) === net);
@@ -1534,22 +1587,23 @@
           el('p', 'netName', '网络 · ' + net),
           el('small', 'dim', match.length + ' 个图元 · ' + pins.length + ' 个引脚'),
         );
-        const hit = el('details', 'terms');
-        hit.append(el('summary', 'subtitle', '按网络定位'));
-        for (const { row, p, i } of pins) {
+        function netPin({ row, p, i }) {
           const target = button(nameOf(row) + ' · ' + str(p.name), 'netPin');
           target.dataset.dvKey = row.key;
           target.dataset.dvPin = i;
-          hit.append(target);
+          return target;
         }
-        const inNet = match.slice(0, 60);
-        for (const r of inNet) {
-          const target = button(names[r.kind] + ' · ' + (r.id || nameOf(r)) + ' · ' + str(r.o.layer), 'locate');
-          target.dataset.dvKey = r.key;
-          hit.append(target);
+        function netShapes(fragment) {
+          const inNet = match.slice(0, 60);
+          for (const r of inNet) {
+            const target = button(names[r.kind] + ' · ' + (r.id || nameOf(r)) + ' · ' + str(r.o.layer), 'locate');
+            target.dataset.dvKey = r.key;
+            fragment.append(target);
+          }
+          if (match.length > inNet.length) fragment.append(el('small', 'dim', '其余图元请在对象页按网络检索。'));
         }
-        if (match.length > inNet.length) hit.append(el('small', 'dim', '其余图元请在对象页按网络检索。'));
-        if (hit.childElementCount > 1) panel.append(hit);
+        if (match.length || pins.length)
+          pinDetails('按网络定位', pins, netPin, netShapes, mode === 'topology' && !selected && pins.length <= pinLimit);
         const off = button('取消网络高亮', 'noNet');
         panel.append(off);
       }
@@ -1615,14 +1669,18 @@
           panel.insertBefore(box, dl);
         }
       }
-      if (list(o.pins).length) {
-        panel.append(el('strong', 'subtitle', '引脚和网络'));
-        list(o.pins).forEach((p, i) => {
-          if (!p) return;
+      if (row.pinEntries?.length) {
+        function devicePin({ p, i }) {
           const b = button([str(p.name) || '未命名引脚', str(p.net) || '无网名'].join(' → '), 'pin');
           b.dataset.dvPin = i;
-          panel.append(b);
-        });
+          return b;
+        }
+        if (row.pinEntries.length > pinLimit)
+          pinDetails('引脚和网络 · ' + row.pinEntries.length, row.pinEntries, devicePin);
+        else {
+          panel.append(el('strong', 'subtitle', '引脚和网络'));
+          for (const entry of row.pinEntries) panel.append(devicePin(entry));
+        }
       }
     }
     function sidebar() {
@@ -1692,7 +1750,7 @@
       warnings.hidden = !hints.length;
       const b = view?.bbox;
       extent.textContent = b ? '宽 ' + fmt(b[2] - b[0]) + ' × 高 ' + fmt(b[3] - b[1]) + ' ' + unit : '无有效画幅';
-      cursor.textContent = '滚轮缩放 · 拖动平移';
+      cursor.textContent = '滚轮或双指缩放 · 拖动平移';
       sidebar();
       fit();
       if (table) (mode === 'pinmap' ? mapController : topology).sync(true);
@@ -1749,8 +1807,7 @@
       const op = b.dataset.dvAction;
       if (views.has(op)) {
         change(op);
-        if (typeof options.onSelect === 'function')
-          options.onSelect(selected?.o || null, { mode, kind: selected?.kind, net });
+        emitSelection();
         return;
       }
       if (op === 'in' || op === 'out') {
@@ -1841,8 +1898,7 @@
         if (logical(mode)) (mode === 'pinmap' ? mapController : topology).sync(false);
         sidebar();
         repaint();
-        if (typeof options.onSelect === 'function')
-          options.onSelect(selected?.o || null, { mode, net, kind: selected?.kind });
+        emitSelection();
       }
     });
     on(
@@ -1850,7 +1906,10 @@
       'wheel',
       (e) => {
         e.preventDefault();
-        magnify(Math.exp(-Math.max(-300, Math.min(300, e.deltaY)) * 0.003), ...xy(e));
+        // Trackpad pinches arrive as Ctrl+wheel with fine pixel deltas.
+        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? height : 1;
+        const delta = e.deltaY * unit * (e.ctrlKey ? 0.008 : 0.003);
+        magnify(Math.exp(-Math.max(-0.9, Math.min(0.9, delta))), ...xy(e));
       },
       { passive: false },
     );
@@ -1860,7 +1919,7 @@
       return { x: (ax + bx) / 2, y: (ay + by) / 2, distance: Math.hypot(bx - ax, by - ay) };
     }
     on(canvas, 'pointerdown', (e) => {
-      const touch = compact && e.pointerType === 'touch';
+      const touch = e.pointerType === 'touch';
       if ((drag && (!touch || !touches.size)) || touches.size === 2 || e.button > 1) return;
       const [a, b] = xy(e);
       canvas.setPointerCapture(e.pointerId);
@@ -1995,8 +2054,9 @@
         focusBox([Math.min(anchor.x, anchor.x2), Math.min(anchor.y, anchor.y2),
           Math.max(anchor.x, anchor.x2), Math.max(anchor.y, anchor.y2)]);
       } else {
-        const row = view.byId.get(str(anchor.objectId));
-        const pin = anchor.pin != null && list(row?.o.pins).find(
+        const row = view.lookup(str(anchor.objectId));
+        const owner = row?.owner ? view.byId.get(row.owner) : row;
+        const pin = anchor.pin != null && list(owner?.o.pins).find(
           (p) => p?.name === anchor.pin && (!anchor.net || p.net === anchor.net),
         );
         if (row || anchor.net) {

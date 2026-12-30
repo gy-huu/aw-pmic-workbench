@@ -102,6 +102,23 @@
     ['verifyHint', '本地复核检验提示', 500, '如 重点本地复核负载阶跃恢复时间与版图功率管过孔密度'],
   ];
   const sourceText = (v) => typeof v === 'string' ? v.trim() : '';
+  // Local annotations are outside the drawing seal. A detail can omit the
+  // list's digest, so also snapshot the flat fields (including any filenames).
+  function materialSnapshot({ id, rev, sha, geometryHash, localSource, localSourceDigest }) {
+    return { id, rev, sha, geometryHash, localSource: { ...localSource }, localSourceDigest };
+  }
+  function sameLocalSource(snapshot, item, summary = false) {
+    if (snapshot.localSourceDigest !== undefined && item.localSourceDigest !== undefined &&
+        snapshot.localSourceDigest !== item.localSourceDigest) return false;
+    if (summary && item.localSource === undefined) return true;
+    const before = snapshot.localSource, after = item.localSource || {};
+    return Object.keys(before).length === Object.keys(after).length &&
+      Object.keys(before).every((key) => before[key] === after[key]);
+  }
+  function sameMaterial(snapshot, record) {
+    return snapshot.id === record.id && snapshot.rev === record.rev && snapshot.sha === record.sha &&
+      snapshot.geometryHash === record.geometryHash && sameLocalSource(snapshot, record);
+  }
   function sourceValue(raw, caption, limit) {
     const value = sourceText(raw);
     // Check control characters before trimming or assigning to a single-line input.
@@ -151,7 +168,7 @@
   const attachments = new WeakMap();
   function bindAttachments(form, record, readLocal, sandboxSource = null) {
     const { geometryFile, waveFile } = form.elements;
-    const initial = { ...record.localSource };
+    const snapshot = materialSnapshot(record), initial = snapshot.localSource;
     const revising = record.id && record.state !== 'approved';
     function attachmentSource() {
       if (form.elements.adoptSketchGeometry?.checked) return sandboxSource;
@@ -211,6 +228,17 @@
     else if (newCore && record.basisSha) firstUploads.add(waveFile);
     const checkSelector = '[data-row="checks"] select[name="status"]';
     let reverified;
+    function resetChecks() {
+      firstUploads.clear();
+      originalChecksFor = null;
+      if (form.elements.attested) form.elements.attested.checked = false;
+      // Preserve notes, but never carry a verdict or its confirmation to different evidence.
+      reverified = revising ? new Set() : null;
+      for (const check of form.querySelectorAll(checkSelector)) {
+        check.value = 'unverified';
+        check.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }
     // Checkbox exclusivity is resolved in the proposal form's preceding input event.
     form.addEventListener('change', ({ target }) => {
       if (reverified && target.matches(checkSelector)) {
@@ -225,15 +253,7 @@
       } else if (target === geometryFile || target === waveFile) {
         if (firstUploads.delete(target) && target.files.length) return;
       } else return;
-      firstUploads.clear();
-      originalChecksFor = null;
-      // Keep the engineer's notes, but never transfer a verdict to different evidence.
-      const checks = form.querySelectorAll(checkSelector);
-      reverified = revising && checks.length ? new Set() : null;
-      for (const check of checks) {
-        check.value = 'unverified';
-        check.dispatchEvent(new Event('input', { bubbles: true }));
-      }
+      resetChecks();
     });
     let pending, selected;
     async function load(file) {
@@ -245,8 +265,8 @@
         throw Error('图纸 JSON 无法解析，请核对文件。');
       }
       if (parsed?.schema !== 'aw.design.geometry.v1') throw Error('图纸需要 aw.design.geometry.v1 格式。');
-      // Keep only the drawing in the attachment. Neither metadata object goes into its seal.
-      const { sourceMeta, localSource, ...geometry } = parsed;
+      // Keep the drawing seal independent of local annotations and their list digest.
+      const { sourceMeta, localSource, localSourceDigest, ...geometry } = parsed;
       const fromFile = (key) => localSource?.[key] ?? sourceMeta?.[key];
       if (geometryFile.files[0] !== file) return;
       const metadata = {};
@@ -306,10 +326,15 @@
     attachments.set(form, async () => {
       // A fast submit must wait for the same file that supplied the preview.
       if (selected !== geometryFile.files[0]) geometryFile.onchange();
+      const csv = waveFile.files[0], previous = attachmentSource();
       const loading = pending, upload = await loading;
-      if (loading !== pending) throw Error('图纸选择已变化，请核对后重试。');
+      if (!sameMaterial(snapshot, record)) {
+        resetChecks();
+        throw Error('材料版本或本机标注已变化，请重新打开并核对。');
+      }
+      if (loading !== pending || csv !== waveFile.files[0] || previous !== attachmentSource())
+        throw Error('图纸或波形选择已变化，请核对后重试。');
       if (upload?.error) throw upload.error;
-      const previous = attachmentSource();
       // A same-attachment revision must inherit any annotations updated in another window.
       if (revising && previous === initial && !upload && !waveFile.files.length &&
           sourceFields.every(([key]) => form.elements[key].dataset.sourceOrigin === 'initial')) return {};
@@ -317,7 +342,8 @@
         geometryFile: geometryFile.files[0]?.name || previous?.geometryFile,
         waveFile: waveFile.files[0]?.name || (upload ? upload.waveFile : previous?.waveFile),
       });
-      const checksReverified = reverified && [...reverified].some((check) => form.contains(check) && check.value === 'passed');
+      const passed = [...form.querySelectorAll(checkSelector)].filter((check) => check.value === 'passed');
+      const checksReverified = reverified && passed.length && passed.every((check) => reverified.has(check));
       return { geometry: upload?.geometry, localSource, ...(revising ? { expectedLocalSource: initial } : {}),
         ...(checksReverified ? { checksReverified: true } : {}) };
     });
@@ -396,7 +422,7 @@
     if (canMark(record, update)) {
       heading.append(edit);
       edit.onclick = () => {
-        const original = record.localSource;
+        const snapshot = materialSnapshot(record), original = snapshot.localSource;
         const form = make('form', 'localEditor'), actions = make('div', 'localActions');
         const cancel = btn('取消', 'cancelLocalSource'), save = btn('保存本机标注', 'saveLocalSource');
         edit.hidden = true;
@@ -421,11 +447,15 @@
           form.inert = true;
           status.textContent = '';
           try {
-            if (record.localSource !== original) throw Error('标注已变化，请取消后重新核对。');
+            if (!sameMaterial(snapshot, record))
+              throw Error('材料或标注已变化，请取消后重新核对。');
             const source = collectSource(form, original);
             const result = await update(record, source);
             if (result === false || result?.ok === false) throw Error(result?.error || '标注保存失败。');
+            if (!sameMaterial(snapshot, record)) throw Error('材料已变化，请重新打开并核对保存结果。');
             record.localSource = result?.localSource || source;
+            if (result?.localSourceDigest === undefined) delete record.localSourceDigest;
+            else record.localSourceDigest = result.localSourceDigest;
             render();
             close();
             status.dataset.tone = result?.warning ? 'danger' : 'success';
@@ -934,15 +964,19 @@
         function remember(o, owner) {
           const id = text(o?.id) || text(o?.name);
           if (!id) return;
-          ids.set(id, id);
-          if (owner) ids.set(owner + '/' + id, id);
-          if (o.name && !ids.has(text(o.name))) ids.set(text(o.name), id);
+          const fullId = owner && !id.startsWith(owner + '/') ? owner + '/' + id : id;
+          ids.set(fullId, fullId);
+          // Older records can refer to a bare child id. Prefer an explicit
+          // top-level match, otherwise use the first child with that id.
+          const bare = owner ? fullId.slice(owner.length + 1) : id;
+          if (bare && !ids.has(bare)) ids.set(bare, fullId);
+          if (o.name && !ids.has(text(o.name))) ids.set(text(o.name), fullId);
         }
+        for (const shape of array(g[mode].shapes)) remember(shape, text(shape?.owner));
         for (const item of array(g[mode].instances)) {
           remember(item);
-          for (const shape of array(item?.shapes)) remember(shape, text(item?.id));
+          for (const shape of array(item?.shapes)) remember(shape, text(item?.id) || text(item?.name));
         }
-        for (const shape of array(g[mode].shapes)) remember(shape);
       }
     }
     return (row) => {
@@ -956,12 +990,12 @@
         return { mode: 'wave', signal: signal || (name.includes(' · ') ? key : '') };
       const parts = key.split('/');
       const candidates = row.objectId != null ? [text(row.objectId)] :
-        [key, /图形/.test(group) && parts.at(-1), parts[0], key.split(/[\s.:：]/)[0]];
+        [key, parts[0], key.split(/[\s.:：]/)[0]];
       for (const id of candidates) {
         if (!id) continue;
         for (const code of mode ? [mode] : objects.keys()) {
           const match = objects.get(code)?.get(id);
-          if (match) return { mode: code, objectId: match, focusId: id };
+          if (match) return { mode: code, objectId: match };
         }
       }
       if (!mode) mode = objects.keys().next().value;
@@ -969,7 +1003,7 @@
     };
   }
 
-  function compareDrawing(parent, records, { mode, objectId, focusId = objectId }, row) {
+  function compareDrawing(parent, records, { mode, objectId }, row) {
     const available = records.filter(({ record }) => record.geometry?.[mode]);
     if (!available.length || !window.DesignView?.mount) {
       parent.append(ci('p', 'fallback', '没有可显示的' + (modes.get(mode) || '图纸') + '，请核对上方的变更记录。'));
@@ -1002,12 +1036,12 @@
       for (const { pane, geometry } of panes) {
         if (geometry.schema !== 'aw.design.geometry.v1') throw Error();
         viewers.push(window.DesignView.mount(pane, geometry, {
-          mode, compact: true, focusId: focusId || undefined, syncWith: synced ? viewers[0] : undefined,
+          mode, compact: true, focusId: objectId || undefined, syncWith: synced ? viewers[0] : undefined,
         }));
       }
       if (objectId && pair.querySelector('.dv-root[data-selected-id]')) {
         const locate = ci('button', 'locate', '定位改动');
-        locate.onclick = () => viewers.forEach((v) => v.select(focusId));
+        locate.onclick = () => viewers.forEach((v) => v.select(objectId));
         tools.append(locate);
       }
       return detach;
@@ -1196,10 +1230,12 @@
       const name = text(f?.name), id = text(f?.objectId), signal = text(f?.signal);
       if (Number.isInteger(f?.index) && rows[f.index]) index = f.index;
       else if (name) index = rows.findIndex((r) => text(r?.name ?? r?.label) === name);
-      else if (id) index = targets.findIndex((target) => target.objectId === id || target.focusId === id);
-      else if (signal) index = targets.findIndex((target) => target.signal === signal);
+      else if (id) {
+        const selected = resolve(f);
+        index = targets.findIndex((target) => target.objectId === selected.objectId && target.mode === selected.mode);
+      } else if (signal) index = targets.findIndex((target) => target.signal === signal);
       else index = rows.length ? 0 : -1;
-      const row = rows[index] || { name: name || id || signal, objectId: id || undefined, signal };
+      const row = rows[index] || { name: name || id || signal, objectId: id || undefined, mode: f?.mode, signal };
       const target = targets[index] || resolve(row);
       buttons.forEach((b, i) => b.setAttribute('aria-pressed', String(i === index)));
       const active = buttons[index];
@@ -1325,16 +1361,23 @@
       checks.some((c) => c.status !== 'passed' && c.status !== 'failed');
     const valid = !!rev && Number.isSafeInteger(d.rev) && d.rev > 0 && /^[0-9a-f]{64}$/i.test(sha);
     const originalId = d.id;
-    const unchanged = () => !outdated && d.id === originalId && String(d.rev) === rev && d.sha === sha;
+    const reviewed = materialSnapshot(d);
+    const unchanged = () => !outdated && sameMaterial(reviewed, d);
     // A change invalidates this open copy until the user reopens the material.
     // The listing can omit sourceCurrent, which is supplied by the detail API.
     function refreshMaterial(list) {
       if (disposed || outdated || finished || sketch || originalId === 'TEST') return;
       const latest = array(sandbox ? list.sandboxes : list.items).find((item) => item.id === originalId);
-      if (latest && latest.rev === d.rev && latest.sha === sha && latest.state === d.state &&
+      if (latest && unchanged() && latest.rev === d.rev && latest.sha === sha && latest.state === d.state &&
           latest.isCurrent === d.isCurrent &&
-          (latest.sourceCurrent === undefined || latest.sourceCurrent === d.sourceCurrent)) return;
+          (latest.sourceCurrent === undefined || latest.sourceCurrent === d.sourceCurrent) &&
+          sameLocalSource(reviewed, latest, true)) {
+        // Detail responses may lack the digest. Pin it on the first matching listing.
+        reviewed.localSourceDigest ??= latest.localSourceDigest;
+        return;
+      }
       outdated = true;
+      consent.checked = ack.checked = shared.checked = false;
       const warning = make('p', 'alert', '材料已更新或来源已变化。请先复制未提交的意见，再返回打开最新版。');
       warning.setAttribute('role', 'alert');
       if (panel.parentNode) panel.querySelector('h3').after(warning);
@@ -1585,6 +1628,8 @@
     function append(label, details = {}) {
       if (disposed || busy || finished) return;
       if (demand) {
+        // A truncated object id could resolve to a different instance.
+        if (details.objectId?.length > 400) return notify('图元标识超过 400 字，请改用测距定位或在需求中说明位置。', true);
         const anchor = Object.fromEntries(Object.entries({ ...details, label })
           .filter(([, v]) => v != null && v !== '')
           .map(([k, v]) => [k, typeof v === 'string' ? v.slice(0, 400) : v]));
@@ -1806,6 +1851,12 @@
     const localNotice = mark('离线网页包含本机原始文件位置，转发前请核对。', 'warn');
     function refreshSource() {
       const source = d.localSource;
+      if (!sameLocalSource(reviewed, d)) {
+        reviewed.localSource = { ...source };
+        reviewed.localSourceDigest = d.localSourceDigest;
+        consent.checked = ack.checked = shared.checked = false;
+        refresh();
+      }
       localNotice.hidden = !hasSource(d);
       if (hasSource(d) && (source.wavePath || source.waveFile || source.simCondition))
         waveSource.replaceChildren(sourceDetails(d, true));
@@ -1838,7 +1889,8 @@
         return;
       }
       const parts = [modes.get(meta.mode) || '图纸'];
-      if (obj?.id != null) parts.push('ID ' + text(obj.id));
+      const objectId = text(meta.objectId) || text(obj?.id) || text(obj?.name);
+      if (meta.objectId || obj?.id != null) parts.push('ID ' + objectId);
       if (obj?.name) parts.push(text(obj.name));
       if (meta.kind === 'instance' && obj?.master) parts.push('主单元 ' + text(obj.master));
       if (meta.pin) parts.push('引脚 ' + text(meta.pin));
@@ -1847,7 +1899,7 @@
       if (obj?.layer != null) parts.push('层 ' + text(obj.layer));
       if (obj?.purpose != null) parts.push('用途 ' + text(obj.purpose));
       locate(parts.map((s) => s.replace(/[\n\r〔〕]/g, ' ').slice(0, 160)).join(' · '), {
-        mode: meta.mode, objectId: text(obj?.id ?? obj?.name), net: text(meta.net),
+        mode: meta.mode, objectId, net: text(meta.net),
         pin: text(meta.pin), parameter: text(meta.parameter), layer: text(obj?.layer),
       });
     }

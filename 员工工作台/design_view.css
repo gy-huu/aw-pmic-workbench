@@ -657,8 +657,15 @@ html[data-theme="light"] {
   background: none;
 }
 .dv-root .dv-terms summary {
+  display: list-item;
   cursor: pointer;
   color: var(--dv-blue);
+}
+.dv-root .dv-terms .dv-btn[data-dv-action='expandPins'] {
+  color: var(--dv-blue);
+  border-color: currentColor;
+  text-align: center;
+  font-weight: 600;
 }
 .dv-root .dv-params {
   display: grid;

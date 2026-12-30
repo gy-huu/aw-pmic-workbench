@@ -1407,7 +1407,7 @@ def build_ai_spec_context(parsed, *, budget=18000, pages=None) -> dict:
 
 # Document review is deliberately extractive. Source lines remain available
 # verbatim, including qualifiers, unit spelling, comparisons and uncertain values.
-_NUM = r"[+−-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_NUM = r"[+−-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+−-]?\d+)?"
 _NUMBER = re.compile(_NUM)
 _UNIT = re.compile(
     r"(?<![a-z])(?:°\s*C/W|℃/W|K/W|ppm/(?:°\s*C|℃|K)|[pnumμkMG]?[VA]/(?:[μu]s|ms|ns|s)|"
@@ -1843,6 +1843,13 @@ EXTERNAL_DOC_LIMIT = 24
 EXTERNAL_EXCERPT_CHARS = 4000
 EXTERNAL_TOTAL_CHARS = 48000
 _RETIRED_SCOPE = "[原存档状态：已撤回留痕 · 复用前须重新核验]"
+_CLAIM_UNIT = rf"(?:{_UNIT.pattern}|°)"
+_CLAIM_VALUE = re.compile(
+    rf"(?P<first>{_NUM})(?:[ \t]*(?P<unit>{_CLAIM_UNIT}))?"
+    rf"(?:[ \t]*(?P<pair>{_RANGE_SEPARATOR}|±|\+/-)[ \t]*(?P<last>{_NUM})"
+    rf"(?:[ \t]*(?P<last_unit>{_CLAIM_UNIT}))?)?", re.I,
+)
+_CLAIM_PREFIX = re.compile(r"(?:[a-z][a-z0-9_]{0,31})?[ \t]*[=:：<>≤≥±~～]{1,2}[ \t]*$", re.I)
 
 
 def _external_json_cards(data):
@@ -1859,17 +1866,34 @@ def _external_json_cards(data):
     return []
 
 
-def _external_chunks(text, limit):
-    """Keep paragraphs intact unless one paragraph itself exceeds the limit."""
+def _external_chunks(text, limit, *, budget=None):
+    """Prefer whole lines, then words. Do not cut a value at either excerpt limit."""
+    remaining = len(text) if budget is None else budget
     start = 0
-    while start < len(text):
-        end = min(start + limit, len(text))
+    while start < len(text) and remaining:
+        end = min(start + limit, start + remaining, len(text))
         if end < len(text):
             boundary = text.rfind("\n", start + 1, end + 1)
             if boundary > start:
                 end = boundary
+            else:
+                # A space can itself be inside a quantity ("12.34 uA"). Also check
+                # uninterrupted prose, where there may be no word boundary at all.
+                cut = max((m.start() + start for m in re.finditer(r"\s+", text[start:end + 1])
+                           if m.start()), default=end)
+                for match in _CLAIM_VALUE.finditer(text, start, end + 64):
+                    if cut < match.end():
+                        prefix = _CLAIM_PREFIX.search(text, max(start, match.start() - 64), match.start())
+                        left = prefix.start() if prefix else match.start()
+                        if left <= cut:
+                            cut = match.end() if match.end() <= end else left
+                        break
+                if cut <= start:
+                    return  # A single quantity cannot fit. Never emit a misleading prefix.
+                end = cut
         if chunk := text[start:end].strip():
             yield chunk
+            remaining -= len(chunk)
         start = end + (text[end:end + 1] == "\n")
 
 
@@ -1920,6 +1944,24 @@ def _external_note_cards(parsed, text=None):
     return cards
 
 
+def _external_needs_check(row):
+    """Retain review markers even if the user selected a different import partition."""
+    import core_intake
+    import core_store
+
+    if row.get("needsCheck") or row.get("checkReason") or row.get("reason") == core_store.SPEC_CHECK_REASON:
+        return True
+    if row.get("kind") != "target":
+        return False
+    body, scope = row.get("body", ""), row.get("scope", "")
+    # Recompute from the target itself. A voltage in the test condition cannot supply its unit.
+    target, condition = _split_condition(body)
+    return bool(_review_reasons(body) or _missing_condition(scope or condition)
+                or core_intake.incomplete_quantity(body, row.get("title", ""))
+                or not _NUMBER.search(target)
+                or not (_UNIT.search(target) or _RATIO.search(target)))
+
+
 def _external_card(row, origin, clean):
     import core_store
 
@@ -1941,8 +1983,13 @@ def _external_card(row, origin, clean):
         source = "外部库导入 · " + posixpath.basename(origin)
     tags = row.get("tags")
     tags = [clean(t) for t in tags[:24]] if isinstance(tags, list) else []
-    return dict(kind=kind, title=title[:160], body=body, scope=scope[:2000], source=source[:2000],
+    card = dict(kind=kind, title=title[:160], body=body, scope=scope[:2000], source=source[:2000],
                 tags=list(dict.fromkeys(t[:40] for t in tags if t)), originFile=origin)
+    if _external_needs_check(dict(row, **card)):
+        card.update(needsCheck=True, reason=core_store.SPEC_CHECK_REASON)
+    if row.get("aiGenerated") is True or row.get("origin") == "worker" or row.get("unverifiedWorkerDraft"):
+        card["aiGenerated"] = True
+    return card
 
 
 def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=None):
@@ -2019,8 +2066,8 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
                 heading = re.search(r"(?m)^#{1,6}[ \t]+(.+)$", text)
                 title = (heading[1].strip() if heading else "") or posixpath.splitext(posixpath.basename(origin))[0]
                 title = clean(title[:160])[:160] or "外部文档"
-                for excerpt in _external_chunks(text, EXTERNAL_EXCERPT_CHARS):
-                    excerpt = clean(excerpt[:remaining])[:min(remaining, EXTERNAL_EXCERPT_CHARS)]
+                for excerpt in _external_chunks(text, EXTERNAL_EXCERPT_CHARS, budget=remaining):
+                    excerpt = clean(excerpt)
                     if not excerpt:
                         continue
                     source_docs.append(dict(docId=f"DOC-{len(source_docs) + 1:02d}", title=title,
@@ -2031,7 +2078,10 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
             if len(cards) == _EXTERNAL_CARD_LIMIT:
                 continue
             if ext != ".json":
-                rows = organize_spec_document(parsed, mode="cards_only")["candidateCards"]
+                organized = organize_spec_document(parsed, mode="cards_only")
+                rows = organized["candidateCards"]
+                if len(organized["metrics"]) > sum(row["kind"] == "target" for row in rows):
+                    skipped.append(dict(file=origin, reason="单份文档最多生成 24 张候选卡，部分指标未列出，请分批导入。"))
                 # The parser's own truncation marker can create a question even for a plain note.
                 if ext in (".md", ".txt") and (
                     not rows or any(len(row["body"]) > 6000 for row in rows)

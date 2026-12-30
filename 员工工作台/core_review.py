@@ -21,7 +21,7 @@ import uuid
 import threading
 import unicodedata
 
-from design_gate import ReviewGate, Conflict, _extract_geometry_source_meta, _fresh as fresh
+from design_gate import ReviewGate, Conflict, _check_geometry_params, _extract_geometry_source_meta, _fresh as fresh
 import core_retention
 
 LOG = logging.getLogger("staff")
@@ -212,9 +212,8 @@ def geometry_check(data):
         shapes = list(v.get("shapes", []))
         for i in v.get("instances", []):
             check_labels(i)
-            require(
-                point(i.get("bbox"), 4) and type(i.get("params", {})) == dict, "请补齐实例边界及参数字段。"
-            )
+            require(point(i.get("bbox"), 4), "请补齐实例边界及参数字段。")
+            _check_geometry_params(i.get("params", {}))
             pins = i.get("pins", [])
             require(type(pins) is list and all(isinstance(p, dict) for p in pins), "端口记录不是列表。")
             for p in pins:
@@ -537,22 +536,32 @@ class Reviews:
         return p
 
     def delete_project(self, project_id):
+        return self.delete_projects([project_id])
+
+    def delete_projects(self, project_ids):
+        removed = set()
+        failure = None
         with self._seal_lock, self._publish_lock:
-            self.gate.delete_project(project_id)
+            for pid in dict.fromkeys(project_ids):
+                try:
+                    self.gate.delete_project(pid)
+                except (ValueError, OSError) as exc:
+                    # Keep this project's static and scratch evidence for the next retry.
+                    failure = failure or exc
+                    continue
+                removed.add(pid)
+                self._remove_published(pid)
             with self._comparison_lock:
                 for key in list(self._comparisons):
-                    if key[0] == project_id:
+                    if key[0] in removed:
                         del self._comparisons[key]
-            # The retention ledger alone decides which sealed summaries may be released.
-            try:
-                plan = self.scratch.status(project_id, referenced=set())
-                if plan.get("cleanupSnapshot") and plan.get("orphanCount", 0) > 0:
-                    self.scratch.cleanup_orphans(
-                        project_id, referenced=set(), snapshot=plan["cleanupSnapshot"], request=uuid.uuid4().hex
-                    )
-            except Exception:
-                pass
-            self._remove_published(project_id)
+            if removed:
+                try:
+                    self.scratch.purge_archived_projects(removed)
+                except Exception:
+                    LOG.warning("未能清退结项项目的孤立波形摘要，将在下次启动时重试。")
+        if failure:
+            raise failure
 
     def _remove_published(self, pid):
         # Only the two files produced by _publish belong to this operation.
@@ -913,6 +922,11 @@ class Reviews:
         label = prefix + wave["digest"]
         for prior in self.scratch.status(pid)["units"]:
             if prior["key"].startswith(prefix):
+                if prior["key"] == label and (
+                    prior["state"] in ("failed", "aborted")
+                    or (prior["state"] == "retained" and prior.get("outcome") in ("failed", "aborted"))
+                ):
+                    continue
                 if prior["key"] != label or prior["state"] != "sealed":
                     raise Conflict("同一请求的内容有变或原检查尚未完成，请先核实。")
                 mark = sha(canonical(wave))
@@ -929,10 +943,7 @@ class Reviews:
                         summarySHA=mark,
                     ),
                 )
-        key = self.scratch.begin(pid, label)
-        self.scratch.write(key, "cache-trace.tmp", raw, regenerable=True)
         summary = canonical(wave)
-        kept = self.scratch.write(key, "waveform.json", summary)
         memo = dict(
             summary="核对 CSV 列、时间序与极值，保留共同采样点。归纳成功不表示电路通过验证。",
             metrics=[
@@ -940,7 +951,20 @@ class Reviews:
                 dict(label="保留点数", value=len(wave["t"]), unit="点"),
             ],
         )
-        seal = self.scratch.seal(key, outcome="succeeded", evidence=memo, keep=[kept])
+        key = self.scratch.begin(pid, label)
+        try:
+            self.scratch.write(key, "cache-trace.tmp", raw, regenerable=True)
+            kept = self.scratch.write(key, "waveform.json", summary)
+            seal = self.scratch.seal(key, outcome="succeeded", evidence=memo, keep=[kept])
+        except Exception:
+            try:
+                self.scratch.seal(key, outcome="failed", evidence=dict(summary="波形归纳未能封存。"), keep=[])
+            except Exception:
+                try:
+                    self.scratch.abort(key)
+                except Exception:
+                    LOG.warning("波形归纳失败，未能记录终止状态，请核对缓存账本。")
+            raise
         return dict(
             wave=wave,
             receipt=dict(

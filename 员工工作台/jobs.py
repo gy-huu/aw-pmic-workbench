@@ -338,6 +338,7 @@ class Desk:
         self._queued = {}
         self._dirty = deque()
         self._children = defaultdict(list)
+        self._copies = defaultdict(list)
         self._groups = defaultdict(list)
         self.core_guard = core_guard
         self.core_search = None
@@ -400,6 +401,7 @@ class Desk:
     def _reindex(self):
         self._queued.clear()
         self._children.clear()
+        self._copies.clear()
         self._groups.clear()
         self._core_groups.clear()
         for t in self.rows.values():
@@ -409,6 +411,8 @@ class Desk:
 
     def _index(self, t):
         self._groups[t["group"]].append(t["id"])
+        if t.get("source"):
+            self._copies[t["source"]].append(t["id"])
         if t.get("coreRun"):
             self._core_groups[t["coreRun"]].append(t["id"])
         for dep in t["deps"]:
@@ -1327,15 +1331,11 @@ class Desk:
 
     def _invalidate_references(self, source_ids):
         # Version-pinned copies are never silently upgraded or re-run.
-        copied = defaultdict(list)
-        for item in self.rows.values():
-            if item.get("source"):
-                copied[item["source"]].append(item["id"])
         todo = deque((k, k) for k in sorted(source_ids))
         seen = set()
         while todo:
             key, origin = todo.popleft()
-            for child in copied.get(key, ()):
+            for child in self._copies.get(key, ()):
                 for t in self.members(self.rows[child]):
                     if t["id"] in seen or t.get("staleSource"):
                         continue

@@ -959,6 +959,9 @@ body.aw-core[data-edition="pmic"] #pmicAssistPanel .pa-binding-change {
 body.aw-core[data-edition="pmic"] :is(.pa-confirm, .pa-notice) {
   margin-bottom: 8px;
   padding: 8px 10px;
+  overflow-wrap: anywhere;
+  max-height: min(140px, 24dvh);
+  overflow-y: auto;
   border: 1px solid var(--amber-line);
   border-radius: 9px;
   background: var(--amber-bg);
@@ -1027,6 +1030,13 @@ body.aw-core[data-edition="pmic"] .pa-send {
   gap: 6px;
 }
 body[data-edition="pmic"] #pmicAssistPanel .pa-send select { width: 100%; padding-inline: 5px; }
+body[data-edition="pmic"] #pmicAssistPanel #pmicAssistMode:disabled {
+  appearance: none;
+  opacity: 1;
+  color: var(--quiet);
+  background: transparent;
+  border-color: transparent;
+}
 body.aw-core[data-edition="pmic"] .pa-send:has(#pmicAssistPreset[hidden]) { grid-template-columns: minmax(0, 1fr) auto; }
 body.aw-core[data-edition="pmic"] #pmicAssistPanel[data-mode="dispatch"] #pmicAssistPreset {
   color: var(--amber);

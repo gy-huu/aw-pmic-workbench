@@ -48,6 +48,7 @@ def sqlite_file_stat(path, suffix):
 
 
 PERSONAL_PROJECT_ID = "P-" + "0" * 32
+SPEC_CHECK_REASON = "规格指标待核，请核对原文和测试工况。"
 DIRECT_CARD_SAVEPOINT = True
 ARCHIVE_STORAGE_LABEL = "本机 core/knowledge_archive 独立存档库"
 ARCHITECTURE_FILE = "00_项目架构与典型应用拓扑.md"
@@ -344,16 +345,21 @@ def _ensure_architectures(db):
 def _architecture_versions(db, pid, *, include_refs=False, include_latest=False):
     if not _architectures_exist(db):
         return []
+    pins = "" if not include_refs else """,refs,
+                  CASE WHEN json_type(topology,'$.drawingBasis')='object'
+                       THEN json_extract(topology,'$.drawingBasis') END AS drawingBasis"""
     versions = [dict(row) for row in db.execute(
         f"""SELECT rev,title,status,run_id AS runId,job_id AS jobId,job_version AS jobVersion,
                   goal_rev AS goalRev,length(markdown) AS chars,
                   coalesce(json_array_length(topology,'$.blocks'),0) AS blockCount,
-                  json_array_length(open_risks) AS riskCount,reason,at{',refs' if include_refs else ''}
+                  json_array_length(open_risks) AS riskCount,reason,at{pins}
            FROM project_architectures WHERE project_id=? ORDER BY rev DESC""", (pid,)
     )]
     if include_refs:
         for item in versions:
             item["refs"] = json.loads(item["refs"])
+            if basis := item.pop("drawingBasis"):
+                item["drawingBasis"] = json.loads(basis)
     if include_latest and versions:
         # The cockpit needs one graph, never the Markdown or the full revision history.
         latest = versions[0]
@@ -362,6 +368,7 @@ def _architecture_versions(db, pid, *, include_refs=False, include_latest=False)
             (pid, latest["rev"]),
         ).fetchone()
         latest["_latest_topology"] = json.loads(row["topology"])
+        latest["_latest_topology"].pop("drawingBasis", None)
         latest["_latest_risks"] = json.loads(row["open_risks"])
     return versions
 
@@ -391,13 +398,18 @@ def _architecture_data(row, db=None, pid=None):
             warning = "部分原始引用依据在协同对账中已被同版替换或缺失，请按现行知识重新核实架构。"
             if warning not in risks:
                 risks.insert(0, warning)
-    return dict(rev=row["rev"], title=row["title"], markdown=row["markdown"],
-                cleanMarkdown=clean,
-                topology=json.loads(row["topology"]), status=status,
-                openRisks=risks, runId=row["run_id"], jobId=row["job_id"],
-                jobVersion=row["job_version"], goalRev=row["goal_rev"],
-                refs=[dict(id=r["id"], rev=r["rev"]) for r in refs],
-                reason=row["reason"], at=row["at"])
+    topology = json.loads(row["topology"])
+    # SQLite keeps the local drawing pin in the topology column. The public
+    # graph has a closed schema and must not carry a local project locator.
+    architecture = dict(rev=row["rev"], title=row["title"], markdown=row["markdown"],
+                        cleanMarkdown=clean, topology=topology, status=status,
+                        openRisks=risks, runId=row["run_id"], jobId=row["job_id"],
+                        jobVersion=row["job_version"], goalRev=row["goal_rev"],
+                        refs=[dict(id=r["id"], rev=r["rev"]) for r in refs],
+                        reason=row["reason"], at=row["at"])
+    if "drawingBasis" in topology:
+        architecture["drawingBasis"] = topology.pop("drawingBasis")
+    return architecture
 
 
 def _architecture_history(db, pid):
@@ -633,17 +645,21 @@ def _mismatch(ref, heads):
     return ""
 
 
-def _validate_refs(db, project, key, refs):
+def _validate_refs(db, project, key, refs, heads=None):
     if not refs:
         return
-    heads = _heads(db, project)
+    if heads is None:
+        heads = _heads(db, project)
     stack, visited = list(refs), set()
     while stack:
         ref = stack.pop()
         parent = ref["id"]
         _match(parent != key, "引用会形成循环，请移除直接或间接指向本卡的依据。")
         if project == PERSONAL_PROJECT_ID:
-            _match(parent in heads, "本人知识只能引用其他本人知识条目，不能依赖单一项目卡片。")
+            # A transaction-local snapshot may include both libraries.
+            target = heads.get(parent, {})
+            _match(target.get("library") == "personal" or target.get("project_id") == PERSONAL_PROJECT_ID,
+                   "本人知识只能引用其他本人知识条目，不能依赖单一项目卡片。")
         issue = _mismatch(ref, heads)
         _match(not issue, issue)
         if parent not in visited:
@@ -812,7 +828,7 @@ def _archive_snapshot(db, project, data, extra_stats, stale_ids):
         card = _card(row)
         # Internal job receipts, credentials and machine/peer identifiers are not portable.
         history[card["id"]].append({k: card[k] for k in _CONTENT | {
-            "id", "rev", "code", "at", "reason", "origin", "revalidatedRev"
+            "id", "rev", "code", "at", "reason", "origin", "revalidatedRev", "needsCheck"
         } if k in card})
     current = []
     for key, head in heads.items():
@@ -1048,7 +1064,8 @@ def _save_archive(db, snapshot, manifest_sha):
          _dump(c["history"]), c["verifyNote"]) for c in snapshot["cards"]
     ))
     db.executemany("INSERT INTO archived_architectures VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-        (key, a["rev"], a["title"], a["markdown"], a["cleanMarkdown"], _dump(a["topology"]),
+        (key, a["rev"], a["title"], a["markdown"], a["cleanMarkdown"],
+         _dump(dict(a["topology"], drawingBasis=a["drawingBasis"]) if "drawingBasis" in a else a["topology"]),
          a["status"], _dump(a["openRisks"]), a["runId"], a["jobId"], a["jobVersion"], a["goalRev"],
          _dump(a["refs"]), a["reason"], a["at"]) for a in snapshot["architectures"]
     ))
@@ -1346,8 +1363,9 @@ class CoreStore:
             if (prior := self._receipt(db, request, fingerprint)) is not None:
                 return prior
             created = []
+            numbers = {}
             for item in items:
-                answer = self.change(dict(item, requestId=uuid.uuid4().hex), _db=db)
+                answer = self.change(dict(item, requestId=uuid.uuid4().hex), _db=db, _numbers=numbers)
                 title = item.get("title") or item["body"].strip().splitlines()[0][:160]
                 info = dict(id=answer["id"], code=answer["code"], rev=answer["rev"], title=title)
                 if distillation is not None:
@@ -1397,23 +1415,30 @@ class CoreStore:
                 "SELECT project_id FROM knowledge_archives EXCEPT SELECT id FROM projects"
             )}
 
-    def _copy_draft(self, db, card, project, library, provenance, *, strip_tags=()):
+    def _copy_draft(self, db, card, project, library, provenance, *, strip_tags=(), _numbers=None):
         # Keep the trace visible even when an original source already reached the editor's limit.
+        provenance = _text(provenance, 2000, "来源")
         source = card["source"]
-        available = 2000 - len(provenance) - 1
+        available = 2000 - len(provenance) - (1 if source else 0)
         if len(source) > available:
-            source = source[:available - 1] + "…"
+            source = source[:available - 1] + "…" if available > 0 else ""
+        composed = "\n".join(filter(None, (source, provenance)))
         data = dict(action="capture", kind=card["kind"], title=card["title"], body=card["body"],
                     scope=card["scope"], tags=card["tags"], refs=[], shared=False, state="draft",
-                    library=library, source=(source + "\n" + provenance).strip())
+                    library=library, source=_text(composed, 2000, "来源"))
         if strip_tags:
             data["tags"] = [tag for tag in card["tags"] if tag not in strip_tags]
         # Archive cards keep the original identity only in the revision history.
         original = card["history"][-1] if card.get("history") else card
-        worker = (original.get("origin") == "worker" and card["state"] != "active"
+        worker = (original.get("aiGenerated") is True
+                  or original.get("origin") == "worker" and card.get("state") != "active"
                   or bool(original.get("unverifiedWorkerDraft")))
+        if worker:
+            data["origin"] = "worker"
+        if original.get("needsCheck") or original.get("reason") == SPEC_CHECK_REASON:
+            data["reason"] = SPEC_CHECK_REASON
         owner, key, rev, code = self._write_card(
-            db, project, data, worker, revalidate=False, allow_peer_edit=False, author_name=""
+            db, project, data, worker, revalidate=False, allow_peer_edit=False, author_name="", _numbers=_numbers
         )
         db.execute("UPDATE projects SET version=version+1 WHERE id=?", (owner,))
         answer = dict(ok=True, id=key, code=code, rev=rev, library=library)
@@ -1491,13 +1516,15 @@ class CoreStore:
                 manifest_sha = _write_archive_files(self.root, snapshot, rollback)
                 promote = set(data["promotePersonalIds"])
                 promoted = 0
+                numbers = {}
                 for card in snapshot["cards"]:
                     if card["id"] in promote and card["tier"] == "verified":
                         provenance = _safe_provenance(
                             project["name"], project_id,
                             lambda name: f"源自已结项存档 {name} · {card['code']}@r{card['rev']}（跨项目复用前请核对工况）",
                         )
-                        self._copy_draft(db, card, project_id, "personal", provenance, strip_tags=strip_tags)
+                        self._copy_draft(db, card, project_id, "personal", provenance, strip_tags=strip_tags,
+                                         _numbers=numbers)
                         promoted += 1
                 _save_archive(db, snapshot, manifest_sha)
                 _delete_project_rows(db, project_id)
@@ -1771,16 +1798,20 @@ class CoreStore:
         with self._open() as db:
             return self._receipt(db, request, fingerprint) if db is not None else None
 
-    def change(self, d: dict, *, revalidate=False, allow_peer_edit=False, author_name="", _db=None):
+    def change(self, d: dict, *, revalidate=False, allow_peer_edit=False, author_name="", _db=None,
+               _ref_heads=None, _numbers=None):
         return self._change(d, worker=False, revalidate=revalidate,
-                            allow_peer_edit=allow_peer_edit, author_name=author_name, _db=_db)
+                            allow_peer_edit=allow_peer_edit, author_name=author_name, _db=_db,
+                            _ref_heads=_ref_heads, _numbers=_numbers)
 
     def candidate(self, d: dict):
         """Trusted receipt adapter only. The browser change API cannot set a source key."""
         return self._change(d, worker=True)
 
-    def _change(self, fields, worker, *, revalidate=False, allow_peer_edit=False, author_name="", _db=None):
+    def _change(self, fields, worker, *, revalidate=False, allow_peer_edit=False, author_name="", _db=None,
+                _ref_heads=None, _numbers=None):
         data, request, fingerprint = _prepare(fields, worker)
+        _need(_db is not None or (_ref_heads is None and _numbers is None), "批量写入须使用当前事务。")
         action = data["action"]
         _need(not revalidate or action == "revise", "人工重验只能通过重验修订提交。")
         with (nullcontext(_db) if _db is not None else self._open(write=True)) as db:
@@ -1836,6 +1867,7 @@ class CoreStore:
                     owner, key, rev, code = self._write_card(
                         db, project, data, worker, revalidate=revalidate,
                         allow_peer_edit=allow_peer_edit, author_name=author_name,
+                        _ref_heads=_ref_heads, _numbers=_numbers,
                     )
                 db.execute("UPDATE projects SET version=version+1 WHERE id=?", (owner,))
             if action in ("project", "goal"):
@@ -1865,16 +1897,24 @@ class CoreStore:
             return answer
 
     @staticmethod
-    def _write_card(db, project, data, worker, *, revalidate, allow_peer_edit, author_name):
+    def _write_card(db, project, data, worker, *, revalidate, allow_peer_edit, author_name,
+                    _ref_heads=None, _numbers=None):
         action = data["action"]
         if action == "capture":
             if data.get("library") == "personal":
                 project = PERSONAL_PROJECT_ID
-                _ensure_personal(db)
+                if _numbers is None or project not in _numbers:
+                    _ensure_personal(db)
             key, rev = "K-" + uuid.uuid4().hex, 1
-            number = db.execute(
-                "SELECT count(*)+1 FROM card_heads WHERE project_id=?", (project,)
-            ).fetchone()[0]
+            # The writer owns this transaction until the whole import commits or rolls back.
+            if _numbers is None:
+                _numbers = {}
+            if project not in _numbers:
+                _numbers[project] = db.execute(
+                    "SELECT count(*) FROM card_heads WHERE project_id=?", (project,)
+                ).fetchone()[0]
+            _numbers[project] += 1
+            number = _numbers[project]
             card = dict(
                 code=_code(project, number),
                 sourceKey=data.get("sourceKey", "") if worker else "",
@@ -1933,6 +1973,8 @@ class CoreStore:
                     any(card[k] != v for k, v in patch.items()),
                     "请先修改卡片内容或重新绑定依据。",
                 )
+            if any(field in patch and patch[field] != card.get(field) for field in ("body", "scope", "kind")):
+                card.pop("needsCheck", None)
             card.update(patch)
             if not card["title"]:
                 card["title"] = card["body"].strip().splitlines()[0][:160]
@@ -1942,10 +1984,14 @@ class CoreStore:
             if "remoteAuthor" in card:
                 card["remoteAuthor"] = card["authorName"]
         card["reason"] = data.get("reason", "")
+        if card["state"] != "draft":
+            card.pop("needsCheck", None)
+        elif card["reason"] == SPEC_CHECK_REASON:
+            card["needsCheck"] = True
         card["at"] = _now()
         refs, state = card.pop("refs"), card.pop("state")
         if state != "retired":
-            _validate_refs(db, project, key, refs)
+            _validate_refs(db, project, key, refs, _ref_heads)
         db.execute(
             "INSERT INTO card_revisions VALUES(?,?,?,?,?,?)",
             (project, key, rev, state, _dump(refs), _dump(card)),

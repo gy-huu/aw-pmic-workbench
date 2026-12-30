@@ -34,7 +34,7 @@
   const cardKinds = { note: '随手记', rule: '工作规范', target: '设计指标', decision: '设计决定',
     evidence: '原始依据', lesson: '设计经验', counterexample: '反例', question: '待解问题' };
   const openProposal = (p) => p.state === 'needs_detail' || p.state === 'pending';
-  const isProposalUploader = (r, p) => Boolean(r?.enabled && (p.fromMemberId === r.memberId ||
+  const isProposalUploader = (r, p) => Boolean(seated(r) && (p.fromMemberId === r.memberId ||
     (!hasHolder(r, p.fromDomain) ? r.isHost : domains(r).includes(p.fromDomain))));
   const owner = (d) => [short[d.domain || d.remoteDomain], d.ownerName || d.remoteAuthor].filter(Boolean).join('·');
   function badge(r) {
@@ -57,7 +57,7 @@
       pmic, isSpecBaselineCard, specEditorKinds, knowledgeKinds, baselineTags, reusableTags = (tags) => tags,
       project, nav, render, uid, smallDate, reviews, sandboxes, state, openReview, startFlow, defaultTask, referenceKey } = ui;
     const room = () => state().collab || {};
-    const canApproveKnowledge = (r = room()) => Boolean(r?.enabled && (r.isHost || domains(r).includes('architecture')));
+    const canApproveKnowledge = (r = room()) => seated(r) && (r.isHost || domains(r).includes('architecture'));
     const pendingKnowledge = (r = room()) => (r?.cardProposals || []).filter((p) =>
       (p.state === 'needs_detail' && isProposalUploader(r, p)) || (p.state === 'pending' && canApproveKnowledge(r)));
     const pendingCount = (r = room()) => pendingKnowledge(r).length + pending(r).length + incomingTakeovers(r).length;
@@ -162,9 +162,10 @@
       const members = r.members.map((m) => {
         const seat = (k, op) => btn('teamSeat', (op === 'release' ? '释放 ' : '分配 ') + short[k], m.memberId,
           'mini plain', 'data-op="' + op + '" data-domain="' + k + '"');
-        const adjust = r.isHost && ((m.isHost && m.domains.length === 1 ? '' :
+        const isHostSeat = m.isHost || (r.isHost && m.memberId === r.memberId);
+        const adjust = r.isHost && ((isHostSeat && m.domains.length <= 1 ? '' :
           m.domains.map((k) => seat(k, 'release')).join('')) + available.map((k) => seat(k, 'assign')).join('') +
-          (!m.isHost && m.domains.length === 0
+          (!isHostSeat && m.domains.length === 0
             ? btn('teamSeat', '移除成员', m.memberId, 'mini plain', 'data-op="remove" data-domain=""') : ''));
         const admin = adjust ? '<details><summary>调整席位</summary><div class="hero-act">' + adjust + '</div></details>' : '';
         const requests = !seated(r) || m.memberId === r.memberId ? '' : m.domains.filter((k) => !requested(r, k))
@@ -295,8 +296,8 @@
           ${proposalAudit(p)}
           ${comments.length ? '<details><summary>往返记录 · ' + comments.length + '</summary>' + comments.join('') + '</details>' : ''}
           ${latest || ''}
-          ${resolved ? titleLink('card', (pmic && isSpecBaselineCard(c) ? '查看规格条目 · ' : '查看项目知识 · ') +
-            resolved.code + ' R' + p.resolvedRev, resolved.id, key, false) : ''}
+          ${resolved ? btn('card', (pmic && isSpecBaselineCard(c) ? '查看规格条目 · ' : '查看项目知识 · ') +
+            resolved.code + ' R' + p.resolvedRev, resolved.id, 'textlink', 'data-rev="' + h(p.resolvedRev) + '"') : ''}
           ${controls.length ? '<div class="tail">' + controls.join('') + '</div>' : ''}</article>`;
       };
       const closed = all.filter((p) => !openProposal(p));
@@ -329,7 +330,7 @@
         ? btn('teamProposalNew', '提报项目规格', 'specs', 'secondary') + btn('teamProposalNew', '提报模块经验', 'memory', 'secondary')
         : btn('teamProposalNew', '提报项目知识', '', 'secondary');
       return heading('团队协同', '从图纸定位问题，交给对应负责人修改。新版交接后，由发起人回验。',
-        propose +
+        (!r.isHost && seated(r) ? btn('teamRetarget', '🔗 更新主机地址', '', 'secondary') : '') + propose +
         btn('teamCoSync', '定稿并联合同步给负责人', '', 'secondary', canAsk ? '' : 'disabled') +
         btn('teamNew', '＋ 新建协同需求', '', 'primary', canAsk ? '' : 'disabled')) +
         keyringWarning() + `<div class="grid"><div class="stack">${proposalPanel(r)}${takeoverPanel(r)}<section class="panel"><div class="panel-head"><h2>协同需求</h2>
@@ -343,7 +344,7 @@
         </section><section class="panel"><h2>共享依据</h2>${state().cards.filter((c) => c.shared).map((c) =>
           '<div class="lineage">' + cardFlag(c) + '<div>' + titleLink('card', c.code + ' · ' + c.title, c.id, 'team', false) + '</div></div>').join('') || empty('暂无共享知识卡')}</section></div></div>`;
     }
-    // A join payload can include the one-time code. Keep it out of DOM attributes.
+    // Join and address updates can include a one-time code. Keep it out of DOM attributes.
     const submittedPayloads = new WeakMap();
     async function submit(d, message, form) {
       const current = ui.guardUI();
@@ -364,6 +365,13 @@
       toast(typeof message === 'function' ? message(result) : message);
       return result;
     }
+    function endpoint(fd, allowAuto = false) {
+      const ip = (fd.get('ip') || '').trim(), port = (fd.get('port') || '').trim() || '0';
+      if (!ip) throw Error('请填写主机的内网 IPv4。');
+      if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || (!allowAuto && !Number(port)))
+        throw Error('协同端口须为 ' + (allowAuto ? '0' : '1') + ' 至 65535 的整数。');
+      return { ip, port: Number(port) };
+    }
     async function host(rebind = false) {
       if (rebind && !room().isHost) throw Error('只有项目主机可以更换监听网卡。');
       const current = ui.guardUI();
@@ -373,31 +381,42 @@
         ? [...addressDetails].sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended))
         : addresses.map((ip) => ({ ip }));
       if (!adapters.length) throw Error('没有可用的内网 IPv4，请先连接公司内网。');
-      const options = adapters.map((item) => option(item.ip, item.label ? item.ip + ' · ' + item.label : item.ip)).join('');
+      const options = adapters.map((item) => option(item.ip, item.label ? item.ip + ' · ' + item.label : item.ip,
+        rebind ? room().ip : '')).join('');
       const network = '<div class="cols">' + select('本机私有内网 IPv4', 'ip', options) +
         field('协同端口（0 自动选择）', 'port', rebind ? room().port : '0', 5) + '</div>' +
         note('同事无法连接时，请检查 Windows 防火墙是否已在专用或域网络放行 runtime\\pythonw.exe。');
-      const endpoint = (fd) => {
-        const port = fd.get('port').trim() || '0';
-        if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) throw Error('协同端口须为 0 至 65535 的整数。');
-        return { ip: fd.get('ip'), port: Number(port) };
-      };
       if (rebind) {
         return modal('🔄 更换监听网卡 / 端口',
-          note('当前地址 ' + room().ip + ':' + room().port + '。更换后保留原房间、成员与交接记录。新配对码使用新地址，已加入的同事仍连接旧地址，无法自动切换。') + network,
-          '确认更换', (fd, f) => submit({ action: 'collabRebind', ...endpoint(fd) },
+          note('当前地址 ' + room().ip + ':' + room().port + '。更换后保留原房间、成员与交接记录。请告知已加入的同事在「更新主机地址」中填写新地址或使用新配对码。') + network,
+          '确认更换', (fd, f) => submit({ action: 'collabRebind', ...endpoint(fd, true) },
             (result) => '已更换监听地址 · ' + result.ip + ':' + result.port, f));
       }
       modal('建立团队项目 · 主机设置',
         note('项目将共享名称和目标。由本机负责到项目结束，主机不能退出。已有未分域的图纸归入你的主职责域。') +
         network + field('我的姓名', 'name', '', 40, '如 李工', 0, true) +
         note('默认启用全功能工作台。留出空缺席位时，开房会自动共享符合条件的现行项目知识。本人知识保留在本机。认领全部职责域后，同事仍可申请接手模块。') +
+        '<label class="checkline"><input type="checkbox" name="shareArchitecture" checked><span>开房时同步当前项目架构与信号流图（若本机已保存架构）</span></label>' +
         note(verificationScope) +
         seats(Object.keys(room().domains), true), '建立团队房间', async (fd, f) => {
           const domains = fd.getAll('domains');
           if (!domains.length) throw Error('请至少认领一个职责域。');
-          return submit({ action: 'collabHost', ...endpoint(fd), name: fd.get('name'),
+          return submit({ action: 'collabHost', ...endpoint(fd, true), name: fd.get('name'), shareArchitecture: fd.has('shareArchitecture'),
             domains, ...(domains.length < 4 ? { autoShareCards: true } : {}) }, '房间已开启，可以邀请同事。', f);
+        });
+    }
+    function retarget(r) {
+      if (r.isHost || !seated(r)) throw Error('只有在册的非主机成员可以更新主机地址。');
+      const pid = project();
+      modal('🔗 更新主机连接地址',
+        note('粘贴本房间的新配对码，或留空并填写主机的新内网地址与端口。填写配对码时将忽略下方地址。') +
+        '<label class="form-group"><span>新配对码（可选）</span><input name="code" type="password" autocomplete="off" maxlength="180" placeholder="AW12@..."></label>' +
+        '<div class="cols">' + field('内网 IPv4', 'ip', r.ip, 15) + field('协同端口', 'port', r.port, 5) + '</div>',
+        '更新主机地址', (fd, form) => {
+          const latest = room(), code = (fd.get('code') || '').trim();
+          if (project() !== pid || latest.isHost || !seated(latest) || latest.memberId !== r.memberId)
+            throw Error('项目或团队席位已变化，请重新核对。');
+          return submit({ action: 'collabRetarget', ...(code ? { code } : endpoint(fd)) }, '已更新主机连接地址。', form);
         });
     }
     function join() {
@@ -857,6 +876,7 @@
       switch (k) {
         case 'teamHost': return host();
         case 'teamRebind': return host(true);
+        case 'teamRetarget': return retarget(r);
         case 'teamLeave': return leave(r);
         case 'teamJoin': return join();
         case 'teamInvite': return invite();

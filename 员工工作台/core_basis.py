@@ -190,6 +190,8 @@ def describe(d, *, rows=None):
         for inst in (view or {}).get("instances", []):
             pins = inst.get("pins", [])
             merged, conflicts = instance_parameters(inst)
+            if not all(type(key) is str and (type(v) is str or number(v)) for key, v in merged.items()):
+                raise ValueError("实例参数只接受文字或有限数值。")
             params = {k: scalar(v) for k, v in merged.items() if k.casefold() in DEVICE_KEYS}
             if not (pins or params):
                 continue

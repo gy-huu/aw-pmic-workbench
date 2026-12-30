@@ -855,7 +855,7 @@ body {
 .core-shell .compose .buttonbar .tiny {
   margin-right: auto;
 }
-:is(.core-shell, .core-dialog) .check {
+:is(.core-shell, .core-dialog) :is(.check, .checkline) {
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -863,10 +863,10 @@ body {
   font-size: 13px;
   color: var(--text);
 }
-.core-shell .check input,
-.core-dialog .check input {
+:is(.core-shell, .core-dialog) :is(.check, .checkline) input {
   margin-top: 4px;
 }
+.core-dialog .check:has([name="useModelAdvice"]:disabled) { cursor: default; color: var(--soft); }
 label.choice {
   flex: 1;
   display: flex;
@@ -3559,7 +3559,8 @@ body.aw-core[data-edition="pmic"] .review-empty .cv-list { padding-bottom: 12px;
   background: transparent;
   white-space: normal;
 }
-.arch-edge-modes button.mini:hover { color: var(--fg); background: var(--hover); }
+.arch-edge-modes button.mini:enabled:hover { color: var(--fg); background: var(--hover); }
+.arch-edge-modes button.mini:disabled { cursor: default; opacity: .65; }
 .arch-edge-modes button.mini[aria-pressed="true"] { color: var(--cyan); background: var(--cyan-bg); }
 #archBlockInspector { padding: 12px 4px 0; }
 #archBlockInspector h3 { color: var(--mint); font-size: 16px; }
@@ -4164,7 +4165,7 @@ body.aw-core[data-edition="pmic"] .arch-history-notice {
   font-weight: 600;
 }
 body.aw-core[data-edition="pmic"] .arch-zoom { flex-wrap: wrap; }
-body.aw-core[data-edition="pmic"] .arch-diagram-wrap { overflow: auto; }
+body.aw-core[data-edition="pmic"] .arch-diagram-wrap { overflow: auto; overflow-anchor: none; }
 body.aw-core[data-edition="pmic"] .arch-diagram-wrap svg {
   width: var(--arch-width, 100%);
   max-width: none;

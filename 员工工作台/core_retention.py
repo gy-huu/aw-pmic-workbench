@@ -456,13 +456,13 @@ class Scratch:
         self._active = {}
 
     @contextmanager
-    def _ledger(self, *, write=False, initialize=False):
+    def _ledger(self, *, write=False, initialize=False, missing_ok=False):
         with _LOCK, ExitStack() as stack:
             # A removable drive letter may have been reassigned to a network share.
             _need(_drive(self.root.anchor) in _LOCAL_DRIVES)
             # No enumeration, discovery of old work, or use of paths from the ledger.
             for parent in reversed(self.root.parents):
-                if not write:
+                if not write or missing_ok:
                     try:
                         parent.lstat()
                     except FileNotFoundError:
@@ -474,7 +474,7 @@ class Scratch:
                 new = False
             except FileNotFoundError:
                 if not initialize:
-                    _need(not write)
+                    _need(not write or missing_ok)
                     yield None, {}, None
                     return
                 self.root.mkdir(mode=0o700)
@@ -644,6 +644,15 @@ class Scratch:
             self._active.pop(unit_id)
             return copy.deepcopy(row)
 
+    def abort(self, unit_id):
+        """Record a terminal failure if sealing itself failed. Never touch a unit's files."""
+        with self._ledger(write=True) as (stream, rows, identity):
+            lease = self._lease(unit_id, rows, identity)
+            row = dict(lease["row"], state="retained", outcome="failed", updated=_now(),
+                       reason="封存未完成，保留本轮材料。")
+            _append(stream, row)
+            self._active.pop(unit_id)
+
     def _finish(self, stream, uid, lease, row, kept):
         targets = []
         released = 0
@@ -776,22 +785,42 @@ class Scratch:
             targets, token = _plan(project_id, units, referenced)
             if not targets or token != snapshot:
                 raise PlanChanged("缓存清单或审阅引用已变化，请刷新并重新确认。")
-            cleaned = released = 0
-            for row in targets:
-                try:
-                    released += self._release_wave(stream, row, request, snapshot, len(targets) - cleaned - 1)
-                    cleaned += 1
-                except _LedgerError:
-                    raise
-                except _MissingTarget:
-                    # Do not credit an external removal or touch the directory.
-                    continue
-                except (OSError, ValueError, RecursionError):
-                    # Do not proceed to another unit after a ledger or identity failure.
-                    break
-            return dict(
-                ok=True, cleaned=cleaned, releasedBytes=released, skipped=len(targets) - cleaned
-            )
+            return self._release_targets(stream, targets, request, snapshot)
+
+    def _release_targets(self, stream, targets, request, snapshot):
+        cleaned = released = 0
+        for row in targets:
+            try:
+                released += self._release_wave(stream, row, request, snapshot, len(targets) - cleaned - 1)
+                cleaned += 1
+            except _LedgerError:
+                raise
+            except _MissingTarget:
+                # Do not credit an external removal or touch the directory.
+                continue
+            except (OSError, ValueError, RecursionError):
+                # Stop this project's plan on an identity failure.
+                break
+        return dict(ok=True, cleaned=cleaned, releasedBytes=released, skipped=len(targets) - cleaned)
+
+    def purge_archived_projects(self, project_ids):
+        """Only for projects whose reviews have been deleted. Plan and release under one ledger lock."""
+        grouped = {}
+        for pid in project_ids:
+            _project(pid)
+            grouped[pid] = []
+        results = {}
+        if not grouped:
+            return results
+        with self._ledger(write=True, missing_ok=True) as (stream, rows, _identity):
+            for row in rows.values():
+                if row["projectId"] in grouped:
+                    grouped[row["projectId"]].append(row)
+            for pid, units in grouped.items():
+                if units:
+                    targets, snapshot = _plan(pid, units, set())
+                    results[pid] = self._release_targets(stream, targets, uuid.uuid4().hex, snapshot)
+        return results
 
     def status(self, project_id, *, referenced=None):
         """Read a single project's receipts. Never create a directory, scan a unit or change its state."""

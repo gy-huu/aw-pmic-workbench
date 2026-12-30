@@ -196,6 +196,9 @@ def local_address_details(*, allow_loopback=False):
         name = " ".join(names.get(ip, ()))
         if ip.startswith("169.254."):
             kinds[ip] = "link_local"
+        elif re.search(r"Tailscale|ZeroTier|WireGuard|TAP[- ]Windows|\bTUN\d*\b|Tunnel|Wintun|VPN|"
+                       r"Sangfor|EasyConnect|AnyConnect", name, re.I):
+            kinds[ip] = "vpn"
         elif re.search(r"WSL|Hyper-V|vEthernet|VMware|VirtualBox|Docker|Loopback|Host[- ]Only|虚拟网卡", name, re.I):
             kinds[ip] = "virtual"
         else:
@@ -206,7 +209,8 @@ def local_address_details(*, allow_loopback=False):
             if kind == "lan" and ip.endswith(".1") and not any(names.get(ip, ())):
                 kinds[ip] = "virtual"
     best = _preferred_lan([ip for ip, kind in kinds.items() if kind == "lan"])
-    labels = {"lan": "内网网卡", "virtual": "虚拟网卡 · 同事通常无法直连", "link_local": "链路本地 · 仅直连可用"}
+    labels = {"lan": "内网网卡", "vpn": "VPN / 隧道网卡 · 请确认同事可达",
+              "virtual": "虚拟网卡 · 同事通常无法直连", "link_local": "链路本地 · 仅直连可用"}
     details = []
     for ip, kind in kinds.items():
         label = "推荐内网网卡" if ip == best else labels[kind]
@@ -214,7 +218,7 @@ def local_address_details(*, allow_loopback=False):
         if friendly:
             label += " · " + friendly
         details.append(dict(ip=ip, label=label, kind=kind, recommended=ip == best))
-    order = {"lan": 0, "virtual": 1, "link_local": 2}
+    order = {"lan": 0, "vpn": 1, "virtual": 2, "link_local": 3}
     return sorted(details, key=lambda item: (not item["recommended"], order[item["kind"]]))
 
 
@@ -504,8 +508,15 @@ class _Direct(urllib.request.HTTPHandler):
                         error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 if error:
                     raise OSError(error, UNAVAILABLE)
-                sock.settimeout(_remaining(deadline, client))
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+            def send(self, data):
+                # HTTPConnection sends headers and packet separately. Each sendall
+                # shares the deadline with the connect and subsequent response.
+                if self.sock is None:
+                    self.connect()
+                self.sock.settimeout(_remaining(deadline, client))
+                super().send(data)
 
         return self.do_open(Connection, req)
 

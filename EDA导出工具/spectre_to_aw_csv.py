@@ -7,6 +7,7 @@ Filter limits and sidecar timestamps are always in seconds.
 import argparse
 from array import array
 from bisect import bisect_left, bisect_right
+from contextlib import ExitStack
 import csv
 from dataclasses import dataclass, field
 from decimal import Context, Decimal, DecimalException
@@ -30,6 +31,8 @@ MAX_INPUT_POINTS = 5_000_000
 MAX_BYTES = 8 * 1024 * 1024
 DECIMAL = Context(prec=96)
 EXP = {"s": 0, "ms": -3, "us": -6, "µs": -6, "μs": -6, "ns": -9, "ps": -12, "fs": -15, "as": -18}
+TIME_UNITS = set(EXP) | {"sec", "second", "seconds"}
+AXIS_BUFFER_BYTES = 64 * 1024
 TIME = re.compile(r"(?i:time|t|时间)(?:\s*(?:\[|\(|/|_|\s)\s*(" + "|".join(EXP) + r")\s*[\])]?)?")
 BAD = re.compile(r"[\x00-\x1f\x7f-\x9f\ufeff\u2028-\u202e\u2066-\u2069]")
 NUMBER = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eEdD][+-]?[0-9]+)?)([a-zA-ZµμΩ°%/]*)")
@@ -199,9 +202,7 @@ def select(traces, wanted):
     for i in picked:
         tr = traces[i]
         name, unit = key(tr.name), tr.unit
-        time_column = TIME.fullmatch(tr.name) and (
-            not unit or unit in EXP or unit.lower() in (
-                "s", "sec", "second", "seconds", "ms", "us", "µs", "μs", "ns", "ps", "fs"))
+        time_column = TIME.fullmatch(tr.name) and (not unit or unit.lower() in TIME_UNITS)
         if (not name or len(tr.name) > 96 or len(tr.header) > 120
                 or BAD.search(tr.header) or name[0] in "=+-@" or "=" in key(tr.header)
                 or time_column or name in seen
@@ -549,9 +550,10 @@ def header(fields, comments, require_units=False, declared=None):
         return None
     times = [TIME.fullmatch(text) for text in h]
     if times[0] and not any(times[1:]):
-        # X(V) can be a trace named X on a shared time axis.
+        # X [V] and X(V) can label a signal. A named ViVA X axis (e.g.
+        # DC X [V]) or X with a time unit still denotes a second sweep.
         if any((axis := AXIS.fullmatch(col)) and axis[2].upper() == "X"
-               and (axis[1] or axis[3] in EXP or "[" in col)
+               and (axis[1] or (axis[3] or "").strip().lower() in TIME_UNITS)
                for col in h[1:]):
             raise ValueError("ViVA 不能混用共享时间轴和其他 X 轴。")
         if require_units and not times[0][1]:
@@ -591,9 +593,27 @@ def header(fields, comments, require_units=False, declared=None):
 
 
 def tabular(lines, wanted, fmt, dialect, budget):
+    """Merge monotone decimal time streams without buffering the slowest axis's entire lag."""
+    def timestamps(stream):
+        stream.seek(0)
+        for raw in stream:
+            exact = Decimal(raw.decode("ascii"))
+            yield float(exact), exact
+
+    with ExitStack() as files:
+        pending = {}
+        traces = _table_rows(lines, wanted, fmt, dialect, budget, files, pending)
+        previous = previous_exact = None
+        for stamp, exact in heapq.merge(*(timestamps(stream) for stream in pending.values())):
+            if stamp == previous and previous_exact != exact:
+                raise ValueError(f"ViVA 跨通道时间 {previous_exact} 与 {exact} s 超出双精度相对分辨率。")
+            previous, previous_exact = stamp, exact
+        return traces
+
+
+def _table_rows(lines, wanted, fmt, dialect, budget, files, pending):
     comments, groups, chosen = [], None, []
     split, expected, headings = None, 0, None
-    pending, pending_times = {}, []
     for line_no, line in lines:
         if line.startswith(";"):
             if groups is not None:
@@ -667,18 +687,14 @@ def tabular(lines, wanted, fmt, dialect, budget):
                 stamps[x] = number(fields[x], dialect, time_exp=exp)
             tr.add(stamps[x], number(fields[y], dialect, trace=tr))
         if paired and len(chosen) > 1:
-            # Compare the exact times before merging float axes, even if the
-            # matching samples occur on different rows. Retire times as soon
-            # as all selected (monotone) axes have reached them.
-            for exact, stamp in stamps.values():
-                if stamp not in pending:
-                    pending[stamp] = exact
-                    heapq.heappush(pending_times, stamp)
-                elif pending[stamp] != exact:
-                    raise ValueError(f"ViVA 跨通道时间 {pending[stamp]} 与 {exact} s 超出双精度相对分辨率。")
-            reached = min(tr.t[-1] if tr.t else -math.inf for _, _, _, tr in chosen)
-            while pending_times and pending_times[0] <= reached:
-                del pending[heapq.heappop(pending_times)]
+            # A timestamp shared by all axes is already protected against
+            # rounding collisions by Trace.add on each individual channel.
+            if len(stamps) == len(chosen) and len(set(stamps.values())) == 1:
+                continue
+            for x, (exact, _) in stamps.items():
+                if x not in pending:
+                    pending[x] = files.enter_context(tempfile.SpooledTemporaryFile(max_size=AXIS_BUFFER_BYTES))
+                pending[x].write(f"{exact}\n".encode("ascii"))
     if not chosen:
         raise ValueError("未识别瞬态表头，需 time、time [us] 或 ViVA X,Y 列。")
     return [group[3] for group in chosen]

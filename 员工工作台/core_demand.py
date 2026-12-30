@@ -551,6 +551,7 @@ def _cadence_probe(payload, local=None, allowed=None):
                     continue
             libraries.append(dict(name=name, cells=cells))
         except (OSError, RuntimeError, ValueError):
+            warn("部分 DEFINE 设计库不可读。")
             continue
 
     netlists = []
@@ -644,11 +645,37 @@ class PmicAssistantStore:
         self.probe_runner = None
         self.lock = threading.RLock()
         self.stamp = 0
-        self._env_gen = 1
+        # Stay inside JavaScript's exact integer range, including subsequent increments.
+        self._boot_generation = uuid.uuid4().int & ((1 << 52) - 1)
+        self._env_gen = self._boot_generation
         self._thread_gen = {}
         self._env = {**_EMPTY_ENV, **_read_object(self.root / "cadence_env.json")}
         self._bindings = _read_object(self.root / "project_bindings.json")
         self._threads = _read_object(self.root / "assistant_threads.json")
+        self._request_threads = {}
+        for key, turns in self._threads.items():
+            self._index_requests(key, turns)
+
+    def _index_requests(self, key, turns):
+        for turn in turns:
+            if marker := turn.get("_receipt"):
+                self._request_threads[marker["request"]] = key
+
+    def _save_threads(self, changes):
+        updated = dict(self._threads)
+        for key, rows in changes.items():
+            if rows:
+                updated[key] = rows
+            else:
+                updated.pop(key, None)
+        self._write("assistant_threads.json", updated)
+        for key in changes:
+            for turn in self._threads.get(key, ()):
+                if marker := turn.get("_receipt"):
+                    self._request_threads.pop(marker["request"], None)
+        for key, rows in changes.items():
+            self._index_requests(key, rows)
+        self._threads = updated
 
     def _write(self, name, value):
         path = self.root / name
@@ -817,7 +844,7 @@ class PmicAssistantStore:
 
     def thread_generation(self, project_id):
         with self.lock:
-            return self._thread_gen.get(project_id or "_global", 0)
+            return self._thread_gen.get(project_id or "_global", self._boot_generation)
 
     def _advance_thread(self, project_id):
         self._thread_gen[project_id or "_global"] = self.thread_generation(project_id) + 1
@@ -825,22 +852,39 @@ class PmicAssistantStore:
     def history(self, project_id):
         with self.lock:
             rows = self._threads.get(project_id or "_global", [])[-24:]
-            return self._snapshot(rows, []) if rows else []
+            result = self._snapshot(rows, []) if rows else []
+            for turn in result:
+                turn.pop("_receipt", None)
+            return result
+
+    def assistant_receipt(self, project_id, request, fingerprint):
+        """The retry marker and the reply are committed in the same local thread write."""
+        with self.lock:
+            key = project_id or "_global"
+            if request not in self._request_threads:
+                return
+            _match(self._request_threads[request] == key, "原对话已移入其他项目，请刷新后核对。")
+            rows = self._threads.get(key, [])[-24:]
+            for index, row in enumerate(rows):
+                marker = row.get("_receipt")
+                if marker and marker["request"] == request:
+                    _match(marker["fingerprint"] == fingerprint, "同一请求编号的内容已变化，请刷新后核对。")
+                    history = self.history(project_id)
+                    _match(history and row["role"] == "assistant", "对话记录已变化，请重新核对。")
+                    return dict(ok=True, reply=history[index], history=history, replayed=True)
 
     def adopt_global_history(self, project_id):
         """Move the welcome conversation once and invalidate any late global reply."""
         _need(project_id and project_id != "_global", "请先选择项目。")
         with self.lock:
+            # A first reply can still be in flight while the welcome thread is empty.
+            self._advance_thread("_global")
             if self._threads.get(project_id) or not self._threads.get("_global"):
                 return False
-            rows = self.history("")
+            rows = self._snapshot(self._threads["_global"][-24:], [])
             if not rows:
                 return False
-            updated = {**self._threads, project_id: rows}
-            del updated["_global"]
-            self._write("assistant_threads.json", updated)
-            self._threads = updated
-            self._advance_thread("_global")
+            self._save_threads({project_id: rows, "_global": []})
             return True
 
     def append_turn(self, project_id, turn, *more_turns):
@@ -848,17 +892,12 @@ class PmicAssistantStore:
             key = project_id or "_global"
             rows = [*self._threads.get(key, []), turn, *more_turns][-24:]
             self._guard(rows)
-            updated = {**self._threads, key: copy.deepcopy(rows)}
-            self._write("assistant_threads.json", updated)
-            self._threads = updated
-            return copy.deepcopy(rows)
+            self._save_threads({key: copy.deepcopy(rows)})
+            return self.history(project_id)
 
     def clear_history(self, project_id):
         with self.lock:
-            updated = dict(self._threads)
-            updated.pop(project_id or "_global", None)
-            self._write("assistant_threads.json", updated)
-            self._threads = updated
+            self._save_threads({project_id or "_global": []})
             self._advance_thread(project_id)
             return []
 
@@ -1045,6 +1084,12 @@ def _items(rows):
             yield row if isinstance(row, dict) else dict(name=row, net=row)
 
 
+def _record_endpoint(nets, net, score):
+    # Explicit direction outranks pin-name heuristics and undirected net lists.
+    if net not in nets or (abs(score), score) > (abs(nets[net]), nets[net]):
+        nets[net] = score
+
+
 def _device_nets(device):
     """Keep exact, case-sensitive net names for matching. A pin name alone is not a connection."""
     terminals = ("drain", "gate", "source", "bulk") if "drain" in device else ("d", "g", "s", "b")
@@ -1066,24 +1111,40 @@ def _device_nets(device):
                 score = -1
             else:
                 score = 0
-            nets[net] = max(score, nets.get(net, score))
+            _record_endpoint(nets, net, score)
     return nets
 
 
 def _shared_flows(blocks, connections, layout):
     # Reserve one edge per connected pair first, so a wide bus cannot hide another path.
-    first, extra = [], []
-    for i, a in enumerate(blocks):
-        left = connections[i]
-        for j in range(i + 1, len(blocks)):
-            b, right = blocks[j], connections[j]
-            shared = (n for n in left if n in right and not _global_net(n))
-            for index, net in enumerate(islice(shared, 96)):
-                start, end = (b, a) if right[net] > left[net] else (a, b)
+    first, extra, seen = [], [], set()
+    endpoints = {}
+    for block, nets in zip(blocks, connections):
+        for net, score in nets.items():
+            if not _global_net(net):
+                endpoints.setdefault(net, []).append((block, score))
+    for net, peers in endpoints.items():
+        if len(peers) < 2:
+            continue
+        drivers = [b for b, score in peers if score > 0]
+        receivers = [b for b, score in peers if score <= 0]
+        if not drivers:
+            # Without a driver, only an unmarked endpoint can be the provisional source.
+            drivers = [b for b, score in peers if score == 0][:1]
+        for start in drivers:
+            for end in receivers:
+                if start is end:
+                    continue
+                pair = (start["id"], end["id"])
+                if pair in seen and len(first) + len(extra) >= 96:
+                    continue
                 role = _role(net)
                 kind = "sense" if role == "error" else _FLOW_ROLES[role][0] if role != "other" else start["group"]
                 label = net[:72] + ("（待核）" if layout else "")
-                (extra if index else first).append({"from": start["id"], "to": end["id"], "label": label, "kind": kind})
+                (extra if pair in seen else first).append({"from": start["id"], "to": end["id"], "label": label, "kind": kind})
+                seen.add(pair)
+                if len(first) == 96:
+                    return first
     return (first + extra)[:96]
 
 
@@ -1133,7 +1194,8 @@ def topology_from_drawing(drawing, binding=None, project_name=""):
                     continue
                 group = groups.setdefault(key, dict(name=name, role=role, count=0, instance=inst, nets={}))
             group["count"] += 1
-            group["nets"].update(nets)
+            for net, score in nets.items():
+                _record_endpoint(group["nets"], net, score)
             for alias in (inst, _identifier_text(device.get("id"))):
                 if alias:
                     aliases[alias] = group
@@ -1151,16 +1213,23 @@ def topology_from_drawing(drawing, binding=None, project_name=""):
                 region = _identifier_text(row.get("region"))
                 if region and (region in groups or len(groups) < 12):
                     group = groups.setdefault(region, dict(name=region, role=_role(region), count=0, nets={}))
-                    group["nets"][net] = 0
+                    _record_endpoint(group["nets"], net, 0)
                 continue
             for key, score in (("from", 2), ("to", -2), ("connections", 0), ("nodes", 0), ("nets", 0)):
                 endpoints = row.get(key, [])
                 for endpoint in endpoints if isinstance(endpoints, list) else [endpoints]:
+                    direction = score
                     if isinstance(endpoint, dict):
+                        if not direction:
+                            hint = _identifier_text(endpoint.get("direction") or endpoint.get("dir")).upper()
+                            if hint in ("IN", "INPUT", "I"):
+                                direction = -2
+                            elif hint in ("OUT", "OUTPUT", "O"):
+                                direction = 2
                         endpoint = endpoint.get("instance") or endpoint.get("device") or endpoint.get("name")
                     owner = re.split(r"[.:/]", _identifier_text(endpoint))[0]
                     if owner in aliases:
-                        aliases[owner]["nets"][net] = score
+                        _record_endpoint(aliases[owner]["nets"], net, direction)
 
     selected = [*groups.values(), *primitive.values()]
     if not pins and layout:
@@ -1227,9 +1296,9 @@ def topology_from_modules(scanned_modules, brief, binding=None, project_name="",
             continue
         previous, label = "", ""
         for part in chain:
-            head, *tail = re.split(r"-+", part.strip(), maxsplit=1)
+            head, *tail = re.split(r"--+|\s+-\s+", part.strip(), maxsplit=1)
             endpoint, *annotation = re.split(r"[:：\(（]", head, maxsplit=1) if previous else [head]
-            tokens = re.findall(r"[\w.$]+", endpoint)
+            tokens = re.findall(r"[\w.$]+(?:-[\w.$]+)*", endpoint)
             current = add(tokens[-1 if not previous else 0]) if tokens else ""
             if previous and current and previous != current:
                 label = label or (annotation[0].rstrip(")）") if annotation else "")
@@ -1243,7 +1312,7 @@ def topology_from_modules(scanned_modules, brief, binding=None, project_name="",
     for name in sorted(scanned, key=lambda n: _role(n) == "other"):
         add(name)
     prose = " ".join(prose)
-    for token in re.findall(r"[A-Za-z][A-Za-z0-9_.$]*", prose):
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9_.$]*(?:-[A-Za-z0-9_.$]+)*", prose):
         if _role(token) != "other" and token.upper() not in (*pins, "VREF", "VFB"):
             add(token)
     for role, (_, name, pattern) in _FLOW_ROLES.items():

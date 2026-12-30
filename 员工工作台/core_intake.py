@@ -6,7 +6,7 @@ No model, persistence or state transition. Relevance is lexical, never verificat
 import re
 import unicodedata
 
-__all__ = ["suggest", "validate_candidate", "analyze_knowledge"]
+__all__ = ["suggest", "validate_candidate", "analyze_knowledge", "incomplete_quantity"]
 
 _KINDS = {
     "note": "记录",
@@ -167,7 +167,7 @@ _MEGA = re.compile(
     rf"((?<![A-Za-z0-9_])M(?=(?i:{_SI_COMPOUND}(?![a-z0-9_])))"
     rf"|(?:(?<=[\d|(:\[【/=])|单位(?:\s*:)?)\s*M(?=(?i:{_SI_BASE}(?![a-z0-9_]))))"
 )
-_NUMBER = r"[−+-]?\d{1,20}(?:\.\d{1,20})?(?:[eE][−+-]?\d{1,6})?"
+_NUMBER = r"[−+-]?(?:\d{1,20}(?:\.\d{1,20})?|\.\d{1,20})(?:[eE][−+-]?\d{1,6})?"
 _POINT = re.compile(
     r"(?<![a-z0-9_])(VIN|VOUT|VDD|VCC|IOUT|ILOAD|FSW|TEMP|TJ|TA|输入电压|输出电压|供电电压|负载电流|负载|开关频率|温度|结温|环境温度|电感值|最小间距|线宽|功率|功耗|电阻值?|阻抗|建立时间)"
     rf"\s*(?:(?:[=:：]|为|取|设为|是)\s*)?({_NUMBER})\s*"
@@ -663,18 +663,28 @@ _QUALIFIERS = {
 }
 _QUALIFIER = "(?:" + "|".join(_QUALIFIERS) + ")"
 _COLUMN_QUALIFIER = re.compile(rf"^({_QUALIFIER})(?![a-z])")
-_METRIC_TARGET = (
+_METRIC_PREFIX = (
     rf"(?:\s*(?:上升|下降|峰值|稳态|目标值?|阈值|指标|必须|要求|电压|范围|值|:|({_QUALIFIER})\.?)){{0,3}}"
     r"(?:[ \t]*\|)?"  # Imported table rows keep the separator between parameter and quantity.
     r"\s*(<=|>=|<|>|≤|≥|=|不得超过|不超过|不高于|不低于|不小于|不大于|上限|下限|小于|大于)?"
     r"(?:\s*(?:设为|为|取|是|:|=))?\s*"
-    + _VALUE_OR_RANGE
+)
+_METRIC_TARGET = (
+    _METRIC_PREFIX + _VALUE_OR_RANGE
     + rf"(?:\s*(?:±|\+/-)\s*({_NUMBER})\s*({_UNIT}))?"
     rf"(?:[ \t]*({_QUALIFIER})\.?(?=\s*(?:$|[,;、。@|])))?"
 )
 _METRIC = re.compile(_METRIC_LABEL + _METRIC_TARGET)
-_MORE_TARGET = re.compile(rf"[ \t]*(?:[,;、/][ \t]*)?(?={_QUALIFIER})" + _METRIC_TARGET)
+_MORE_PREFIX = rf"[ \t]*(?:[,;、/][ \t]*)?(?={_QUALIFIER})"
+_MORE_TARGET = re.compile(_MORE_PREFIX + _METRIC_TARGET)
+_MORE_LABEL = re.compile(_MORE_PREFIX)
 _TARGET_CELL = re.compile(_METRIC_TARGET)
+_TARGET_PREFIX = re.compile(_METRIC_PREFIX)
+_QUANTITY_START = re.compile(r"[−+-]?(?:\d|\.\d)|±|\+/-")
+_UNFINISHED = re.compile(r"\s*(?:±|\+/-|[~～–—]|(?:-|至|到|to\b)(?=\s*(?:[+\-.\d@]|$)))")
+_SHARED_TOLERANCE = re.compile(
+    rf"(?<![a-z0-9_.])({_NUMBER})\s*(?:±|\+/-)\s*({_NUMBER})\s*({_UNIT})"
+)
 _TABLE_HEADER = re.compile(
     rf"(?:参数|电气参数|指标项?|项目|规格|名称|符号|parameter|symbol|item|metric)(?:名称|名)?(?:\s*[(\[]{_UNIT}[\])])?"
 )
@@ -693,6 +703,14 @@ _SPEC_PARENS = re.compile(rf"\(({_SPEC_SYMBOLS})\)")
 _SPEC_REPEAT = re.compile(rf"({_SPEC_SYMBOLS})\1+")
 _SPEC_VALUE = re.compile(_VALUE_OR_RANGE)
 _SPEC_UNIT_SUFFIX = re.compile(rf"(?:\({_UNIT}\)|\[{_UNIT}\])$")
+
+
+def _quantity_text(text):
+    # Expand 1.8±0.1V before extracting scalars so both numbers use the same SI scale.
+    text = _normal(text)
+    if "±" in text or "+/-" in text:
+        text = _SHARED_TOLERANCE.sub(r"\1\3±\2\3", text).replace("+/-", "±")
+    return text
 
 
 def _spec_signature(name, target):
@@ -771,7 +789,7 @@ def _series(entries):
     return set(enumerate(entries)) if len(entries) > 1 else set(entries)
 
 
-def _target_cells(cells, header=()):
+def _target_cells(cells, header=(), *, unresolved=None):
     """Pair only target cells with the first column. A condition is not a bare quantity."""
     targets = []
     qualifiers = {i: m[1] for i, label in enumerate(header[1:], 1) if (m := _COLUMN_QUALIFIER.match(label))}
@@ -797,6 +815,8 @@ def _target_cells(cells, header=()):
             match = _TARGET_CELL.fullmatch(cell + " " + (column or unit))
         if match:
             matches[i] = match
+        elif unresolved is not None and _quantity_declared(cell, 0):
+            unresolved.append(cell)
     if not matches and qualifiers:
         # Even an incomplete export can identify the column. Never infer a physical unit.
         return _series([("=", _scaled(cell, None), _QUALIFIERS[qualifiers[i]])
@@ -808,7 +828,7 @@ def _target_cells(cells, header=()):
     return _series([_entry(*match.groups(), column=qualifiers.get(i)) for i, match in matches.items()])
 
 
-def _table_metrics(text, values):
+def _table_metrics(text, values, *, unresolved=None):
     header = ()
     prose = []
     rows = []
@@ -816,7 +836,7 @@ def _table_metrics(text, values):
     def flush(labels):
         for line, cells in rows:
             key = _metric_key(cells[0])
-            if key and (entries := _target_cells(cells, labels)):
+            if key and (entries := _target_cells(cells, labels, unresolved=unresolved)):
                 values.setdefault(key, set()).update(entries)
             else:
                 prose.append(line)
@@ -863,7 +883,58 @@ def _metrics(text):
 def _standalone_metrics(body):
     # Engineers may append an independent threshold on its own line. Never
     # compare numbers inside labelled test conditions or review hints here.
-    return _metrics("\n".join(line for line in _normal(body).splitlines() if _METRIC.fullmatch(line.strip())))
+    return _metrics("\n".join(line for line in _quantity_text(body).splitlines() if _METRIC.fullmatch(line.strip())))
+
+
+def _quantity_declared(text, start):
+    prefix = _TARGET_PREFIX.match(text, start)
+    return bool(prefix[2] or "=" in prefix[0] or _QUANTITY_START.match(text, prefix.end()))
+
+
+def _incomplete_prose(text, *, heading=False):
+    text = _compact(text)
+    for label in _METRIC_NAME.finditer(text):
+        start = label.end()
+        if match := _TARGET_CELL.match(text, start):
+            while more := _MORE_TARGET.match(text, match.end()):
+                match = more
+            if _UNFINISHED.match(text, match.end()):
+                return True
+            more = _MORE_LABEL.match(text, match.end())
+            if more and _quantity_declared(text, more.end()):
+                return True
+            continue
+        # A numbered rail in a heading is an identifier, not an incomplete specification.
+        if heading and label[0] == "vout" and re.match(r"\s+\d+(?![\d.])", text[start:]):
+            continue
+        if _quantity_declared(text, start):
+            return True
+    return False
+
+
+def incomplete_quantity(body, title=""):
+    """Treat a claimed but unreadable value as unresolved, even next to a valid condition."""
+    raw, heading = _quantity_text(body), _quantity_text(title)
+    if match := _SPEC_FIELDS.search(raw):
+        name, target = map(_compact, match.groups())
+        if _metric_key(name) or _metric_key(heading):
+            # Do not borrow a unit from VIN in e.g. "10 @ VIN=5 V".
+            target = target.partition("@")[0].strip()
+            cells = re.split(r"[,;、|]|/(?=\s*(?:\d|" + _QUALIFIER + r"))", target)
+            if not _target_cells([name, *map(str.strip, cells)]):
+                return _incomplete_prose(name + " " + target) or not _SPEC_VALUE.search(target)
+        return False
+    if "|" in raw:
+        # Header units and separate unit columns must be resolved before checking prose.
+        unresolved = []
+        raw = _table_metrics(raw, {}, unresolved=unresolved)
+        if unresolved:
+            return True
+    if _incomplete_prose(raw) or _incomplete_prose(heading, heading=True):
+        return True
+    if _METRIC_NAME.fullmatch(heading) and _QUANTITY_START.match(raw.strip()):
+        return _incomplete_prose(heading + " " + raw)
+    return False
 
 
 _CLAUSES = re.compile(r"[。!;\r\n,]|并(?=记录|保留|注明|标注|登记|通知)")
@@ -944,9 +1015,9 @@ def _distinct_scope(scope, old_scope, old_text, *, rails=None, old_title=""):
 
 
 def _profile(body, title, scope=""):
-    raw = _normal(body)
+    raw = _quantity_text(body)
     body = _compact(raw)
-    title = _compact(_normal(title))
+    title = _compact(_quantity_text(title))
     text = _SPEC_LABELS.sub(" ", title + "\n" + body)
     metrics = _metrics(title)
     spec_target = None
@@ -962,6 +1033,7 @@ def _profile(body, title, scope=""):
             # The title can repeat the test setup. Prefer the actual target, using
             # its canonical symbol for parenthesized aliases such as 静态电流 (IQ).
             key = _metric_key(name) or _metric_key(spec_target[0]) or _metric_key(title)
+            target = target.partition("@")[0].strip()
             cells = re.split(r"[,;、|]|/(?=\s*(?:\d|" + _QUALIFIER + r"))", target)
             entries = _target_cells([name, *map(str.strip, cells)])
             if key and not entries:
@@ -1056,7 +1128,27 @@ def _combine_checked(original, addition, limit=_MAX_TEXT) -> tuple[str, bool]:
     return "\n".join(parts), False
 
 
-def analyze_knowledge(candidate, cards):
+def _active_profile(card, profile_cache):
+    # Scope this cache to one batch. A collaboration reconciliation can replace
+    # a head without changing its revision, so the text is part of its identity.
+    body = _read(card, "body", _MAX_TEXT)
+    if not body:
+        return None
+    title = _read(card, "title", 160)
+    scope = _read(card, "scope", 2000)
+    key = card["id"], card.get("rev", 1), title, body, scope
+    if profile_cache is not None and key in profile_cache:
+        return profile_cache[key]
+    profile = _profile(body, title, scope)
+    profile["scope"] = _compact(_normal(scope))
+    profile["text"] = _normal(title + "\n" + body)
+    profile["extra"] = _standalone_metrics(body) if profile["spec_item"] else {}
+    if profile_cache is not None:
+        profile_cache[key] = profile
+    return profile
+
+
+def analyze_knowledge(candidate, cards, profile_cache=None):
     """Audit a candidate against current knowledge in its own library."""
     data = validate_candidate(candidate)
     target_lib = data.get("library", "project")
@@ -1084,20 +1176,19 @@ def analyze_knowledge(candidate, cards):
         library, reason = "personal", "尚未形成明确的项目结论，建议先作为本人备忘。"
     tags = list(dict.fromkeys(data.get("tags", []) + fields["tags"] + [k.upper() for k in new["metrics"]]))
     conflicts, questions = [], []
+    if incomplete_quantity(body, data.get("title", "")):
+        questions.append("请补全指标的明确数值、单位、范围或容差，并核对测试工况。")
     best, top = 0, None
     for _, _, card in heads.values():
         if (not card or card.get("state") != "active" or card.get("stale")
                 or card.get("library", "project") != target_lib or card["id"] == data.get("targetId")):
             continue
-        old_body = _read(card, "body", _MAX_TEXT)
-        if not old_body or not _read(card, "code", 16):
+        if not _read(card, "code", 16):
             continue
-        old_title = _read(card, "title", 160)
-        old_scope = _compact(_normal(_read(card, "scope", 2000)))
-        if _distinct_scope(scope, old_scope, _normal(old_title + "\n" + old_body),
-                           rails=new["rails"], old_title=old_title):
+        old = _active_profile(card, profile_cache)
+        if not old or _distinct_scope(scope, old["scope"], old["text"],
+                                     rails=new["rails"], old_title=old["title"]):
             continue
-        old = _profile(old_body, old_title)
         structured = bool(new["spec_item"] and old["spec_item"])
         if structured and new["spec_item"] != old["spec_item"]:
             continue
@@ -1105,7 +1196,7 @@ def analyze_knowledge(candidate, cards):
         if any((subject, not sign) in old["directives"] for subject, sign in new["directives"]):
             issues.append("同一事项的允许与禁止要求相反")
         if structured:
-            old_extra = _standalone_metrics(old_body) if extra else {}
+            old_extra = old["extra"]
             if (new["metrics"] != old["metrics"] or new["spec_target"] != old["spec_target"]
                     or any(extra[key] != old_extra[key] for key in extra.keys() & old_extra.keys())):
                 display_item = new["spec_item"].upper()

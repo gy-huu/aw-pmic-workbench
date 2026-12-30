@@ -18,6 +18,7 @@ from core_store import (
     architecture_markdown,
     validate_revalidation,
 )
+import core_basis
 import core_sysread
 from design_gate import DOMAINS
 
@@ -456,8 +457,11 @@ def _cards(view, raw_history, project, version, budget):
                 item.update(title="", body=None, scope="", tags=[], source="", sourceOmitted=True)
             else:
                 _need(type(c["tags"]) is list and len(c["tags"]) <= 24, "标签无效。")
-                source = _string(c["source"], 2000)
-                omitted = _private(source)
+                # Older draft copies could overflow the editor limit. Keep their revision
+                # trace without exporting a partial source or exposing private suffixes.
+                source = c["source"]
+                _need(type(source) is str)
+                omitted = len(source) > 2000 or _private(_string(source, 2000))
                 item.update(
                     body=budget.text(c["body"], 32000, True, field=location + "正文"),
                     title=budget.text(c["title"], 160, True, field=location + "标题"),
@@ -700,6 +704,14 @@ def _architectures(raw, project, budget):
             jobVersion=_number(row["jobVersion"], zero=True),
             refs=budget.refs(row["refs"], project["id"], _MAX_CARDS),
         ))
+        if "drawingBasis" in row:
+            basis = row["drawingBasis"]
+            _need(type(basis) is dict and basis.keys() == {"id", "rev", "sha", "state"}
+                  and type(basis["rev"]) is int
+                  and all(type(basis[field]) is str for field in ("id", "sha", "state"))
+                  and core_basis.REFERENCE.fullmatch("{id}|{rev}|{sha}|{state}".format(**basis)),
+                  "架构图纸依据格式无效。")
+            result[-1]["drawingBasis"] = basis
     return result
 
 

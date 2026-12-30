@@ -333,22 +333,34 @@ def _require_public_geometry(data):
             _require_public_geometry(child)
 
 
+def _check_geometry_params(params):
+    _need(
+        type(params) is dict and all(
+            type(value) in (str, int) or (type(value) is float and math.isfinite(value))
+            for value in params.values()
+        ),
+        "实例参数须为字典，参数值只接受文字或有限数值。",
+    )
+
+
 def _geometry(data):
     """Bound plain JSON and preserve coordinates verbatim. Never resolve names as paths."""
     _need(data is None or type(data) is dict, "几何须为 JSON 对象或空值。")
     count = 0
     text_bytes = 0
 
-    def walk(value, depth=0):
+    def walk(value, depth=0, is_params=False):
         nonlocal count, text_bytes
         count += 1
         _need(depth <= 24 and count <= 600000, "几何嵌套过深或元素过多。")
+        if is_params:
+            _check_geometry_params(value)
         if type(value) is dict:
             for k, v in value.items():
                 _text(k, 256, "几何字段")
                 text_bytes += len(k.encode("utf-8"))
                 _need(text_bytes <= _LIMIT, "几何超过 8 MiB，请缩小范围。")
-                walk(v, depth + 1)
+                walk(v, depth + 1, not is_params and k == "params")
         elif type(value) is list:
             for child in value:
                 walk(child, depth + 1)
@@ -381,13 +393,27 @@ def _check_confirmation(proposal):
     return confirmation
 
 
-def _reset_inherited_checks(previous, data, geo_sha, confirmation):
-    if (confirmation.get("checksReverified") or confirmation.get("checksVerifiedFor") == geo_sha):
+def _reset_inherited_checks(previous, data, old_geo_sha, geo_sha, confirmation):
+    if confirmation.get("checksReverified"):
+        return
+    # A geometry-only proof says nothing about separately declared design edits.
+    declared_changed = (previous.get("parameters", []) != data.get("parameters", [])
+                        or previous["changes"] != data["changes"])
+    if not declared_changed and (geo_sha == old_geo_sha or confirmation.get("checksVerifiedFor") == geo_sha):
         return
     passed = {(c["name"], c["detail"]) for c in previous["checks"] if c["status"] == "passed"}
     for check in data["checks"]:
         if check["status"] == "passed" and (check["name"], check["detail"]) in passed:
             check["status"] = "unverified"
+
+
+def _check_base_revision(db, project, base, data, geo_sha, confirmation):
+    if base and any(c["status"] == "passed" for c in data["checks"]):
+        parent = db.execute(
+            f"SELECT {_COLUMNS} FROM accepted WHERE project=? AND sha=?", (project, base)
+        ).fetchone()
+        if parent:
+            _reset_inherited_checks(_render(parent, base, []), data, parent["geometry_sha"], geo_sha, confirmation)
 
 
 def _material(d):
@@ -1071,10 +1097,10 @@ class ReviewGate:
                 source = _revision_local_source(
                     db, project, old, proposal.get("geometry"), geo_sha, source, defaults, expected
                 )
-                if geo_sha != old["geometry_sha"]:
-                    _reset_inherited_checks(_render_sandbox(old), data, geo_sha, confirmation)
+                _reset_inherited_checks(_render_sandbox(old), data, old["geometry_sha"], geo_sha, confirmation)
                 rev, created = _rev(old["rev"] + 1), old["created"]
             else:
+                _check_base_revision(db, project, base, data, geo_sha, confirmation)
                 key, rev, created = "S-" + uuid.uuid4().hex, 1, now
             sha = _sandbox_seal(project, key, rev, data, geo_sha)
             db.execute(
@@ -1451,9 +1477,10 @@ class ReviewGate:
                     db, project, old, proposal.get("geometry"), geo_sha, source, defaults, expected
                 )
                 previous = _render(old, current, [])
-                if geo_sha != old["geometry_sha"]:
-                    _reset_inherited_checks(previous, data, geo_sha, confirmation)
+                _reset_inherited_checks(previous, data, old["geometry_sha"], geo_sha, confirmation)
                 _inherit(previous, data, proposal.get("replaceSourceHash"), now)
+            else:
+                _check_base_revision(db, project, current, data, geo_sha, confirmation)
             if data.get("sourceJob"):
                 data["sourceDigest"] = _source_digest(data)
             if member:

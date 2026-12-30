@@ -1594,6 +1594,7 @@
       </section>`;
     document.body.append(root);
     const fab = $('pmicAssistFab'), panel = $('pmicAssistPanel'), input = $('pmicAssistInput');
+    const defaultPrompt = input.placeholder;
     const picker = $('pmicAssistRefs'), scope = $('pmicAssistScope'), mode = $('pmicAssistMode'), preset = $('pmicAssistPreset');
     const chatScope = $('pmicAssistChatScope'), sendButton = $('pmicAssistSend'), confirmBar = $('pmicAssistConfirm');
     const find = (selector) => root.querySelector(selector);
@@ -1616,6 +1617,7 @@
     pin.setAttribute('aria-pressed', String(pinned));
 
     function showPicker(show) {
+      if (show && readOnlyTeam()) return;
       picker.hidden = !show;
       pick.setAttribute('aria-expanded', String(show));
       if (show) updateRefs(state());
@@ -1740,7 +1742,7 @@
         <span class="pa-meta">${scope.value === 'all' ? `<span class="pa-project">${h(r.projectName || r.projectId)}</span> ` : ''}
         ${!r.hasAsking && live(r) ? '<i class="pa-live"></i> ' : ''}${meta}</span>
         <strong>${h(r.milestoneTitle || r.task || '专项分析')}</strong>${brief ? `<span class="pa-brief">${h(brief)}</span>` : ''}
-        </button>${recent ? `<button type="button" class="pa-continue" data-pa="continue" data-row="${index}">继续局部优化</button>` : ''}</article>`;
+        </button>${recent && (r.projectId !== project() || !readOnlyTeam()) ? `<button type="button" class="pa-continue" data-pa="continue" data-row="${index}">继续局部优化</button>` : ''}</article>`;
     }
     function teamItems(room) {
       if (!room?.enabled || projectReadOnly()) return [];
@@ -1814,9 +1816,18 @@
         .replace(/请|帮我|看|查|询|显示|列出|一下|现在|当前|现行|本|项目|工程|作业|任务|有|哪些|是什么|如何|怎么样|了吗|吗|的|和|与|、|[，,。?？\s]/g, '');
     }
     const importIntent = /导入|归纳|识别|整理|提炼|吸收|入库|知识库|技能|skill/i;
+    const filesystemRoot = /^\/(?:ic|proj|projects|home|Users|mnt|data|opt|srv|workspace|share|eda)\//;
     function externalPath(message) {
-      // A drive prefix or absolute path must not match part of a URL, ratio or unit.
-      const start = message.search(/file:\/\/\/|(?<![\w./\\])(?:[a-z]:[\\/](?!\/)|~\/|\\\\|\/(?=[^/\s]+\/))/i);
+      // Net names also start with '/'. Ignore waveform operands even under a known root,
+      // but continue looking for a real path elsewhere in the same question.
+      const starts = /(?<![\w./\\])(?:file:\/\/\/|[a-z]:[\\/](?!\/)|~\/|\\\\(?=[^\\/\s]+\\[^\\/\s])|\/(?!\/))/gi;
+      let start = -1;
+      for (const { index } of message.matchAll(starts)) {
+        if (message[index] === '/' && (!filesystemRoot.test(message.slice(index)) ||
+            /\b[vi](?:t|f|dc|ac)?\s*\(\s*["']?\s*$/i.test(message.slice(0, index)))) continue;
+        start = index;
+        break;
+      }
       if (start < 0) return '';
       const tail = message.slice(start);
       const quote = { '"': '"', "'": "'", '“': '”', '‘': '’', '「': '」', '『': '』', '`': '`',
@@ -1853,8 +1864,17 @@
         <span class="pa-engine">${h(local ? '本机直查' : reply.engine || (reply.source === 'fallback' ? '本机备用回答' : '绑定模型'))}</span>
         <div class="pa-text">${formatted(reply.text)}</div>${refs ? `<div class="pa-refs">${refs}</div>` : ''}${actions}</article>`;
     }
+    const lastUser = (history) => history.findLast((m) => m.role === 'user');
+    const turnKey = (m) => JSON.stringify([m?.id, m?.at, m?.timestamp, m?.text]);
     function renderChat(history) {
       messages = history || [];
+      // A poll can receive the persisted pair before askAssistant resolves. The
+      // window stays at 24 entries, and consecutive questions may be identical.
+      if (pending?.pid === project()) {
+        const tail = lastUser(messages);
+        if (tail?.text === pending.message && (messages.length > pending.before || turnKey(tail) !== pending.lastTailKey))
+          pending = null;
+      }
       if (panel.hidden || chat.hidden) return;
       const waiting = pending?.pid === project();
       if (!messages.length && !localImports.length && !waiting) {
@@ -1879,8 +1899,7 @@
       let html = turns.length ? `<div class="pa-section"><strong>随身对话</strong>
         <button type="button" data-pa="clearAssistant" ${sending ? 'disabled' : ''}>清空对话</button></div>${turns.join('')}` : '';
       if (waiting) {
-        if (messages.length <= pending.before || !messages.slice(pending.before).some((m) => m.role === 'user' && m.text === pending.message))
-          html += bubble({ role: 'user', text: pending.message });
+        html += bubble({ role: 'user', text: pending.message });
         html += '<div role="status"><i class="pa-spinner"></i> 正在核对依据…</div>';
       }
       update(chat, html, true);
@@ -1898,6 +1917,7 @@
     }
     const personal = (c) => c.library === 'personal' || /^M\d{3,}$/.test(c.code || '');
     const checkSelection = '所选依据已更新，请核对新版并重新勾选后发送。';
+    const clearedSelection = '已清空本轮知识卡选择。重试时如需带入，请核对版次并重新勾选。';
     function resetRefs() {
       picked.clear();
       changedCards.clear();
@@ -1906,6 +1926,7 @@
       cancelDispatch();
       notice();
       showPicker(false);
+      update(picker, '');
       count(pick.querySelector('.pa-count'), 0);
     }
     function updateRefs(s) {
@@ -1968,16 +1989,25 @@
     };
     function updateModelPill(s = state()) {
       const model = find('[data-pa="openModelRouting"]');
+      const restricted = Boolean(readOnlyTeam());
+      if (restricted) {
+        mode.value = 'chat';
+        chatScope.checked = false;
+        if (confirmation || selectionChanged || picked.size || basis || !picker.hidden || picker.childElementCount) resetRefs();
+      }
+      if (mode.disabled !== restricted) {
+        mode.disabled = restricted;
+        input.placeholder = restricted ? '查当前项目进度、待办或现行规格…' : defaultPrompt;
+        for (const option of mode.options) {
+          if (option.value !== 'chat') option.disabled = option.hidden = restricted;
+        }
+      }
+      pick.hidden = model.disabled = restricted;
+      pick.disabled = sending || restricted;
       const advisor = mode.value === 'chat' && s.assistantModel;
-      const restricted = mode.value === 'chat' && readOnlyTeam();
       const local = restricted ? '仅本机直查' : mode.value === 'note' && '本机草稿 · 不调模型';
       preset.hidden = mode.value !== 'dispatch';
       chatScope.parentElement.hidden = chat.hidden || mode.value !== 'chat' || restricted;
-      if (restricted) {
-        chatScope.checked = false;
-        if (picked.size || basis || !picker.hidden) resetRefs();
-      }
-      pick.hidden = model.disabled = !!restricted;
       const [label, caption] = sendModes[mode.value];
       setText(find('.pa-caption'), restricted ? readOnlyTip : caption);
       if (panel.dataset.mode !== mode.value) {
@@ -2050,7 +2080,8 @@
       inReview = viewing;
       renderProgress(s);
       renderChat(s.assistantHistory);
-      updateRefs(s);
+      updateModelPill(s);
+      if (!readOnlyTeam()) updateRefs(s);
       const binding = find('.pa-context [data-pa="openCutIn"]');
       const env = s.projectCadence, path = [env?.lib, env?.cell].filter(Boolean).join('/');
       if (lastBinding !== path) {
@@ -2063,7 +2094,6 @@
       const team = find('[data-pa="goTeam"]');
       team.hidden = !s.collab?.enabled;
       if (!team.hidden) setText(team, `团队 · ${s.collab.members?.length || 0} 人`);
-      updateModelPill(s);
     }
 
     function specialist(text, selected) {
@@ -2148,6 +2178,7 @@
     }
     async function send(confirmed = false) {
       if (locked || sending || clearing) return;
+      if (readOnlyTeam()) updateModelPill();
       if (confirmed !== !!confirmation) return;
       const original = input.value, message = original.trim(), pid = project(), action = mode.value;
       const version = projectVersion, epoch = historyEpoch;
@@ -2193,7 +2224,7 @@
             throw Error('派单内容已更新，请核对后重新派发。');
           await api({ action: 'dispatch', spec: plan.spec, previewDigest: plan.previewDigest, requestId: uid() });
         } else {
-          pending = { pid, message, before: messages.length };
+          pending = { pid, message, before: messages.length, lastTailKey: turnKey(lastUser(messages)) };
           selectTab('chat');
           const res = await api({ action: 'askAssistant', projectId: pid, message, scope: chatScope.checked ? 'all' : 'current',
             includeCardIds, includeCardRevs, basis: drawing });
@@ -2201,7 +2232,7 @@
             pending = null;
             // The model may already have received this turn. Do not reuse its consent.
             resetRefs();
-            notice('工程绑定或项目上下文刚刚更新，请核对后重新发送' + (includeCardIds.length ? '。请重新勾选要带入的知识卡。' : ''));
+            notice('工程绑定或项目上下文刚刚更新，请核对后重新发送。' + (includeCardIds.length ? clearedSelection : ''));
             try { await ctx.refresh(pid, true, true); } catch { /* Keep the stale reply notice. */ }
             return;
           }
@@ -2219,25 +2250,26 @@
         if (action !== 'note') await ctx.refresh(pid, true, true);
         if (current(pid, version) && action === 'dispatch') toast('已派发局部专项分析任务，后台执行中');
       } catch (e) {
-        if (action === 'note' || !current(pid, version)) throw e;
+        if (!current(pid, version)) return;
         pending = null;
+        // Consume the whole turn before refresh. A conflict on M001 must not
+        // leave an unchanged M002 authorized for the next request.
+        resetRefs();
+        if (action === 'note' && !includeCardIds.length) throw e;
         try { await ctx.refresh(pid, true, true); } catch { /* Preserve the original request error. */ }
         if (!current(pid, version)) return;
-        updateRefs(state());
         if (includeCardIds.length) {
-          // A failed refresh must not silently carry the rejected revision forward.
-          if (!selectionChanged) {
+          if (!readOnlyTeam()) {
             for (const id of includeCardIds) changedCards.add(id);
-            picked.clear();
+            showPicker(true);
           }
-          selectionChanged = false;
-          showPicker(true);
-          notice(`${e.message} 请核对知识卡版次并重新勾选。`);
+          notice(`${e.message} ${clearedSelection}`);
         } else notice(e.message);
       } finally {
         if (current(pid, version)) {
           pending = null;
-          sending = pick.disabled = false;
+          sending = false;
+          pick.disabled = Boolean(readOnlyTeam());
           sendButton.disabled = !!confirmation;
           if (action === 'chat') chatScope.checked = false;
           renderChat(epoch === historyEpoch ? state().assistantHistory : messages);
@@ -2366,6 +2398,7 @@
         }).join('');
     }
     // Both secondary dialogs reuse #panel. Resume only the cut-in that opened this form.
+    const cutInDraftKey = (back) => back?.unsaved ? project() || '_global' : '';
     function parkCutIn(back, form) {
       const dialog = $('panel');
       function release() {
@@ -2377,7 +2410,7 @@
         release();
         if (!locked && !dialog.open && ctx.boundToProject(form)) openCutInModal(back);
       }
-      parkedCutInDraft = back?.unsaved ? project() || '_global' : '';
+      parkedCutInDraft = cutInDraftKey(back);
       if (back) dialog.addEventListener('close', restore);
       return release;
     }
@@ -2527,9 +2560,13 @@
       });
       if (importer) importer.onclick = async () => {
         const back = form.cutIn(), version = projectVersion;
+        // Polling can run after the original form closes but before the importer opens.
+        const key = cutInDraftKey(back);
+        parkedCutInDraft = key;
         close();
         try { await openExternalLibrary(); }
         catch (e) { tell(e.message); }
+        finally { if (parkedCutInDraft === key) parkedCutInDraft = ''; }
         if (!current(pid, version)) return;
         if ($('panel').open) parkCutIn(back, $('panelForm'));
         else openCutInModal(back);
@@ -2724,9 +2761,10 @@
       root.replaceChildren();
       root.remove();
     }
+    const hasParkedDraft = () => Boolean(parkedCutInDraft);
     function hasDraft() {
-      return !!parkedCutInDraft || !!input.value.trim() || [...drafts.values()].some((draft) => draft.text.trim());
+      return hasParkedDraft() || !!input.value.trim() || [...drafts.values()].some((draft) => draft.text.trim());
     }
-    return { sync, toggle, lock, dropProject, openCutInModal, openCadenceEnvModal, environmentCard, hasDraft };
+    return { sync, toggle, lock, dropProject, openCutInModal, openCadenceEnvModal, environmentCard, hasDraft, hasParkedDraft };
   };
 })();
