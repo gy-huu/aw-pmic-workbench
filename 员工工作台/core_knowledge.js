@@ -1577,6 +1577,7 @@
           <div class="pa-context">
             <button type="button" data-pa="pickRefs" aria-expanded="false" aria-controls="pmicAssistRefs">${icon('cards')} 选依据 <span class="pa-count" hidden></span></button>
             <button type="button" data-pa="openCutIn">${icon('folder')} <span>绑定工程库</span></button>
+            <button type="button" data-pa="goTeam" title="打开团队协同" hidden></button>
             <button type="button" data-pa="openModelRouting"></button>
           </div>
           <div class="pa-send">
@@ -1606,6 +1607,8 @@
     let navigating = false, parkedCutInDraft = '';
     let lastBinding = '';
     const drafts = new Map();
+    // Keep raw paths out of assistantHistory, project drafts and storage.
+    const localImports = [];
     // Consent lives only in the active composer, never in a parked project draft.
     const picked = new Map();
     const changedCards = new Set();
@@ -1739,17 +1742,44 @@
         <strong>${h(r.milestoneTitle || r.task || '专项分析')}</strong>${brief ? `<span class="pa-brief">${h(brief)}</span>` : ''}
         </button>${recent ? `<button type="button" class="pa-continue" data-pa="continue" data-row="${index}">继续局部优化</button>` : ''}</article>`;
     }
+    function teamItems(room) {
+      if (!room?.enabled || projectReadOnly()) return [];
+      const members = room.members || [], me = members.find((m) => m.memberId === room.memberId);
+      if (room.readOnly || !('me' in room ? room.me : me)) return [];
+      const mine = me?.domains || [];
+      // A reassigned domain follows its current holder. Only vacant domains fall back to the host.
+      const author = (domain) => mine.includes(domain) ||
+        (room.isHost && !members.some((m) => m.domains?.includes(domain)));
+      const items = [];
+      for (const d of room.demands || []) {
+        const incoming = d.state === 'open' && mine.includes(d.toDomain);
+        const followUp = ['delivered', 'clarify'].includes(d.state) && author(d.fromDomain);
+        if (incoming || followUp)
+          items.push(['demand', d.id, incoming ? '待我接单' : d.state === 'delivered' ? '待我回验' : '待我补充', d.title || d.code || '协同需求']);
+      }
+      for (const p of room.cardProposals || []) {
+        const detail = p.state === 'needs_detail' && (p.fromMemberId === room.memberId || author(p.fromDomain));
+        if (detail || (p.state === 'pending' && (room.isHost || mine.includes('architecture'))))
+          items.push(['proposal', p.id, detail ? '补充提案' : '审核提案', p.card?.title || p.targetCode || '项目知识提案']);
+      }
+      for (const t of room.takeovers || []) {
+        if (t.state === 'pending' && mine.includes(t.domain))
+          items.push(['takeover', t.id, '接手申请', `${t.fromName || '同事'} 申请接手${room.domains?.[t.domain] || t.domain}`]);
+      }
+      return items;
+    }
     function renderProgress(s) {
       const all = projectRuns(s);
       rows = scope.value === 'all' ? all : all.filter((r) => r.projectId === project());
+      const team = teamItems(s.collab);
       const decisions = rows.filter((r) => r.hasAsking), deliveries = rows.filter((r) => !r.hasAsking && unread(r));
-      const active = rows.filter((r) => live(r) && !r.hasAsking), outstanding = decisions.length + deliveries.length;
+      const active = rows.filter((r) => live(r) && !r.hasAsking), outstanding = team.length + decisions.length + deliveries.length;
       const n = rows.filter(unread).length, status = find('.pa-status');
       fab.dataset.running = all.some((r) => r.state === 'running') ? '1' : '0';
       status.dataset.running = active.length ? '1' : '0';
       setText(status, outstanding ? `${outstanding} 项待处理` : active.length ? `${active.length} 项进行中` : '空闲就绪');
-      count($('pmicAssistBadge'), n);
-      count(find('.pa-tabs .pa-count'), n);
+      count($('pmicAssistBadge'), n + team.length);
+      count(find('.pa-tabs .pa-count'), n + team.length);
       if (panel.hidden || progress.hidden) return;
       const recent = rows.filter((r) => !r.hasAsking && !live(r) && !unread(r)).slice(0, 6);
       let html = '';
@@ -1760,6 +1790,11 @@
           <span>${items.length}</span>${read}</div>${items.map((r) => runCard(r)).join('')}</section>`;
       }
       if (recent.length) html += `<details><summary>最近记录 · ${recent.length}</summary>${recent.map((r) => runCard(r, true)).join('')}</details>`;
+      if (team.length) html = `<section class="pa-group pa-team" data-tone="cyan">
+        <div class="pa-section"><strong>团队协同待办</strong><span>${team.length}</span></div>
+        ${team.map(([kind, id, label, title]) => `<button type="button" data-pa="teamItem" data-kind="${kind}" data-id="${h(id)}">
+          <span class="pa-project">${label}</span><strong class="pa-brief">${h(title)}</strong>${icon('open')}</button>`).join('')}
+        </section>` + html;
       update(progress, html || `<div class="pa-empty"><strong>暂无作业记录</strong><p>可以从已有电路或版图开始，随时在这里查看交付进度。</p>
         <button type="button" data-pa="openCutIn">${icon('folder')} 已有项目局部切入（直连 Cadence 库）</button></div>`);
       const recentList = progress.querySelector('details');
@@ -1770,6 +1805,33 @@
     }
 
     const statusPrompt = '查看当前进度与待拍板';
+    const readOnlyTeam = () => state().collab?.enabled && projectReadOnly();
+    const readOnlyTip = '当前为已退出的团队只读副本，支持本机进度直查；如需重新配对可先结项归档此副本';
+    // Only allow unambiguous local lookups. Mixed questions such as “分析当前进度” use the model.
+    function localLookup(message) {
+      const subject = /进度|进行中|跑完|待办|待拍板|新回复|状态|在跑什么|在做什么|正在跑|待回答|待回复|待确认|待处理|有哪些作业|完成了|规格|硬边界|硬约束|红线|指标|绑定|库路径|工程路径|cds\.lib/gi;
+      return subject.test(message) && !message.replace(subject, '')
+        .replace(/请|帮我|看|查|询|显示|列出|一下|现在|当前|现行|本|项目|工程|作业|任务|有|哪些|是什么|如何|怎么样|了吗|吗|的|和|与|、|[，,。?？\s]/g, '');
+    }
+    const importIntent = /导入|归纳|识别|整理|提炼|吸收|入库|知识库|技能|skill/i;
+    function externalPath(message) {
+      // A drive prefix or absolute path must not match part of a URL, ratio or unit.
+      const start = message.search(/file:\/\/\/|(?<![\w./\\])(?:[a-z]:[\\/](?!\/)|~\/|\\\\|\/(?=[^/\s]+\/))/i);
+      if (start < 0) return '';
+      const tail = message.slice(start);
+      const quote = { '"': '"', "'": "'", '“': '”', '‘': '’', '「': '」', '『': '』', '`': '`',
+        '（': '）', '(': ')', '[': ']', '【': '】', '《': '》' }[message[start - 1]];
+      const token = quote && tail.includes(quote) ? tail.slice(0, tail.indexOf(quote)).trim()
+        : tail.split(/[\s"'“”‘’`<>，。；、！？：,;!?「」『』【】]/, 1)[0]
+          .replace(/(?<![\\/])(?:里的资料|中的内容|的内容|并)?(?:导入|归纳|识别|整理|提炼|吸收|入库)[^./\\]*$/, '')
+          .replace(/\.+$/, '');
+      if (!/^file:\/\/\//i.test(token)) return token;
+      const path = token.slice('file://'.length).replace(/^\/(?=[a-z]:\/)/i, '');
+      try { return decodeURI(path); } catch { return path; }
+    }
+    function openImport(path) {
+      return (ctx.openExternalLibrary || window.__awOpenExternalLibrary)?.(path ? { initialPath: path, autoAi: true } : {});
+    }
     function formatted(text) {
       // Keep engineering notation, lists and paragraphs verbatim. Never interpret pasted markup.
       return h(text).replace(/```[^\n`]*\n([\s\S]*?)```|`([^`\n]+)`|\*\*([^*\n]+)\*\*/g,
@@ -1782,7 +1844,9 @@
       const local = reply.source === 'local';
       const refs = (reply.refs || []).map((ref, i) => ['card', 'run'].includes(ref.kind) ?
         `<button type="button" data-pa="reference" data-ref="${i}">${h([ref.code, ref.title].filter(Boolean).join(' · ') || ref.id)}</button>` : '').join('');
-      const actions = !local && reply.text && project() && !projectReadOnly()
+      const actions = local && reply.initialPath
+        ? `<div class="pa-refs"><button type="button" data-pa="openExternalLib" data-path="${h(reply.initialPath)}">📁 重新打开归纳面板</button></div>`
+        : !local && reply.text && project() && !projectReadOnly()
         ? `<div class="pa-actions"><button type="button" data-pa="saveReplyCard">＋ 存为待核经验卡</button>
            <button type="button" data-pa="promoteReplyTask">${icon('open')} 转正式专项任务</button></div>` : '';
       return `<article class="pa-message" data-role="assistant" data-message="${index}">
@@ -1793,17 +1857,27 @@
       messages = history || [];
       if (panel.hidden || chat.hidden) return;
       const waiting = pending?.pid === project();
-      if (!messages.length && !waiting) {
+      if (!messages.length && !localImports.length && !waiting) {
         const actions = project()
           ? `<button type="button" data-pa="prompt">${statusPrompt}</button>
-            ${state().architectures?.length ? '' : '<button type="button" data-pa="openSignalFlow">🔀 快速生成模块信号流图</button>'}`
+            ${readOnlyTeam() || state().architectures?.length ? '' : '<button type="button" data-pa="openSignalFlow">🔀 快速生成模块信号流图</button>'}`
           : '<button type="button" data-pa="openCutIn">⚡ 已有项目局部切入</button>';
         return update(chat, `<div class="pa-empty"><strong>想先核对哪项设计？</strong>
-          <p>可以查项目依据，也可以带上图纸和工况讨论局部优化。</p>
-          ${actions}<button type="button" data-pa="openExternalLib">📁 导入外部知识库 / Skill 库</button></div>`);
+          <p>${readOnlyTeam() ? '可在本机查询项目进度、待办与现行规格。' : '可以查项目依据，也可以带上图纸和工况讨论局部优化。'}</p>
+          ${actions}<button type="button" data-pa="openExternalLib">📁 外部资料 AI 归纳知识与 Skill</button></div>`);
       }
-      let html = messages.length ? `<div class="pa-section"><strong>随身对话</strong>
-        <button type="button" data-pa="clearAssistant" ${sending ? 'disabled' : ''}>清空对话</button></div>${messages.map(bubble).join('')}` : '';
+      const turns = messages.map(bubble);
+      // Anchor the view-only exchanges to the preceding saved turn across polls and replies.
+      for (let i = localImports.length - 1; i >= 0; i--) {
+        const { after, offset, message, initialPath } = localImports[i];
+        const position = after ? messages.findIndex((m) => m.id === after) + 1 : offset;
+        turns.splice(position, 0, bubble({ role: 'user', text: message }), bubble({
+          role: 'assistant', source: 'local', initialPath,
+          text: '已定位外部路径，正在打开「外部内容 AI 识别与归纳」面板。请先核对本地摘录，再点击「✨ 用 AI 自动识别并归纳」，生成待核知识卡与 Skill 技能。',
+        }, -1));
+      }
+      let html = turns.length ? `<div class="pa-section"><strong>随身对话</strong>
+        <button type="button" data-pa="clearAssistant" ${sending ? 'disabled' : ''}>清空对话</button></div>${turns.join('')}` : '';
       if (waiting) {
         if (messages.length <= pending.before || !messages.slice(pending.before).some((m) => m.role === 'user' && m.text === pending.message))
           html += bubble({ role: 'user', text: pending.message });
@@ -1895,15 +1969,21 @@
     function updateModelPill(s = state()) {
       const model = find('[data-pa="openModelRouting"]');
       const advisor = mode.value === 'chat' && s.assistantModel;
-      const local = mode.value === 'note' && '本机草稿 · 不调模型';
+      const restricted = mode.value === 'chat' && readOnlyTeam();
+      const local = restricted ? '仅本机直查' : mode.value === 'note' && '本机草稿 · 不调模型';
       preset.hidden = mode.value !== 'dispatch';
-      chatScope.parentElement.hidden = chat.hidden || mode.value !== 'chat';
+      chatScope.parentElement.hidden = chat.hidden || mode.value !== 'chat' || restricted;
+      if (restricted) {
+        chatScope.checked = false;
+        if (picked.size || basis || !picker.hidden) resetRefs();
+      }
+      pick.hidden = model.disabled = !!restricted;
+      const [label, caption] = sendModes[mode.value];
+      setText(find('.pa-caption'), restricted ? readOnlyTip : caption);
       if (panel.dataset.mode !== mode.value) {
         panel.dataset.mode = mode.value;
-        const [label, caption] = sendModes[mode.value];
         sendButton.setAttribute('aria-label', label);
         sendButton.innerHTML = `${icon(mode.value)} ${label}`;
-        setText(find('.pa-caption'), caption);
       }
       model.title = local || (advisor ? '顾问对话路由：' + advisor : s.model || '设置模型路由');
       setText(model, local || advisor || s.model || '配置模型');
@@ -1923,6 +2003,7 @@
       drafts.delete(pid);
       if (parkedCutInDraft === pid) parkedCutInDraft = '';
       if (currentProject !== pid) return;
+      localImports.length = 0;
       projectVersion++;
       input.value = '';
       mode.value = 'chat';
@@ -1935,6 +2016,7 @@
       if (locked) return;
       if (!pinned && !navigating && (page !== currentPage || viewing !== inReview || projectId !== currentProject)) toggle(false);
       if (currentProject !== projectId) {
+        localImports.length = 0;
         lastBinding = '';
         bindingChange.hidden = true;
         drafts.set(currentProject || '_global', { text: input.value, mode: mode.value, preset: preset.value });
@@ -1978,6 +2060,9 @@
       }
       setText(binding.querySelector('span'), path || '绑定工程库');
       binding.title = path || '绑定 Cadence 工程库';
+      const team = find('[data-pa="goTeam"]');
+      team.hidden = !s.collab?.enabled;
+      if (!team.hidden) setText(team, `团队 · ${s.collab.members?.length || 0} 人`);
       updateModelPill(s);
     }
 
@@ -2067,6 +2152,20 @@
       const original = input.value, message = original.trim(), pid = project(), action = mode.value;
       const version = projectVersion, epoch = historyEpoch;
       if (!message) return input.focus();
+      if (action === 'chat') {
+        const path = externalPath(message);
+        if (path) {
+          if (!importIntent.test(message)) return notice('消息包含本机路径。请移除路径后提问，或注明「导入」打开本机预览。');
+          localImports.push({ after: messages.at(-1)?.id, offset: messages.length, message, initialPath: path });
+          if (localImports.length > 12) localImports.shift(); // Match the 24-turn local conversation window.
+          input.value = '';
+          chatScope.checked = false;
+          resetRefs();
+          selectTab('chat');
+          return openImport(path);
+        }
+        if (readOnlyTeam() && !localLookup(message)) return notice('只读副本无法咨询模型。可输入「查看当前进度与待拍板」。');
+      }
       if (action === 'dispatch' && !pid) return openCutInModal({ initialNote: original });
       if (action !== 'chat') writable();
       if (action !== 'note') updateRefs(state());
@@ -2177,7 +2276,10 @@
         case 'close': toggle(false); return fab.focus({ preventScroll: true });
         case 'openCutIn': return openCutInModal({ existingProject: !!project() });
         case 'openSignalFlow': return (ctx.openSignalFlowSynthesizer || window.__awOpenSignalFlow)?.();
-        case 'openExternalLib': return (ctx.openExternalLibrary || window.__awOpenExternalLibrary)?.();
+        case 'openExternalLib': return openImport(b.dataset.path);
+        case 'goTeam': return navigate(project(), () => ctx.nav?.('team'));
+        case 'teamItem': return navigate(project(), () =>
+          ctx.focusTeamItem?.({ kind: b.dataset.kind, id: b.dataset.id }) || ctx.nav?.('team'));
         case 'togglePin':
           pinned = !pinned;
           save('pin', pinned ? '1' : '0');
@@ -2203,6 +2305,7 @@
             await api({ action: 'clearAssistant', projectId: pid });
             if (current(pid, version)) {
               historyEpoch++;
+              localImports.length = 0;
               state().assistantHistory = [];
               renderChat([]);
               await ctx.refresh(pid, true, true);
@@ -2375,6 +2478,7 @@
             ${field('name', '项目名称', data.name, '留空则按 库名_单元名_专项 自动命名', 80)}</div>
         </section>
         ${openExternalLibrary ? '<div class="pa-row"><button type="button" class="secondary mini" id="paImportLibrary">📁 顺带导入外部知识库 / Skill 文件夹</button></div>' : ''}
+        <small>切入后可从顶栏邀请同事。已加入团队的项目可从芯助的「团队」入口查看协同待办。</small>
       </div>`;
       const form = modal('已有项目局部切入', body, '前往专项派工', submit, true);
       if (unsaved || environment || initialNote) form.dataset.unsaved = '1';
@@ -2609,6 +2713,7 @@
       input.value = '';
       pending = null;
       rows = messages = [];
+      localImports.length = 0;
       parkedCutInDraft = '';
       drafts.clear();
       picked.clear();

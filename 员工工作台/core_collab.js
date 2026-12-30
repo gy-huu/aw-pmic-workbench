@@ -43,7 +43,7 @@
   }
   function connection(r) {
     if (!r?.enabled) return '';
-    if (r.catchingUp) return '同步初始资料中';
+    if (r.catchingUp) return r.paused ? '初始同步已暂停' : '同步初始资料中';
     if (!seated(r)) return '本机只读';
     if (r.blocked || r.conflicts.length) return '同步冲突 · ' + (r.blocked + r.conflicts.length) + ' 项';
     if (r.paused) return '已暂停同步';
@@ -137,9 +137,17 @@
         ${latest ? comment(latest, d.comments.length - 1) : ''}
         <div class="tail">${commands(d)}</div></article>`;
     };
+    function keyringWarning() {
+      const error = room().keyringError;
+      if (!error) return '';
+      return '<div class="hint attn stack" role="alert"><strong>本机协同密钥库损坏，无法正常配对或同步。</strong>' +
+        (typeof error === 'string' ? '<div class="wrap">' + h(error) + '</div>' : '') +
+        '<div>清理会断开本机所有团队连接，成员副本转为只读。主机需释放旧席位，再与同事重新配对。</div>' +
+        '<div>' + btn('collabClearCorruptKeys', '清理损坏的协同密钥库', '', 'danger mini') + '</div></div>';
+    }
     function setupPage() {
       return heading('团队协同', '每个人使用自己的工作台和模型，只交接选定的现行依据和留版图纸。') +
-        note(verificationScope) +
+        keyringWarning() + note(verificationScope) +
         `<div class="team-start">
           <section class="panel stack strong"><div class="kicker">项目主机</div><h2>邀请同事加入当前项目</h2>
           <p>用当前项目名称和目标建房，选择一张内网网卡。建房后项目将一直保留团队属性，由本机负责到项目结束。</p>
@@ -147,7 +155,7 @@
           <section class="panel stack"><div class="kicker">团队成员</div><h2>加入同事的项目</h2>
           <p>向主机索取一次性配对码，认领空缺职责域或申请接手已有模块。加入后会自动同步团队交接记录。</p>
           <div>${btn('teamJoin', '输入配对码加入同事项目', '', 'secondary')}</div></section>
-        </div><section class="panel team-privacy"><h2>交接范围</h2><p>团队共享项目名称和目标、职责席位、交接的知识卡与已批准材料，以及协同需求和留言。沙盒稿仅在你选中并同步时随单发送示意副本。候选、模型设置、读取权限与执行过程保留在本机。</p></section>`;
+        </div><section class="panel team-privacy"><h2>交接范围</h2><p>团队共享项目名称和目标、职责席位、交接的知识卡与已批准材料，以及协同需求和留言。${pmic ? '主机或架构席位可主动同步项目架构与信号流图。' : ''}沙盒稿仅在你选中并同步时随单发送示意副本。候选、模型设置、读取权限与执行过程保留在本机。</p></section>`;
     }
     function roster(r) {
       const available = Object.keys(r.domains).filter((k) => !hasHolder(r, k));
@@ -169,10 +177,11 @@
       return `<section class="panel team-room"><div class="panel-head"><h2>房间与职责席位</h2>${tag('序号 ' + r.lastSeq)}</div>
         <div class="mono">${h(r.ip)}:${h(r.port)}</div>${members}
         <p class="subtext">空缺　${h(available.map((k) => r.domains[k]).join('、') || '无')}</p>
-        ${r.issue ? note(r.issue, true) : ''}${r.blocked ? note('主机未接受 ' + r.blocked + ' 项修改，已保留本机记录。请核对职责域和版本。', true) : ''}
+        ${r.issue && r.issue !== r.keyringError ? note(r.issue, true) : ''}${r.blocked ? note('主机未接受 ' + r.blocked + ' 项修改，已保留本机记录。请核对职责域和版本。', true) : ''}
         ${r.conflicts.length ? note('同名对象归属冲突。已保留本机材料并隔离相关交接，事件序号 ' + r.conflicts.join('、') + '。请协调负责人另取对象名。', true) : ''}
         <div class="hero-act">${r.isHost && r.online ? btn('teamInvite', '生成 10 分钟一次性配对码', '', 'secondary') : ''}
-        ${seated(r) || r.pending ? btn('teamSync', r.paused ? '恢复同步' : '立即同步', '', 'mini') : ''}
+        ${r.isHost ? btn('teamRebind', '更换监听网卡', '', 'ghost mini', 'title="🔄 更换监听网卡 / 端口"') : ''}
+        ${(seated(r) || r.catchingUp || r.pending) ? btn('teamSync', r.paused ? '恢复同步' : '立即同步', '', 'mini') : ''}
         ${r.paused || !seated(r) ? '' : btn('teamPause', '暂停连接', '', 'plain mini')}
         ${!r.isHost && seated(r) ? btn('teamLeave', '退出团队', '', 'danger mini') : ''}</div>
         ${!seated(r) && !r.catchingUp ? note('本机已无团队席位，交接资料仅供查阅。') : ''}</section>`;
@@ -297,6 +306,17 @@
         ${closed.length ? '<details><summary>处理记录 · ' + closed.length + '</summary>' + closed.map(tile).join('') + '</details>' : ''}
         </div></section>`;
     }
+    function sharedArchitecturePanel(r) {
+      const a = r.sharedArchitecture;
+      if (!pmic || !a) return '';
+      const counts = ['片内模块 ' + (a.topology?.blocks?.length || 0), '信号流 ' + (a.topology?.flows?.length || 0)];
+      if (a.openRisks?.length) counts.push('待核风险 ' + a.openRisks.length);
+      return `<section class="panel stack"><h2>团队共享架构与信号流图 · V${h(a.rev)}</h2>
+        ${clamp(a.title, 'team-architecture:title', 2, 'strong', 'wrap')}
+        <small class="muted">${h([a.authorName, smallDate(a.at)].filter(Boolean).join(' · '))}</small>
+        <div class="subtext">${h(counts.join(' · '))}</div>
+        <div>${btn('nav', '查看项目架构 →', 'arch', 'plain mini')}</div></section>`;
+    }
     function page() {
       const r = room();
       if (!r.enabled) return setupPage();
@@ -305,17 +325,20 @@
         (filter === 'sent' && d.fromMemberId === r.memberId) || (filter === 'closed' && d.state === 'verified'));
       const canAsk = canCoSync();
       const drawings = reviews().filter((i) => i.shared && i.isCurrent);
+      const propose = !domains(r).length ? '' : pmic
+        ? btn('teamProposalNew', '提报项目规格', 'specs', 'secondary') + btn('teamProposalNew', '提报模块经验', 'memory', 'secondary')
+        : btn('teamProposalNew', '提报项目知识', '', 'secondary');
       return heading('团队协同', '从图纸定位问题，交给对应负责人修改。新版交接后，由发起人回验。',
-        (domains(r).length ? btn('teamProposalNew', '提报项目知识', '', 'secondary') : '') +
+        propose +
         btn('teamCoSync', '定稿并联合同步给负责人', '', 'secondary', canAsk ? '' : 'disabled') +
         btn('teamNew', '＋ 新建协同需求', '', 'primary', canAsk ? '' : 'disabled')) +
-        `<div class="grid"><div class="stack">${proposalPanel(r)}${takeoverPanel(r)}<section class="panel"><div class="panel-head"><h2>协同需求</h2>
+        keyringWarning() + `<div class="grid"><div class="stack">${proposalPanel(r)}${takeoverPanel(r)}<section class="panel"><div class="panel-head"><h2>协同需求</h2>
         ${tag('待我处理 ' + mine.size, mine.size ? 'warn' : '')}</div>
         <div class="filters">${Object.entries(filters).map(([key, label]) => btn('teamFilter', label, key, filter === key ? 'sel' : '')).join('')}</div>
         <div class="cv-list">${list.map((d) => demandTile(d, mine.has(d))).join('') || empty('暂无匹配的需求', canAsk
           ? '可以新建需求，或在同事的交接图纸上点选对象。' : !domains(r).length
             ? '接手职责域后即可发起协同需求。等待期间可以在本机沙盒推演。' : '请邀请同事认领或接手职责域。')}</div></section></div>
-        <div class="stack">${roster(r)}${history(r)}<section class="panel"><div class="panel-head"><h2>当前交接图纸</h2>${btn('nav', '全部版本 →', 'review', 'plain mini')}</div>
+        <div class="stack">${roster(r)}${sharedArchitecturePanel(r)}${history(r)}<section class="panel"><div class="panel-head"><h2>当前交接图纸</h2>${btn('nav', '全部版本 →', 'review', 'plain mini')}</div>
         ${drawings.map((m) => '<div class="lineage"><small>' + h(owner(m)) + '</small><div>' + titleLink('reviewOpen', m.subject + ' · V' + m.major, m.id, 'team', false) + '</div></div>').join('') || empty('暂无团队留版')}
         </section><section class="panel"><h2>共享依据</h2>${state().cards.filter((c) => c.shared).map((c) =>
           '<div class="lineage">' + cardFlag(c) + '<div>' + titleLink('card', c.code + ' · ' + c.title, c.id, 'team', false) + '</div></div>').join('') || empty('暂无共享知识卡')}</section></div></div>`;
@@ -341,21 +364,39 @@
       toast(typeof message === 'function' ? message(result) : message);
       return result;
     }
-    async function host() {
+    async function host(rebind = false) {
+      if (rebind && !room().isHost) throw Error('只有项目主机可以更换监听网卡。');
       const current = ui.guardUI();
-      const { addresses } = await mutation({ action: 'collabAddresses' });
+      const { addresses = [], addressDetails } = await mutation({ action: 'collabAddresses' });
       if (!current()) return;
-      if (!addresses.length) throw Error('没有可用的内网 IPv4，请先连接公司内网。');
+      const adapters = addressDetails?.length
+        ? [...addressDetails].sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended))
+        : addresses.map((ip) => ({ ip }));
+      if (!adapters.length) throw Error('没有可用的内网 IPv4，请先连接公司内网。');
+      const options = adapters.map((item) => option(item.ip, item.label ? item.ip + ' · ' + item.label : item.ip)).join('');
+      const network = '<div class="cols">' + select('本机私有内网 IPv4', 'ip', options) +
+        field('协同端口（0 自动选择）', 'port', rebind ? room().port : '0', 5) + '</div>' +
+        note('同事无法连接时，请检查 Windows 防火墙是否已在专用或域网络放行 runtime\\pythonw.exe。');
+      const endpoint = (fd) => {
+        const port = fd.get('port').trim() || '0';
+        if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) throw Error('协同端口须为 0 至 65535 的整数。');
+        return { ip: fd.get('ip'), port: Number(port) };
+      };
+      if (rebind) {
+        return modal('🔄 更换监听网卡 / 端口',
+          note('当前地址 ' + room().ip + ':' + room().port + '。更换后保留原房间、成员与交接记录。新配对码使用新地址，已加入的同事仍连接旧地址，无法自动切换。') + network,
+          '确认更换', (fd, f) => submit({ action: 'collabRebind', ...endpoint(fd) },
+            (result) => '已更换监听地址 · ' + result.ip + ':' + result.port, f));
+      }
       modal('建立团队项目 · 主机设置',
         note('项目将共享名称和目标。由本机负责到项目结束，主机不能退出。已有未分域的图纸归入你的主职责域。') +
-        '<div class="cols">' + select('本机私有内网 IPv4', 'ip', addresses.map((ip) => option(ip, ip)).join('')) +
-        field('协同端口（0 自动选择）', 'port', '0', 5) + '</div>' + field('我的姓名', 'name', '', 40, '如 李工', 0, true) +
+        network + field('我的姓名', 'name', '', 40, '如 李工', 0, true) +
         note('默认启用全功能工作台。留出空缺席位时，开房会自动共享符合条件的现行项目知识。本人知识保留在本机。认领全部职责域后，同事仍可申请接手模块。') +
         note(verificationScope) +
         seats(Object.keys(room().domains), true), '建立团队房间', async (fd, f) => {
           const domains = fd.getAll('domains');
           if (!domains.length) throw Error('请至少认领一个职责域。');
-          return submit({ action: 'collabHost', ip: fd.get('ip'), port: Number(fd.get('port')), name: fd.get('name'),
+          return submit({ action: 'collabHost', ...endpoint(fd), name: fd.get('name'),
             domains, ...(domains.length < 4 ? { autoShareCards: true } : {}) }, '房间已开启，可以邀请同事。', f);
         });
     }
@@ -533,24 +574,27 @@
         (!c.stale || (p.op === 'revise' && p.targetId && c.id === p.targetId)));
       return { targets, refs };
     }
+    const proposalCaption = (item) => item.code + (item.remoteCode && item.remoteCode !== item.code ? '（来源 ' + item.remoteCode + '）' : '') +
+      ' · R' + item.rev + ' · ' + item.title;
+    const proposalTargets = (p, cards, isSpec, required = false) =>
+      (required ? '' : option('', isSpec ? '新建独立项目规格' : '新建独立项目知识', p.targetId)) +
+      cards.targets.map((item) => option(item.id, proposalCaption(item), p.targetId)).join('');
+    const proposalKinds = (kinds, selected) => Object.entries(kinds)
+      .map(([kind, name]) => option(kind, name, selected)).join('');
     function proposalFields(p, cards, approve, kinds, isSpec) {
       const c = p.card || {}, refs = c.refs || [];
-      const caption = (item) => item.code + (item.remoteCode && item.remoteCode !== item.code ? '（来源 ' + item.remoteCode + '）' : '') +
-        ' · R' + item.rev + ' · ' + item.title;
-      const targets = cards.targets.map((item) => option(item.id, caption(item), p.targetId)).join('');
       const linked = cards.refs.map((item) => {
         const selected = refs.some((ref) => ref.id === item.id && ref.rev === item.rev);
         return `<label class="check"><input type="checkbox" name="ref" value="${h(item.id)}" ${selected ? 'checked' : ''}>
-          <span>${h(caption(item))}</span></label>`;
+          <span>${h(proposalCaption(item))}</span></label>`;
       }).join('');
       const outdated = refs.some((ref) => !cards.refs.some((item) => item.id === ref.id && item.rev === ref.rev));
       const required = Boolean(approve && p.targetId);
       return select('结合目标 · 选择共享卡将写入该卡的新修订', 'targetId',
-        (required ? '' : option('', isSpec ? '新建独立项目规格' : '新建独立项目知识', p.targetId)) + targets, required) +
+        proposalTargets(p, cards, isSpec, required), required) +
         '<div data-target-preview class="wrap" aria-live="polite"></div>' +
         '<button type="button" data-retry-target class="secondary mini" hidden>重试加载完整正文</button>' +
-        '<div class="cols">' + select(isSpec ? '条目类型' : '知识类型', 'kind', Object.entries(kinds)
-          .map(([kind, name]) => option(kind, name, c.kind || 'note')).join('')) +
+        '<div class="cols">' + select(isSpec ? '条目类型' : '知识类型', 'kind', proposalKinds(kinds, c.kind || (isSpec ? 'rule' : 'note'))) +
         field('标题', 'title', c.title, 160, '', 0, true) + '</div>' +
         field(approve ? '结合后的正文' : '正文', 'body', c.body, 32000, '保留适用工况、数值与单位', 5, true) +
         field('适用范围', 'scope', c.scope, 2000, '版本、工况与例外', 2) +
@@ -562,7 +606,7 @@
         '<label class="check"><input type="checkbox" name="pinned"' + (c.pinned ? ' checked' : '') +
           '><span>作为项目常驻依据</span></label>';
     }
-    function proposalDialog(id, decision = '') {
+    function proposalDialog(id, decision = '', partition = '') {
       const current = () => room().cardProposals?.find((item) => item.id === id);
       const p = id ? current() : {}, approve = decision === 'approve';
       const expectedLastEventId = p?.lastEventId;
@@ -576,10 +620,11 @@
       check();
       const retire = p.op === 'retire';
       const targetCard = pmic && p.targetId && state().cards.find((c) => c.id === p.targetId);
-      const isSpec = pmic && (retire || !p.card?.kind
-        ? Boolean(targetCard && isSpecBaselineCard(targetCard)) : isSpecBaselineCard(p.card));
+      const subject = retire || !p.card?.kind ? targetCard : p.card;
+      let isSpec = pmic && (id ? Boolean(subject && isSpecBaselineCard(subject)) : partition === 'specs');
+      const initialPartition = isSpec ? 'specs' : 'memory';
       const cards = proposalCards(p, isSpec);
-      const kinds = !pmic ? cardKinds : !isSpec ? knowledgeKinds :
+      const kinds = () => !pmic ? cardKinds : !isSpec ? knowledgeKinds :
         p.card?.kind === 'note' || cards.targets.some((c) => c.kind === 'note')
           ? { ...specEditorKinds, note: '规格备注' } : specEditorKinds;
       const editing = !retire && (!decision || approve);
@@ -595,7 +640,9 @@
           (p.reason ? ' · ' + p.reason : '')) + proposalAudit(p, false) :
           note('提案和留言将同步给项目成员。请勿填写本机路径或私人信息。')) +
         (changed && editing ? note('原目标卡已变化，请根据当前版本重新选择并核对。', true) : '') +
-        (editing ? proposalFields(p, cards, approve, kinds, isSpec) : '') +
+        (pmic && !id ? select('提报分区', 'partition', option('specs', '项目规格与硬边界', initialPartition) +
+          option('memory', '项目模块经验', initialPartition)) : '') +
+        (editing ? proposalFields(p, cards, approve, kinds(), isSpec) : '') +
         field(prompt[decision] || (id ? '补充说明' : '提报原因（可选）'), id ? 'note' : 'reason', '', 1000, '', 3, !!id && !approve),
         label, (fd, f) => {
           check();
@@ -619,6 +666,7 @@
             const card = { kind: fd.get('kind'), title: fd.get('title'), body: fd.get('body'),
               scope: fd.get('scope'), source: fd.get('source'), pinned: fd.has('pinned'), refs: refs.map((key) => version(key, 'refs')),
               tags: fd.get('tags').split(/[,，\n；;、]+/u).map((v) => v.trim()).filter(Boolean) };
+            if (!Object.hasOwn(kinds(), card.kind)) throw Error('请核对当前分区和条目类型。');
             if (isSpec) {
               const tags = [...new Set(card.tags)];
               if (tags.filter((t) => t !== '规格基线').length > 23)
@@ -686,6 +734,18 @@
           show('请核对原文并在下方填写完整新版。', latest.body, latest.scope ?? target.scope);
           ready(target.id);
         };
+        if (pmic && !id) {
+          const { partition, kind } = form.elements;
+          partition.onchange = () => {
+            isSpec = partition.value === 'specs';
+            // Keep the user's draft and the original reference revisions when switching partitions.
+            cards.targets = proposalCards(p, isSpec).targets;
+            selectTarget.innerHTML = proposalTargets(p, cards, isSpec);
+            kind.previousElementSibling.textContent = isSpec ? '条目类型' : '知识类型';
+            kind.innerHTML = proposalKinds(kinds(), isSpec ? 'rule' : 'note');
+            update();
+          };
+        }
         selectTarget.onchange = update;
         retry.onclick = update;
         update();
@@ -771,6 +831,7 @@
       if (!d || !owns(room(), d) || d.state !== 'accepted') throw Error('请先由目标职责域接单。');
       const task = defaultTask();
       task.demandId = d.id;
+      if (pmic) task.deliveryTarget = 'analysis';
       const worker = { circuit: 'design', layout: 'layout', architecture: 'architect', verification: 'rd_interface' };
       task.workers = [worker[d.toDomain]];
       const anchorText = d.anchors.map((a) => a.label).join('\n');
@@ -795,6 +856,7 @@
       const r = room(), demand = r.demands?.find((d) => d.id === key);
       switch (k) {
         case 'teamHost': return host();
+        case 'teamRebind': return host(true);
         case 'teamLeave': return leave(r);
         case 'teamJoin': return join();
         case 'teamInvite': return invite();
@@ -820,7 +882,7 @@
         case 'teamFilter': filter = key; return render();
         case 'teamTakeoverReq': return requestTakeover(key);
         case 'teamTakeoverDecide': return decideTakeover(key, b.dataset.decision);
-        case 'teamProposalNew': return proposalDialog();
+        case 'teamProposalNew': return proposalDialog('', '', key);
         case 'teamProposalSupplement': return proposalDialog(key);
         case 'teamProposalDecide': return proposalDialog(key, b.dataset.decision);
         case 'teamProposalFocus':
@@ -918,7 +980,7 @@
       return result;
     }
     return Object.freeze({ page, action, badge, connection, history, domains, owner, pending, pendingCount, incomingTakeovers, attention, cancelInvite,
-      canApproveKnowledge, isProposalUploader, pendingKnowledge,
+      canApproveKnowledge, isProposalUploader, pendingKnowledge, keyringWarning,
       cardFlag, writable, canCoSync, coSync, reviewActions, domainLabel: (k) => short[k], reset: () => { filter = 'all'; } });
   };
 })();

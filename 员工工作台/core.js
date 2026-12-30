@@ -116,13 +116,13 @@
   const projectWriteActions = new Set([
     'designArchModule', 'designArchSection', 'refreshArchFromSpecs', 'sandboxToProposal', 'distillJobCards', 'flowCompose',
     'newArchFlow', 'editArch', 'publishRunArch', 'distillArchCards', 'distillArchSection', 'distillArchBlock', 'releasePausedRun',
-    'newCard', 'newSpecCard', 'promoteCard', 'importDocCards', 'importPlanDocCards', 'previous', 'collect', 'archiveProject',
+    'newCard', 'newSpecCard', 'promoteCard', 'importDocCards', 'importPlanDocCards', 'previous', 'collect',
     'newSandbox', 'forkSandbox', 'editSandbox', 'delSandbox', 'jobSandbox', 'newReview', 'jobReview',
     'cleanupOrphans', 'answerChoice', 'operate', 'newFlow', 'distill', 'useCard', 'resume',
     'teamCoSync', 'teamPublish', 'teamCard', 'teamCommand', 'teamNew', 'teamAI', 'teamAdoptSketch',
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamTakeoverReq', 'teamTakeoverDecide',
     ...(pmic ? ['relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
-      'openSignalFlowModal', 'drawingToSignalFlow'] : []),
+      'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
   ]);
   const btn = (action, label, key = '', css = '', extra = '') =>
     projectWriteActions.has(action) && projectReadOnly() ? '' :
@@ -486,7 +486,7 @@
       'stage', 'wave', 'stageSandbox', 'saveSandbox',
       'convertKnowledgeCard', 'updateLocalSource', 'previewProjectArchive', 'archiveAndDeleteProject'].includes(data?.action) ||
       (pmic && ['batchAnalyzeKnowledge', 'askAssistant', 'scanCadenceProject', 'testCadenceEnv',
-        'inspectExternalLibrary', 'importExternalLibrary'].includes(data?.action)) ||
+        'inspectExternalLibrary', 'synthesizeExternalLibrary', 'importExternalLibrary'].includes(data?.action)) ||
       data?.spec?.systemRoots?.length ? 120000 : 30000;
     const response = await fetch(url, {
       method: data ? 'POST' : 'GET',
@@ -587,7 +587,7 @@
   function mutation(d, rid = uid()) {
     if (projectReadOnly() && d.library !== 'personal' && d.targetLibrary !== 'personal' &&
         !(['revise', 'retire'].includes(d.action) && cardLibrary(card(d.id)) === 'personal') &&
-        !['collabSync', 'collabPause'].includes(d.action)) throw Error(readOnlyHint);
+        !['collabSync', 'collabPause', 'archiveAndDeleteProject'].includes(d.action)) throw Error(readOnlyHint);
     return post({ projectId: project(), ...d, requestId: rid });
   }
   async function file(read, args = {}) {
@@ -1161,17 +1161,20 @@
       let reason = '';
       if (/(^|\/)(\.git|node_modules|__pycache__|\.venv)\//.test(path)) reason = '忽略开发目录';
       else if (!extensions.some((ext) => path.endsWith(ext))) reason = '不支持的格式';
-      else if (file.size > 2 * MiB) reason = '文件超过 2 MiB';
       if (reason) {
         skipped.push({ file: relativePath, reason });
         continue;
       }
       // Archive exports include Markdown copies of the same cards. Keep those
       // copies with the manifest so the parser can suppress duplicates.
-      const manifest = path.replace(/(^|\/)references\/[^/]+\.(md|txt|json)$/, '$1skill.md')
-        .replace(/(^|\/)(readme_知识存档总览|\d\d_[^/]+)\.md$/, '$1archive_manifest.json');
+      const manifest = path.replace(/(^|\/)(readme_知识存档总览|\d\d_[^/]+)\.md$/, '$1archive_manifest.json');
       const knowledge = path.replace(/(^|\/)(从这里继续|版本与复验|00_项目架构与典型应用拓扑)\.md$/, '$1knowledge.json');
-      const group = manifests.has(manifest) ? manifest : manifests.has(knowledge) ? knowledge : path;
+      let group = manifests.has(manifest) ? manifest : manifests.has(knowledge) ? knowledge : path;
+      // Match the server's outermost owning Skill, including nested reference paths.
+      for (const match of path.matchAll(/(^|\/)references(?=\/)/g)) {
+        const skill = path.slice(0, match.index) + match[1] + 'skill.md';
+        if (manifests.has(skill)) { group = skill; break; }
+      }
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push({ file, relativePath });
     }
@@ -1179,7 +1182,8 @@
     let total = 0, count = 0, size = 0;
     for (const group of groups.values()) {
       const bytes = group.reduce((sum, item) => sum + item.file.size, 0);
-      const reason = count + group.length > 120 ? '超过 120 个文件' : total + bytes > 24 * MiB ? '总计超过 24 MiB' :
+      const reason = group.some(({ file }) => file.size > 2 * MiB) ? '文件超过 2 MiB，已连同关联文件跳过' :
+        count + group.length > 120 ? '超过 120 个文件' : total + bytes > 24 * MiB ? '总计超过 24 MiB' :
         bytes > 8 * MiB ? '关联文件过大，请改用目录路径识别' : '';
       if (reason) {
         for (const item of group) skipped.push({ file: item.relativePath, reason });
@@ -1202,27 +1206,80 @@
     if (preferTarget === 'project_memory' || (preferTarget === 'memory' && libraryFilter === 'project')) return 'project_memory';
     return 'personal';
   }
-  function externalLibraryResults({ skills, cards, skipped }, preferTarget) {
+  function appendExternalInspection(found, data) {
+    found.skills.push(...data.skills);
+    found.cards.push(...data.cards);
+    found.skipped.push(...(data.skipped || []));
+    found.aiReady = !!data.aiReady;
+    found.aiRouteLabel = data.aiRouteLabel || '';
+    // Each inspection starts at DOC-01. Renumber across batches and respect the combined request limits.
+    let chars = found.sourceDocs.reduce((sum, doc) => sum + doc.chars, 0);
+    for (const { title, originFile, excerpt } of data.sourceDocs || []) {
+      const length = [...excerpt].length;
+      if (found.sourceDocs.length >= 24 || length > 4000 || chars + length > 48000) {
+        found.skipped.push({ file: originFile, reason: '此摘录未参与归纳，每份最多 4000 字，单次上限为 24 份、48000 字。可分批选择文件。' });
+        continue;
+      }
+      chars += length;
+      found.sourceDocs.push({ docId: 'DOC-' + String(found.sourceDocs.length + 1).padStart(2, '0'),
+        title, originFile, excerpt, chars: length });
+    }
+  }
+  function mergeExternalSynthesis(found, result) {
+    // Preserve native packages and structured cards on every pass, including a retry after fallback.
+    const skills = found.skills.filter((s) => !s.aiGenerated);
+    const slug = (name) => name.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+    const names = new Set(skills.map((s) => slug(s.name)));
+    for (const skill of result.skills) {
+      const key = slug(skill.name);
+      if (!key || names.has(key)) continue;
+      names.add(key);
+      skills.push(skill);
+    }
+    const cards = found.cards.filter((c) => !c.aiGenerated).concat(result.cards);
+    const { source, modelLabel, fallbackReason } = result;
+    return { ...found, skills, cards, synthesis: { source, modelLabel, fallbackReason } };
+  }
+  function externalLibraryResults({ skills, cards, skipped, sourceDocs, aiRouteLabel, synthesis }, preferTarget) {
     const target = externalLibraryTarget(preferTarget), canWrite = project() && !projectReadOnly();
+    const generated = skills.some((s) => s.aiGenerated);
+    const fallback = synthesis?.source === 'local_fallback';
+    const origin = (item, skill = false) => item.aiGenerated
+      ? tag((fallback ? '本机规则归纳' : '✨ AI 归纳') + (skill ? '技能' : ''), 'info') : tag('原生/本机提取');
+    const aiPanel = sourceDocs?.length ? `<section class="extlib-ai stack compact">
+      <div class="row"><h3>AI 智能识别与归纳</h3><b>${sourceDocs.length} 份工程文档摘录</b></div>
+      <small>${h(aiRouteLabel || '未配置模型 · 将使用本机规则智能归纳')}</small>
+      <p>点击下方按钮即同意仅将脱敏后的文档摘录发送至当前配置模型，自动识别操作流程归纳为 SKILL.md 技能、提取设计约束与经验归纳为待核知识卡。未配置模型时仅在本机处理。</p>
+      <details><summary>核对本次归纳的全部脱敏摘录</summary>
+        <div class="extlib-excerpts">${sourceDocs.map((d) =>
+          `<b>${h(d.docId)} · ${h(d.title)}</b><pre>${h(d.excerpt)}</pre>`).join('')}</div></details>
+      ${btn('runAiExternalSynthesize', '✨ 用 AI 自动识别并归纳（知识 + Skill）', '', 'primary')}
+      ${synthesis ? note(fallback ? '已用本机规则归纳。' + (synthesis.fallbackReason || '') :
+        '已完成 AI 归纳 · ' + (synthesis.modelLabel || aiRouteLabel || '当前模型'), fallback) : ''}
+    </section>` : '';
     const destinations = [
       ['personal', '本人跨项目知识库（本机所有项目通用 · 手动授权外发）'],
       ['project_memory', '当前项目 · 模块经验库（待核草稿）'],
       ['project_specs', '当前项目 · 目标与规格基线（待核草稿）'],
     ];
-    const list = (name, items, preview) => `<div class="extlib-list">${items.map((item, i) => `
+    const list = (name, items, preview) => `<div class="extlib-list">${items.map((item, i) => `<div class="extlib-item">
       <label class="check"><input type="checkbox" name="${name}" value="${i}" checked>
-        <span>${preview(item)}</span></label>`).join('')}</div>`;
-    return `<div role="status" class="hint">已自动识别：${skills.length} 项 AI 技能包 · ${cards.length} 条工程知识草稿</div>
+        <span>${preview(item)}</span></label>
+      ${name === 'skill' && item.aiGenerated ? `<details><summary>查看生成 SKILL.md 正文</summary><pre>${h(item.markdown)}</pre></details>` : ''}
+    </div>`).join('')}</div>`;
+    return `${aiPanel}<div role="status" class="hint">已自动识别：${skills.length} 项 AI 技能包 · ${cards.length} 条工程知识草稿</div>
       ${skipped.length ? `<details class="extlib-skipped"><summary>已跳过 ${skipped.length} 项</summary>
         <ul>${skipped.slice(0, 120).map((s) => `<li>${h(s.file)} · ${h(s.reason)}</li>`).join('')}</ul>
         ${skipped.length > 120 ? '仅列出前 120 项。' : ''}</details>` : ''}
       ${skills.length ? `<section class="stack compact">
         <div class="row"><h3>AI 技能包（SKILL.md）</h3>
-          <div class="checks">${check('allSkills', '全选技能', true)}${check('enableSkills', '导入后立即启用', true)}</div></div>
+          <div class="checks">${check('allSkills', '全选技能', true)}${check('enableSkills',
+            generated ? '导入后立即启用（建议先核对 AI 归纳技能正文）' : '导入后立即启用', !generated)}</div></div>
         <small class="muted">同名技能会更新全局版本。启用后，适用岗位可将技能正文和参考文件发给所选模型，请先核对来源及授权。</small>
         ${list('skill', skills, (s) => `<span class="cardline"><b>${h(s.name)}</b>
+          ${origin(s, true)}
           ${s.existingRev ? tag('更新已装 R' + s.existingRev, 'warn') : tag('新增技能', 'ok')}
-          ${s.synthesizedMeta ? tag('自动补齐头信息', 'info') : ''}
+          ${s.synthesizedMeta && !s.aiGenerated ? tag('自动补齐头信息', 'info') : ''}
           <small>${s.refFiles?.length || 0} 份参考文件 · ${h(s.relativeRoot)}</small></span>
           <span>${h(s.description)}</span>`)}
       </section>` : ''}
@@ -1232,28 +1289,32 @@
           ${destinations.map(([id, label]) => `<option value="${id}" ${id === target ? 'selected' : ''}
             ${!canWrite && id !== 'personal' ? 'disabled' : ''}>${label}</option>`).join('')}
         </select></label>
-        ${list('card', cards, (c) => `<span class="cardline">${tag(kinds[c.kind] || c.kind, 'info')}
+        ${list('card', cards, (c) => `<span class="cardline">${tag(kinds[c.kind] || c.kind, 'info')}${origin(c)}
           <b>${h(c.title)}</b><small>· ${h(c.originFile)}</small></span>
           <span class="extlib-preview">${h(c.body)}</span>`)}
       </section>` : ''}`;
   }
-  function openExternalLibraryModal({ preferTarget = '', targetLibrary = '' } = {}) {
+  function openExternalLibraryModal({ preferTarget = '', targetLibrary = '', initialPath = '', autoAi = false } = {}) {
     if (!pmic || ingestingOrCreating() || ($('panel').open && !discardPanel())) return;
     rememberTask();
     let preview;
     const form = modal('📁 导入外部知识库 / Skill 技能库', `
       <div class="skill-intro" id="extLibSources">
-        <label for="extLibFolderPicker" class="doc-upload-btn" tabindex="0">📁 选择本机文件夹（自动识别知识文档与 SKILL.md）</label>
+        <div class="buttonbar">
+          <label for="extLibFolderPicker" class="doc-upload-btn" tabindex="0">📁 选择本机文件夹</label>
+          <label for="extLibFilesPicker" class="doc-upload-btn" tabindex="0">📄 选择一个或多个文件</label>
+        </div>
         <input id="extLibFolderPicker" type="file" webkitdirectory directory multiple hidden>
-        <div class="extlib-path-row"><input type="text" name="folderPath" maxlength="520" aria-label="本机文件夹路径"
-          placeholder="或直接粘贴本机文件夹路径，如 D:/PMIC_Knowledge 或 D:/AI_Skills">
-          <button type="button" class="secondary" data-do="scanExternalFolderPath">识别该目录</button></div>
-        <small class="muted">仅在本机识别，勾选后再导入。支持 MD、TXT、JSON、CSV、XLSX、PDF、DOCX，单个文件 ≤ 2 MiB，最多 120 个文件、共 24 MiB。</small>
+        <input id="extLibFilesPicker" type="file" accept="${docTypes}" multiple hidden>
+        <div class="extlib-path-row"><input type="text" name="folderPath" maxlength="520" aria-label="本机文件夹或单文件路径"
+          placeholder="或直接粘贴本机文件夹 / 单文件路径，如 D:/PMIC_Docs 或 D:/SOP/buck_check.md">
+          <button type="button" class="secondary" data-do="scanExternalFolderPath">本机识别</button></div>
+        <small class="muted">先在本机扫描，勾选后再导入。含参考文件的技能包请选择文件夹。支持 MD、TXT、JSON、CSV、XLSX、PDF、DOCX，单个文件 ≤ 2 MiB，最多 120 个文件、共 24 MiB。</small>
       </div>
       <div class="stack" id="extLibResults"></div>
       <small id="extLibSelection" role="status"></small>`,
     '一键导入所选内容', async (fd, f) => {
-      if (!preview) throw Error('请先选择文件夹或识别目录。');
+      if (!preview || results.inert) throw Error('请先完成文件夹或文件识别。');
       const skills = fd.getAll('skill').map((i) => preview.skills[i]);
       const cards = fd.getAll('card').map((i) => preview.cards[i]);
       if (!skills.length && !cards.length) throw Error('请至少勾选一项。');
@@ -1274,7 +1335,7 @@
       if (preferTarget === 'skills' && !cards.length) openSkillLibrary(message);
       toast(message);
     }, true);
-    const picker = $('extLibFolderPicker'), path = form.elements.folderPath, sources = $('extLibSources');
+    const path = form.elements.folderPath, sources = $('extLibSources');
     const results = $('extLibResults'), submit = $('confirmAction'), selection = $('extLibSelection');
     function resetPreview() {
       preview = null;
@@ -1303,10 +1364,10 @@
       if (sources.inert || form.dataset.busy || !boundToProject(form)) return;
       resetPreview();
       const folderPath = path.value.trim();
-      if (!files && !folderPath) return tell('请填写本机文件夹路径。');
-      const current = guardUI(), found = { skills: [], cards: [], skipped: [] };
+      if (!files && !folderPath) return tell('请填写本机文件夹或单文件路径。');
+      const current = guardUI(), found = { skills: [], cards: [], skipped: [], sourceDocs: [], aiReady: false, aiRouteLabel: '' };
       sources.inert = true;
-      selection.textContent = '正在本机识别文件夹…';
+      selection.textContent = '正在本机识别文档与技能包…';
       try {
         const batches = files ? externalFileBatches(files, found.skipped) : [null];
         for (const batch of batches) {
@@ -1321,17 +1382,16 @@
           const data = await post({ action: 'inspectExternalLibrary', projectId: project() || '',
             ...(batch ? { entries } : { folderPath }) });
           if (!current()) return;
-          found.skills.push(...data.skills);
-          found.cards.push(...data.cards);
-          found.skipped.push(...data.skipped);
+          appendExternalInspection(found, data);
         }
         results.innerHTML = externalLibraryResults(found, targetLibrary || preferTarget);
         preview = found;
         syncSelection();
+        if (autoAi) results.querySelector('[data-do="runAiExternalSynthesize"]')?.focus();
       } catch (e) {
         if (current()) {
           selection.textContent = '';
-          tell(e.message || '文件夹识别失败，请检查文件后重试。');
+          tell(e.message || '本机识别失败，请检查文件后重试。');
         }
       } finally {
         sources.inert = false;
@@ -1339,13 +1399,42 @@
     }
     resetPreview();
     form.inspectFolder = inspectFolder;
-    picker.onchange = () => {
-      const files = [...picker.files];
-      picker.value = '';
-      if (!files.length) return;
-      path.value = '';
-      return inspectFolder(files);
+    form.runAiExternalSynthesize = async () => {
+      if (!preview?.sourceDocs.length || sources.inert || form.dataset.busy || !boundToProject(form)) return;
+      const current = guardUI(), found = preview;
+      const target = form.elements.targetLibrary?.value || targetLibrary || preferTarget;
+      const unchecked = new Set([...results.querySelectorAll('.extlib-item input:not(:checked)')]
+        .map((el) => found[el.name + 's'][el.value]));
+      const wasDisabled = form.elements.enableSkills?.checked === false;
+      sources.inert = results.inert = submit.disabled = true;
+      $('panelError').textContent = '';
+      selection.textContent = '正在归纳操作流程、设计约束与经验…';
+      try {
+        const result = await post({ action: 'synthesizeExternalLibrary', projectId: project() || '',
+          sourceDocs: found.sourceDocs, existingSkillNames: found.skills.filter((s) => !s.aiGenerated).map((s) => s.name),
+          confirmed: true });
+        if (!current() || preview !== found) return;
+        const merged = mergeExternalSynthesis(found, result);
+        results.innerHTML = externalLibraryResults(merged, target);
+        preview = merged;
+        for (const el of results.querySelectorAll('.extlib-item input')) {
+          if (unchecked.has(merged[el.name + 's'][el.value])) el.checked = false;
+        }
+        if (wasDisabled && form.elements.enableSkills) form.elements.enableSkills.checked = false;
+      } finally {
+        sources.inert = results.inert = false;
+        if (current()) syncSelection();
+      }
     };
+    for (const picker of [$('extLibFolderPicker'), $('extLibFilesPicker')]) {
+      picker.onchange = () => {
+        const files = [...picker.files];
+        picker.value = '';
+        if (!files.length) return;
+        path.value = '';
+        return inspectFolder(files);
+      };
+    }
     path.oninput = resetPreview;
     path.onkeydown = (event) => {
       if (event.key !== 'Enter' || event.isComposing) return;
@@ -1353,6 +1442,10 @@
       inspectFolder();
     };
     results.onchange = (event) => syncSelection(event.target);
+    if (initialPath) {
+      path.value = initialPath;
+      void inspectFolder();
+    }
     return form;
   }
   function coreRouteGroups(initialSnapshot) {
@@ -1546,7 +1639,7 @@
     const appearance = `<label class="theme-setting"><span><b>外观主题</b><small>仅在本机保存，选择后立即生效</small></span>
       <select name="theme" aria-label="外观主题">${Object.entries(themes)
         .map(([value, label]) => option(value, label, theme)).join('')}</select></label>` +
-      (pmic ? assistant.environmentCard() : '');
+      team.keyringWarning() + (pmic ? assistant.environmentCard() : '');
     const bindTheme = (form) => {
       form.elements.theme.onchange = (event) => {
         theme = event.target.value;
@@ -3099,6 +3192,7 @@
         ${btn('nav', '打开本机知识存档 · ' + state.archiveStats.archiveCount + ' 个已结项项目', 'archive', 'secondary')}</section>` : '';
     const shortcuts = pmic ? `<div class="buttonbar welcome-shortcuts">
       ${btn('openCutIn', '⚡ 已有项目局部切入（直连 Cadence 库 · 跳过立项架构）', 'new', 'secondary pa-cut-in')}
+      ${btn('openTeamJoin', '🤝 加入同事团队项目（输入配对码）', '', 'secondary')}
       ${btn('openExternalLibrary', '📁 导入已有知识库 / Skill 技能库', '', 'secondary')}</div>` : '';
     return `<div class="intro">${archiveEntry}<section class="welcome panel"><div class="kicker">AW　/　${pmic ? 'PMIC辅助工作台' : '研发核心工作区'}</div><h1>从一条设计判断开始</h1><p class="introline">随时记下你的想法。让技术与研发岗位沿着同一套依据工作，交付时看图、核参数、留意见。</p>${shortcuts}<form id="firstProject">${newProjectForm()}<button class="primary" type="submit">建立项目　→</button></form><p class="subtext">${creationNotice}</p></section>
  <section class="panel stack">${pmic ? `<div class="pmic-welcome-steps">
@@ -3868,23 +3962,25 @@
   function cockpitArchitecture() {
     const a = state.architectures?.[0];
     if (!a) return null;
-    // The projected map usually omits pins and application. Fetch these only on expansion.
+    // The projection omits Markdown and pins. Fetch the full version for comparison or expansion.
     const projected = Array.isArray(a.blocks) || Array.isArray(a.pins) || a.topology
       ? cleanArchTopology(a.topology || a) : null;
-    if (projected && (!cockpitSignalFlowOpen || a.topology || Array.isArray(a.pins)))
+    const compareShared = state.collab?.sharedArchitecture && !projectReadOnly() && !a.markdown;
+    if (projected && !compareShared && (!cockpitSignalFlowOpen || a.topology || Array.isArray(a.pins)))
       return { ...a, topology: projected };
     const key = project() + ':' + a.rev;
     if (cockpitArchCache?.key !== key) {
       const entry = cockpitArchCache = { key, loading: true };
       get('architecture', { rev: a.rev }).then(({ projectId, architecture }) => {
         if (projectId !== project() || architecture?.rev !== a.rev) throw Error(projectHint);
+        entry.markdown = architecture.markdown;
         entry.topology = cleanArchTopology(architecture.topology);
         entry.openRisks = (architecture.openRisks || []).slice(0, 4);
       }).catch(() => { entry.failed = true; }).finally(() => {
         entry.loading = false;
         const latest = state.architectures?.[0];
         if (!stopped && cockpitArchCache === entry && page === 'home' && $('moduleCoverageMap') &&
-            latest?.rev === a.rev && (!projected || cockpitSignalFlowOpen)) renderCockpit();
+            latest?.rev === a.rev && (!projected || cockpitSignalFlowOpen || compareShared)) renderCockpit();
       });
     }
     // Keep the coverage pills visible, but don't replace a diagram just as the
@@ -4080,7 +4176,7 @@
     const a = cockpitArchitecture();
     const modules = (a?.topology?.blocks || []).map(matchModuleProgress);
     const covered = modules.filter((m) => ['designed', 'verified', 'accepted'].includes(m.tier)).length;
-    $('moduleCoverageMap').innerHTML = moduleCoverageMap(a, modules, covered);
+    $('moduleCoverageMap').innerHTML = sharedArchBanner(a) + moduleCoverageMap(a, modules, covered);
     $('runMilestones').innerHTML = runMilestones();
     $('nextStepRelays').innerHTML = buildRelayCards(a, modules, covered);
   }
@@ -4255,11 +4351,12 @@
       const dest = proposalPage(pendingKnowledge().find((p) => p.id === id));
       if (pmic && dest === 'memory') libraryFilter = 'project';
       nav(dest);
-      if (page !== dest || viewing || drawer || !$('reviewPage').hidden || ingestingOrCreating()) return;
+      if (page !== dest || viewing || drawer || !$('reviewPage').hidden || ingestingOrCreating()) return false;
       const row = document.querySelector('[data-proposal="' + CSS.escape(id) + '"]');
       if (!row) return tell('提案状态已变化，请核对最新待办。');
       row.focus({ preventScroll: true });
-      return row.scrollIntoView({ block: 'center' });
+      row.scrollIntoView({ block: 'center' });
+      return true;
     }
     const current = () => pendingKnowledge().find((p) => p.id === id);
     const p = current(), decision = b.dataset.decision, supplement = k === 'teamProposalSupplement';
@@ -4481,10 +4578,26 @@
     }
     return r.steps.some((s) => ['work', 'research', 'architect', 'check'].includes(s.phase) && ready(s) && hasResult(s));
   }
+  function sharedArchBanner(local) {
+    const shared = state.collab?.sharedArchitecture;
+    if (!pmic || !shared || projectReadOnly() || local?.loading || local?.loadingDiagram) return '';
+    // Each workstation numbers its own versions. Compare the content, not the counters.
+    if (local && shared.title === local.title && shared.markdown === local.markdown &&
+        JSON.stringify(cleanArchTopology(shared.topology)) === JSON.stringify(cleanArchTopology(local.topology))) return '';
+    return `<aside class="shared-arch-banner stack compact">
+      <div class="row"><b>团队共享架构与信号流图 · V${h(shared.rev)} · ${h(shared.title)}</b>
+        ${btn('adoptSharedArch', '📥 采纳团队共享信号流图', shared.at, 'secondary')}</div>
+      <small>${h([shared.authorName, smallDate(shared.at)].filter(Boolean).join(' · '))}　采纳后另存为本地新版本，保留原稿，需复核。</small>
+      <details><summary>查看团队版正文与待核项</summary>
+        ${(shared.openRisks || []).map((risk) => note(risk, true)).join('')}
+        <pre>${h(shared.markdown)}</pre></details>
+    </aside>`;
+  }
   function emptyArch() {
     const paused = state.runs.filter((r) => r.summaryPaused && r.pausedCheckId);
     const recent = state.runs.filter(canPublishRunArch).slice(0, 5);
     return `<header><h1>项目架构</h1><p class="subtext">芯片内部功能模块与信号流框图</p></header>
+      ${sharedArchBanner(null)}
       <div class="arch-entry-grid">
       ${projectReadOnly() ? '' : `<section class="panel arch-start">
         <h2>⚡ 中途切入 · 从现有图纸/模块快速生成信号流图</h2>
@@ -4573,7 +4686,7 @@
       accept: '给出可复核的电路方案、参数推导和输入输出约束，提炼可复用的模块设计经验。' });
   }
   const archInspectorHint = '<small class="muted">点击模块查看信号与对应章节。元件参数及连接需对照原理图与仿真结果复核。</small>';
-  function archReport(a, versions, report, latestRev) {
+  function archReport(a, versions, report, latestRev, local = a) {
     const title = archStatuses[a.status] || '待复核架构', risks = a.openRisks || [];
     const hasTopology = a.topology?.blocks?.length || a.topology?.pins?.length || a.topology?.application;
     const archViewingRev = Number(a.rev);
@@ -4596,6 +4709,7 @@
           ${btn('openSignalFlowModal', '⚡ 从图纸/模块更新信号流图', '', 'secondary')}
           ${btn('distillArchCards', '✨ 选中段落 → 提炼小型知识卡', '', 'primary')}
           ${btn('editArch', '✎ 编辑架构稿', '', 'secondary')}
+          ${pmic && state.collab?.enabled && canEditGoal() ? btn('collabPublishArch', '🌐 同步信号流图给团队', String(a.rev), 'secondary') : ''}
           ${btn('newArchFlow', '＋ 新一轮系统架构规划', '', 'ghost')}
         </div>
       </div>
@@ -4603,6 +4717,7 @@
       ${archDraftCount ? `<div class="row hint">已提炼 ${h(archDraftCount)} 张小型知识卡
         ${btn('archDrafts', '查看知识库待核区 →', '', 'mini')}</div>` : ''}
     </header>
+    ${sharedArchBanner(local)}
     ${pmic ? archUpdateNotice(a) : ''}
     ${risks.length ? `<aside class="hint attn arch-risks"><b>待验证项与风险边界</b>
         <ul>${risks.map((risk) => '<li>' + h(risk) + '</li>').join('')}</ul></aside>` : ''}
@@ -4623,8 +4738,14 @@
       const a = data.architecture;
       if (data.projectId !== project() || (rev && String(a?.rev) !== rev)) throw Error(projectHint);
       const versions = data.versions?.length ? data.versions : state.architectures;
+      const latestRev = data.currentRev || versions?.[0]?.rev;
+      let local = a;
+      if (a && state.collab?.sharedArchitecture && !projectReadOnly() && latestRev && a.rev !== latestRev) {
+        local = (await get('architecture', { rev: latestRev })).architecture;
+        if (!current()) return;
+      }
       const report = a && renderArchMarkdown(a.cleanMarkdown || a.markdown);
-      root.innerHTML = a ? archReport(a, versions?.length ? versions : [a], report, data.currentRev || versions?.[0]?.rev) : emptyArch();
+      root.innerHTML = a ? archReport(a, versions?.length ? versions : [a], report, latestRev, local) : emptyArch();
       root.architecture = a;
       root.report = report;
       if (a) {
@@ -4802,7 +4923,8 @@
 
   function specsPage() {
     const actions = btn('goal', specGoalLabel(), '', 'secondary') +
-      btn('archiveProject', '项目管理与结项归档…', '', 'secondary') +
+      btn('archiveProject', projectReadOnly() ? '结项归档已退出的只读副本' : '项目管理与结项归档…', '', 'secondary') +
+      (canProposeKnowledge() ? btn('teamProposalNew', '＋ 提报项目规格', 'specs', 'secondary') : '') +
       btn('importDocCards', '📄 从规格书提炼硬边界与指标', '', 'secondary') + btn('newSpecCard', '＋ 新增规格或硬边界', '', 'primary');
     return heading('目标与规格',
       '管理当前芯片项目的长期目标、不可越过的硬边界规则、定量电气规格与立项待拍板项，作为后续电路设计与仿真验收的硬判据（不混入跨项目经验知识库）。', actions) +
@@ -4841,6 +4963,7 @@
     { pmicModule: 'memory', library: key.split(':')[1] };
   const pendingAudit = (c) => c && c.state !== 'retired' && (c.state === 'draft' || c.stale);
   const batchReadOnly = (library) => library !== 'personal' && projectReadOnly();
+  const canShareBatch = (library) => library === 'project' && state.collab?.enabled && canApproveKnowledge();
   const batchPinSignature = (c) => JSON.stringify((c.refs || []).map(({ id, rev }) => {
     const target = card(id);
     return [id, rev, target?.rev, target?.state, !!target?.stale];
@@ -4868,6 +4991,7 @@
     if (item && batchItemValid(c, item, key)) return item;
   }
   function pruneBatch(key, batch) {
+    if (!canShareBatch(batchScope(key).library)) batch.shareAdopted = false;
     for (const [id, item] of batch.byId) {
       const c = card(id);
       if (!batchItemValid(c, item, key)) {
@@ -4932,6 +5056,7 @@
     return summary + `<div class="hgroup batch-controls">
       ${btn('batchSelectAll', count === choices.length ? '取消全选' : '全选可采纳项', key, 'mini ghost', disabled)}
       <label><input type="checkbox" data-batch-apply-suggested="${key}" ${batch.applySuggested ? 'checked' : ''} ${disabled}>同步应用建议分类与补充标签</label>
+      ${canShareBatch(library) ? `<label><input type="checkbox" data-batch-share-adopted="${key}" ${batch.shareAdopted ? 'checked' : ''} ${disabled}>采纳后一并共享给团队成员</label>` : ''}
       <input type="text" data-batch-reason="${key}" aria-label="统一采纳理由" maxlength="1000" value="${h(batch.reason)}" placeholder="统一采纳理由" ${disabled}>
       ${btn('batchAdoptSelected', '✅ 一键采纳已选 ' + count + ' 条为现行', key, 'primary mini', count ? disabled : 'disabled')}
     </div>`;
@@ -5012,6 +5137,7 @@
         throw Error('批量验核结果不完整，请重新验核。');
       batch.engine = result.engine;
       batch.source = result.source;
+      batch.shareAdopted = false; // Sharing consent applies only to the reviewed selection.
       batch.byId = new Map(result.items.map((item) => [item.id, { ...item, ...atRequest.get(item.id) }]));
       pruneBatch(key, batch);
       batch.selected = new Set(batchChoices(batch));
@@ -5054,6 +5180,7 @@
         ...(applySuggested ? { suggestedKind: item.suggestedKind, suggestedTags: item.suggestedTags } : {}) };
     });
     const data = { action: 'batchAdoptCards', ...batchScope(key), items, reason: batch.reason.trim() || batchReason };
+    if (batch.shareAdopted && canShareBatch(data.library)) data.shareAdopted = true;
     // A lost receipt must be retried with the same requestId, unless the submitted payload changed.
     const signature = JSON.stringify(data);
     if (signature !== batch.signature) {
@@ -5065,12 +5192,14 @@
     try {
       const result = await mutation(data, batch.rid);
       if (batchAudits.get(key) !== batch) return;
+      batch.shareAdopted = false;
       for (const { id } of items) {
         batch.byId.delete(id);
         batch.selected.delete(id);
       }
       await refresh(project(), true);
-      if (batchAudits.get(key) === batch) toast('已批量采纳 ' + result.adoptedCount + ' 条为现行。');
+      if (batchAudits.get(key) === batch) toast('已批量采纳 ' + result.adoptedCount + ' 条为现行。' +
+        (data.shareAdopted && result.sharedCount != null ? `共享 ${result.sharedCount} 条，跳过 ${result.shareSkippedCount} 条。` : ''));
     } finally {
       batch.adopting = false;
       if (batchAudits.get(key) === batch && activeBatchPart() === key) renderBatchTools(key);
@@ -5127,7 +5256,7 @@
     const audit = currentBatchItem(c);
     const badges = batchBadge(c, audit) +
       ((c.pinned || (spec && c.kind === 'rule')) && c.state === 'active' ? tag(spec ? '常驻' : '固定', 'ok') : '') +
-      (!spec && c.shared ? tag('共享', 'info') : '') + statusCard(c);
+      (c.shared ? tag('共享', 'info') : '') + statusCard(c);
     const tags = spec ? c.tags.filter((t) => t !== '规格基线').slice(0, 4) : c.tags;
     return `<article class="tile spec-index-card${open ? ' is-open' : ''}${c.stale ? ' stale' : ''}"
         data-card="${h(c.id)}" data-kind="${h(c.kind)}" data-state="${h(c.state)}" data-library="${cardLibrary(c)}" style="order:${index}">
@@ -5142,7 +5271,7 @@
         <div class="tail">${h(smallDate(c.at))}${tags.map((v) => tag(v)).join('')}
           ${absorbButton(c)}${spec ? '' : promoteButton(c)}${btn('card', '详情与版本', c.id, 'mini ghost')}${lineageButton(c)}
           ${!spec && canDistillNote(c) ? btn('distill', '整理', c.id, 'mini ghost') : ''}
-          ${!spec && canProposeChange(c) ? btn('proposeCardEdit', '提议修订', c.id, 'mini secondary') : ''}
+          ${canProposeChange(c) ? btn('proposeCardEdit', '提议修订', c.id, 'mini secondary') : ''}
           ${writable ? btn('edit', c.stale ? '重验修订' : c.state === 'draft' ? '核对' : '修订', c.id, c.stale || c.state === 'draft' ? 'mini primary' : 'mini secondary') : ''}
           ${writable ? btn('retire', '撤回', c.id, 'mini ghost', 'data-rev="' + h(c.rev) + '"') : ''}
         </div>
@@ -8269,6 +8398,7 @@
     render();
     window.scrollTo(0, 0);
     if (pmic && page === 'flow') return $('flowReader')?.ready ?? true;
+    if (page === 'team') return true;
   }
   function startFlow(d = defaultTask(), { carryingReview = false } = {}) {
     if (projectReadOnly()) { tell(readOnlyHint); return false; }
@@ -8468,6 +8598,11 @@
     }
   }
   let activeRefresh;
+  function collabControls(room) {
+    return JSON.stringify([room?.enabled, room?.isHost, room?.memberId, team.domains(room),
+      room?.members?.map((m) => [m.memberId, m.domains]), room?.lastSeq, room?.paused, room?.online,
+      room?.catchingUp, room?.sharedArchitecture?.at, room?.keyringError]);
+  }
   async function refresh(pid = project(), force = false, preserveFocus = false) {
     if (stopped || sessionExpired) return;
     if (updating && (!force || $('shell').inert)) return;
@@ -8532,7 +8667,7 @@
       }
       if (!changed && !force && !(pendingRender && !isWriting())) return;
       const background = (pmic || inArchive()) && !force && was === id && !viewing && !drawer && !$('panel').open &&
-        (!pmic || wasReadOnly === projectReadOnly());
+        (!pmic || (wasReadOnly === projectReadOnly() && collabControls(prev.collab) === collabControls(state.collab)));
       if (pmic && was === id && page === 'flow' && !viewing && !drawer) {
         if (flowView === 'run' && selectedRunId && !run(selectedRunId)) {
           render();
@@ -8666,6 +8801,19 @@
       case 'routing':
       case 'modelRouting':
         return modelRouting();
+      case 'openTeamJoin':
+        nav('team');
+        if (page === 'team') return team.action('teamJoin');
+        return;
+      case 'collabClearCorruptKeys': {
+        if (!state.collab?.keyringError || !confirm('确认清理损坏的协同密钥库？本机所有团队连接将断开，成员副本会转为只读。主机需释放旧席位，之后需要重新配对。')) return;
+        const current = guardUI();
+        const result = await post({ action: 'collabClearCorruptKeys', confirmed: true, requestId: uid() });
+        if (!current()) return;
+        if (await refresh(project(), true, true) && !state.collab?.keyringError) b.closest('[role="alert"]')?.remove();
+        if (current()) toast(result.cleared ? '协同密钥库已清理，请重新配对。' : '协同密钥库无需清理。');
+        return;
+      }
       case 'openCutIn':
         if (pmic && !ingestingOrCreating() && (!$('panel').open || discardPanel()))
           return assistant.openCutInModal({ existingProject: key !== 'new' && !!project() });
@@ -8675,6 +8823,9 @@
         return;
       case 'scanExternalFolderPath':
         if (pmic) return b.form?.inspectFolder?.();
+        return;
+      case 'runAiExternalSynthesize':
+        if (pmic) return b.form?.runAiExternalSynthesize?.();
         return;
       case 'openSignalFlowModal':
       case 'drawingToSignalFlow':
@@ -8920,6 +9071,22 @@
         selectedArchRev = '';
         archDraftCount = 0;
         return initArch();
+      case 'collabPublishArch': {
+        const root = $('archPage'), a = root?.architecture;
+        if (!pmic || !state.collab?.enabled || !canEditGoal() || !a || String(a.rev) !== key ||
+            root.getAttribute('aria-busy') === 'true') return tell('请核对当前团队席位与架构版次。');
+        const current = guardUI(), pid = project();
+        await mutation({ action: 'collabPublishArch', rev: a.rev }, (b.dataset.rid ||= uid()));
+        if (current() && await refresh(pid, true)) toast('已提交架构与信号流图 V' + a.rev + ' 供团队同步。');
+        return;
+      }
+      case 'adoptSharedArch': {
+        const shared = state.collab?.sharedArchitecture;
+        if (!pmic || !shared || String(shared.at || '') !== key) return tell('团队架构已更新，请重新核对。');
+        // A baseRev would inherit unrelated job IDs and references from the local draft.
+        return saveArch({ action: 'saveArchitecture', title: shared.title, markdown: shared.markdown,
+          topology: shared.topology, reason: `采纳团队共享信号流图 V${shared.rev} · ${shared.authorName || '团队成员'} · 待复核` }, b);
+      }
       case 'zoomArch':
         if (!pmic) break;
         return zoomArch(b, key);
@@ -9201,6 +9368,7 @@
     if (!batch || batch.busy || batch.adopting) return;
     if (target.dataset.batchReason === key) batch.reason = target.value;
     else if (target.dataset.batchApplySuggested === key) batch.applySuggested = target.checked;
+    else if (target.dataset.batchShareAdopted === key) batch.shareAdopted = target.checked;
     else if (target.dataset.batchSelect) updateBatchSelection(key, target.dataset.batchSelect, target.checked);
   });
   document.addEventListener('click', async (ev) => {
@@ -9337,6 +9505,12 @@
     pmic, $, h, uid, toast, tell, modal, close, project, state: () => state, refresh, projectReadOnly, isWriting,
     openSignalFlowSynthesizer: (opts) => openSignalFlowModal(opts),
     openExternalLibrary: (opts) => openExternalLibraryModal(opts),
+    focusTeamItem: async ({ kind, id } = {}) => {
+      if (id && kind === 'proposal') return proposalAction('teamProposalFocus', id);
+      if (id && kind === 'takeover') return team.action('teamTakeoverFocus', id);
+      if (id && kind === 'demand') return team.action('teamFocus', id);
+      return nav('team');
+    },
     nav: async (key) => !!(await nav(key)), onOpenCard: (id, rev) => openCard(id, rev),
     openCard: async (id, rev) => !!(await openCard(id, rev)),
     reusableTags, smallDate, reviews: () => reviewData, referenceKey, sandboxKey, canSwitch, boundToProject,

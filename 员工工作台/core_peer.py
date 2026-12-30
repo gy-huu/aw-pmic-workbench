@@ -102,9 +102,80 @@ def _adapters():
     return addresses
 
 
-def local_addresses(*, allow_loopback=False):
+if os.name == "nt":
+    # Prefixes of IP_ADAPTER_UNICAST_ADDRESS and IP_ADAPTER_ADDRESSES.
+    class _Unicast(ctypes.Structure):
+        pass
+
+    class _Adapter(ctypes.Structure):
+        pass
+
+    _Unicast._fields_ = [
+        ("alignment", ctypes.c_uint64), ("next", ctypes.POINTER(_Unicast)),
+        ("address", ctypes.c_void_p), ("length", ctypes.c_int),
+    ]
+    _Adapter._fields_ = [
+        ("alignment", ctypes.c_uint64), ("next", ctypes.POINTER(_Adapter)),
+        ("name", ctypes.c_void_p), ("unicast", ctypes.POINTER(_Unicast)),
+        ("anycast", ctypes.c_void_p), ("multicast", ctypes.c_void_p),
+        ("dns", ctypes.c_void_p), ("suffix", ctypes.c_void_p),
+        ("description", ctypes.c_wchar_p), ("friendly", ctypes.c_wchar_p),
+    ]
+
+
+def _adapter_names():
+    """Windows IPv4 -> (friendly name, description). Only _adapters grants bind eligibility."""
+    if os.name != "nt":
+        return {}
+    query = ctypes.WinDLL("iphlpapi").GetAdaptersAddresses
+    query.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
+                      ctypes.POINTER(ctypes.c_uint32))
+    query.restype = ctypes.c_uint32
+    size = ctypes.c_uint32(15 * 1024)
+    for _ in range(2):
+        buf = ctypes.create_string_buffer(size.value)
+        result = query(socket.AF_INET, 0x0E, None, buf, ctypes.byref(size))  # skip anycast, multicast, DNS
+        if not result:
+            break
+        if result != 111 or not len(buf) < size.value <= 1024 * 1024:  # ERROR_BUFFER_OVERFLOW
+            return {}
+    else:
+        return {}
+    names = {}
+    adapter = ctypes.cast(buf, ctypes.POINTER(_Adapter))
+    while adapter:
+        row = adapter.contents
+        unicast = row.unicast
+        while unicast:
+            entry = unicast.contents
+            if entry.address and entry.length >= 16:
+                family, _, raw_ip = struct.unpack("=HH4s", ctypes.string_at(entry.address, 8))
+                if family == socket.AF_INET:
+                    names[socket.inet_ntoa(raw_ip)] = (row.friendly or "", row.description or "")
+            unicast = entry.next
+        adapter = row.next
+    return names
+
+
+def _preferred_lan(candidates):
+    if len(candidates) < 2:
+        return candidates[0] if candidates else None
+    # UDP connect asks the OS for a source address without sending any data.
+    for target in ("192.168.255.254", "10.255.255.254"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect((target, 9))
+                address = probe.getsockname()[0]
+                if address in candidates:
+                    return address
+        except OSError:
+            continue
+    return candidates[0]
+
+
+def local_address_details(*, allow_loopback=False):
     if allow_loopback is True:
-        return ["127.0.0.1"]
+        return [dict(ip="127.0.0.1", label="本机回环 · 仅本机可用", kind="loopback", recommended=False)]
     values = set()
     try:
         for address in _adapters():
@@ -114,7 +185,41 @@ def local_addresses(*, allow_loopback=False):
                 continue
     except OSError:
         pass
-    return sorted(values, key=ipaddress.IPv4Address)
+    if not values:
+        return []
+    try:
+        names = _adapter_names()
+    except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+        names = {}
+    kinds = {}
+    for ip in sorted(values, key=ipaddress.IPv4Address):
+        name = " ".join(names.get(ip, ()))
+        if ip.startswith("169.254."):
+            kinds[ip] = "link_local"
+        elif re.search(r"WSL|Hyper-V|vEthernet|VMware|VirtualBox|Docker|Loopback|Host[- ]Only|虚拟网卡", name, re.I):
+            kinds[ip] = "virtual"
+        else:
+            kinds[ip] = "lan"
+    # A host-only switch often owns .1. Do not demote the sole LAN or a known physical adapter.
+    if any(kind == "lan" and not ip.endswith(".1") for ip, kind in kinds.items()):
+        for ip, kind in kinds.items():
+            if kind == "lan" and ip.endswith(".1") and not any(names.get(ip, ())):
+                kinds[ip] = "virtual"
+    best = _preferred_lan([ip for ip, kind in kinds.items() if kind == "lan"])
+    labels = {"lan": "内网网卡", "virtual": "虚拟网卡 · 同事通常无法直连", "link_local": "链路本地 · 仅直连可用"}
+    details = []
+    for ip, kind in kinds.items():
+        label = "推荐内网网卡" if ip == best else labels[kind]
+        friendly = names.get(ip, ("", ""))[0]
+        if friendly:
+            label += " · " + friendly
+        details.append(dict(ip=ip, label=label, kind=kind, recommended=ip == best))
+    order = {"lan": 0, "virtual": 1, "link_local": 2}
+    return sorted(details, key=lambda item: (not item["recommended"], order[item["kind"]]))
+
+
+def local_addresses(*, allow_loopback=False):
+    return [detail["ip"] for detail in local_address_details(allow_loopback=allow_loopback)]
 
 
 def endpoint(ip, port, *, allow_loopback=False, bind=False):

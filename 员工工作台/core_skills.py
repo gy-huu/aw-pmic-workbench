@@ -99,6 +99,15 @@ def _document(fields, markdown=None):
     return dict(name=name, description=description, roles=roles, body=body, markdown=markdown)
 
 
+def _external_preview(doc, refs, installed, path, root, synthesized):
+    existing = installed.get(_slug(doc["name"]), {})
+    return dict(bundleId=core_jobs.fingerprint([path, doc["markdown"], refs]), relativeRoot=root,
+                name=doc["name"], description=doc["description"], roles=doc["roles"],
+                chars=len(doc["body"]), refFiles=list(refs), markdown=doc["markdown"],
+                references=refs, existingId=existing.get("id", ""), existingRev=existing.get("rev", 0),
+                synthesizedMeta=synthesized)
+
+
 def _parse(markdown, *, fallback_name=None):
     """The supported frontmatter subset is strings and one block/flow list of role names."""
     markdown = _text(markdown, MAX_MARKDOWN, "技能文档", required=True, keep=True)
@@ -370,6 +379,32 @@ class SkillLibrary:
               "技能含私有路径或敏感资料，请先脱敏。")
         return doc, refs, synthesized
 
+    def synthesize_bundle(self, spec, *, installed_by_slug=None, protector=None):
+        """Render only structured fields. Generated previews never install or enable a skill."""
+        import core_capture
+        import core_demand
+
+        _need(type(spec) is dict, "技能归纳字段无效。")
+        origin = _text(spec.get("originFile"), 1024, "技能来源", required=True)
+        parts = origin.split("/")
+        for part in parts:
+            _part(part)
+            _need(not part.startswith("."), "技能来源路径无效。")
+        self.protect(origin)
+        _need(not core_export._private_material(origin) and not _CREDENTIAL.search(normalized_for_scan(origin)),
+              "技能来源路径含敏感信息。")
+        doc = _document(spec)
+        for text in (doc["name"], doc["description"], doc["body"], *parts):
+            core_capture.check_spec_text(text, "归纳技能")
+            if protector is not None:
+                protector(text)
+            _need(core_demand.public_text(text) == text and not core_export._private_material(text)
+                  and not _CREDENTIAL.search(normalized_for_scan(text)), "技能含私有路径或敏感资料，请先脱敏。")
+        doc, refs, _ = self._external_bundle(doc["markdown"], {})
+        if installed_by_slug is None:
+            installed_by_slug = {_slug(s["name"]): s for s in self.summaries()}
+        return dict(_external_preview(doc, refs, installed_by_slug, origin, origin, True), aiGenerated=True)
+
     def inspect_skill_entries(self, raw_entries, *, root_name=""):
         """Reserve bundle paths before decoding so rejected bundles never become knowledge cards."""
         entries = list(raw_entries)
@@ -422,12 +457,7 @@ class SkillLibrary:
                 continue
             if omitted:
                 skipped.append(dict(file=path, reason=f"已略过 {omitted} 个超出数量或字数上限的参考文件。"))
-            existing = installed.get(_slug(doc["name"]), {})
-            skills.append(dict(bundleId=core_jobs.fingerprint([path, doc["markdown"], refs]), relativeRoot=root,
-                               name=doc["name"], description=doc["description"], roles=doc["roles"],
-                               chars=len(doc["body"]), refFiles=list(refs), markdown=doc["markdown"],
-                               references=refs, existingId=existing.get("id", ""), existingRev=existing.get("rev", 0),
-                               synthesizedMeta=synthesized))
+            skills.append(_external_preview(doc, refs, installed, path, root, synthesized))
         return skills, claimed, skipped
 
     def discover(self):

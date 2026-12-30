@@ -7,7 +7,7 @@ idempotent inserts so either database can recover after an interrupted handoff.
 """
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from graphlib import TopologicalSorter
@@ -39,6 +39,8 @@ ACTIONS = {
     "collabAddresses": set(),
     "collabClearCorruptKeys": {"confirmed"},
     "collabHost": {"ip", "port", "name", "domains", "autoShareCards"},
+    "collabRebind": {"ip", "port"},
+    "collabPublishArch": {"rev"},
     "collabInvite": set(),
     "collabInspect": {"code"},
     "collabJoin": {"code", "name", "domains", "requestDomains", "note"},
@@ -70,6 +72,7 @@ ACTIONS = {
 }
 _INVITE_SECONDS = 600
 _CARD_FIELDS = {"kind", "title", "body", "scope", "source", "tags", "refs", "pinned"}
+_ARCH_FIELDS = {"rev", "title", "status", "markdown", "topology", "openRisks", "reason"}
 _PROPOSAL_EVENTS = ("card.proposed", "card.supplemented", "card.decided")
 _PERSONAL_REF = "团队项目知识不能直接引用仅限本机的本人知识，请先将该依据转入项目知识。"
 _PROPOSE_FIRST = "待核卡转为团队共享知识须先提交提案，由主机或系统与架构负责人核实。"
@@ -87,6 +90,8 @@ _SCHEMA = (
       PRIMARY KEY(project,seq), UNIQUE(project,event_id))""",
     # Snapshots should not parse every published geometry to find roster changes.
     f"CREATE INDEX IF NOT EXISTS collab_membership ON collab_events(project,seq) WHERE {_MEMBERSHIP_EVENTS}",
+    """CREATE INDEX IF NOT EXISTS collab_architectures ON collab_events(project,seq)
+       WHERE json_extract(body,'$.kind')='architecture.published'""",
     """CREATE INDEX IF NOT EXISTS collab_card_publications ON collab_events(
          project,json_extract(body,'$.memberId'),json_extract(body,'$.payload.id'),seq)
        WHERE json_extract(body,'$.kind')='card.published'""",
@@ -284,6 +289,91 @@ def _me(room):
 
 def can_approve_knowledge(member):
     return bool(member and (member.get("isHost") or "architecture" in member.get("domains", ())))
+
+
+def _shared_architecture(db, project):
+    # A revision is local to its publisher. Only the host sequence orders snapshots.
+    row = db.execute(
+        """SELECT body FROM collab_events WHERE project=? AND json_extract(body,'$.kind')='architecture.published'
+           ORDER BY seq DESC LIMIT 1""", (project,)
+    ).fetchone()
+    if row:
+        data = json.loads(row[0])["payload"]
+        return {k: data[k] for k in _ARCH_FIELDS | {"authorName", "at"}}
+
+
+def _check_shared_topology(graph):
+    # Keep partial/empty native diagrams intact. A shared graph is display data,
+    # never an arbitrary object to be persisted in a colleague's project.
+    error = "团队架构拓扑字段或连线无效。"
+    _need(type(graph) is dict and set(graph) <= {"title", "application", "pins", "blocks", "flows"}, error)
+    _text(graph.get("title", ""), 160, "拓扑标题")
+    app = graph.get("application", {})
+    _need(type(app) is dict and set(app) <= {"vin", "vout", "fsw", "inductor", "cout", "feedback"}, error)
+    for value in app.values():
+        _text(value, 320, "典型应用")
+    ids = set()
+    for name, limit, fields, required in (
+        ("pins", 64, {"name", "side", "kind", "desc"}, {"name"}),
+        ("blocks", 32, {"id", "name", "group", "summary", "signals"}, {"id", "name"}),
+        ("flows", 96, {"from", "to", "kind", "label"}, {"from", "to"}),
+    ):
+        rows = graph.get(name, [])
+        _need(type(rows) is list and len(rows) <= limit, error)
+        for row in rows:
+            _need(type(row) is dict and required <= set(row) <= fields, error)
+            for key, value in row.items():
+                if key == "signals":
+                    _need(type(value) is list and len(value) <= 24, error)
+                    for signal in value:
+                        _text(signal, 320, "模块信号")
+                else:
+                    _text(value, 320, "架构拓扑", required=key in required)
+            if name == "blocks":
+                _need(row["id"] not in ids, error)
+                ids.add(row["id"])
+            if name == "flows":
+                _need(row["from"] in ids and row["to"] in ids, error)
+
+
+def _check_architecture(data, member, at, *, binding=None, env=None, protect=_public):
+    _match(can_approve_knowledge(member), "只有主机或系统与架构负责人可发布团队架构。")
+    _need(set(data) == _ARCH_FIELDS | {"authorName", "domain", "at"}
+          and data["authorName"] == member["name"] and data["domain"] == "architecture"
+          and data["at"] == at and data["status"] in ("verified", "needs_verify", "needs_decision", "manual")
+          and type(data["topology"]) is dict and type(data["openRisks"]) is list, "团队架构字段无效。")
+    store._revision(data["rev"])
+    _text(data["title"], 160, "架构标题", required=True)
+    _text(data["markdown"], 512000, "架构正文", required=True)
+    _text(data["reason"], 1000, "架构修订原因")
+    for risk in data["openRisks"]:
+        _text(risk, 32000, "未决风险", required=True)
+    _check_shared_topology(data["topology"])
+
+    def check(value):
+        if type(value) is dict:
+            for key, item in value.items():
+                _need(key.casefold().replace("_", "").replace("-", "") not in
+                      {"refs", "runid", "jobid", "workspacepath", "cdslibpath", "sshhost", "localroot",
+                       "remotetoolsdir"}, "团队架构不能包含本机引用或环境信息。")
+                check(key)
+                check(item)
+        elif type(value) is list:
+            for item in value:
+                check(item)
+        elif type(value) is str:
+            _need(core_demand.public_text(value, binding, env) == value, "架构含本机或 Cadence 位置，请先脱敏。")
+
+    check(data)
+    # The Markdown may retain the original JSON, including fields discarded by
+    # the display parser. Check decoded strings too, before any transmission.
+    for match in store._TOPOLOGY_FENCE.finditer(data["markdown"]):
+        try:
+            original = json.loads(match[1], object_pairs_hook=peer._unique)
+            protect(original)
+            check(original)
+        except (ValueError, RecursionError):
+            raise ValueError("架构正文中的拓扑数据无效或含私有信息，请先核对。") from None
 
 
 def _pending_leave(db, project):
@@ -1056,6 +1146,7 @@ class _Runtime:
         self.tick = secrets.token_hex(12)
         self.connection_issue = ""
         self.recovery_issue = ""
+        self.architecture_pending = False
         self.unmark_issue = ""
 
     @property
@@ -1178,6 +1269,9 @@ class Collaboration:
                 runtime.restore_poll_nonces(self.store)
                 runtime.start(self._listen, runtime, room)
             else:
+                if member and room["last_seq"] >= room["initial_seq"]:
+                    # Recover a shutdown between committing the cursor and seeding the local copy.
+                    self._seed_architecture(runtime)
                 for lane in ("poll", "push"):
                     runtime.start(self._replicate, runtime, room, lane)
             self._signal(project)
@@ -1385,11 +1479,12 @@ class Collaboration:
         rt = self.rooms.get(project)
         error = self.keys.keyring_error
         if not rt:
-            return dict(enabled=False, domains=DOMAINS, history=[], cardProposals=[],
+            return dict(enabled=False, domains=DOMAINS, history=[], cardProposals=[], sharedArchitecture=None,
                         **(dict(keyringError=error, issue=error) if error else {}))
         with self.store._open() as db:
             room = _room(db, project)
             history = _membership_history(db, project, room["host"])
+            shared_architecture = _shared_architecture(db, project)
             queue = dict(
                 db.execute(
                     "SELECT state,count(*) FROM collab_outbox WHERE project=? GROUP BY state", (project,)
@@ -1457,6 +1552,7 @@ class Collaboration:
             },
             takeovers=takeovers,
             cardProposals=proposals,
+            sharedArchitecture=shared_architecture,
             lastSeq=room["last_seq"],
             pending=queue.get("pending", 0),
             blocked=queue.get("blocked", 0),
@@ -1547,12 +1643,106 @@ class Collaboration:
                 self._seat_event(db, project, {key: member})
                 if d.get("autoShareCards"):
                     self._auto_share_cards(db, project)
+                    with _bundle_item(db, "aw_bundle_architecture"):
+                        self._publish_architecture(db, project, member)
                 saved = _room(db, project)
         except BaseException:
             server.server_close()
             raise
         self._start(saved, runtime)
         return dict(ok=True, projectId=project, memberId=key, port=server.server_port)
+
+    def _publish_architecture(self, db, project, member, rev=None):
+        _match(can_approve_knowledge(member), "只有主机或系统与架构负责人可发布团队架构。")
+        if rev is None:
+            rev = db.execute("SELECT max(rev) FROM project_architectures WHERE project_id=?", (project,)).fetchone()[0]
+            _match(rev, "请先保存本机项目架构。")
+        local = store._architecture(db, project, store._revision(rev))
+        data = {k: local[k] for k in _ARCH_FIELDS}
+        data.update(authorName=member["name"], at=_now())
+        payload = dict(data, domain="architecture")
+        assist = getattr(self.core, "pmic_assist", None)
+        _check_architecture(payload, member, data["at"], binding=assist and assist.get_binding(project),
+                            env=assist and assist.get_env(), protect=self._protect)
+        self._emit(db, project, "architecture.published", payload)
+        return dict(ok=True, sharedArchitecture=data)
+
+    def _seed_architecture(self, rt):
+        # save_architecture owns its own writer. Keep the desk lock and call it only after
+        # the event transaction commits, and after the whole initial history has replayed.
+        project = rt.project
+        rt.architecture_pending = True
+        with self.store._open() as db:
+            data = _shared_architecture(db, project)
+        if data and not self.store.list_architectures(project):
+            self.store.save_architecture(
+                project, data["title"], data["markdown"], data["topology"], status="needs_verify",
+                open_risks=data["openRisks"], reason="团队同步 · 来自 " + data["authorName"], request_id=uuid.uuid4().hex,
+            )
+        rt.architecture_pending = False
+
+    def _rebind(self, d, cleanup):
+        project = store._identifier(d.get("projectId"), "P")
+        ip, port = d.get("ip"), d.get("port")
+        rid = store._request_id(d.get("requestId"))
+        fingerprint = hashlib.sha256(peer.wire(d)).hexdigest()
+
+        def bind(replacement):
+            try:
+                replacement.server = self._bind(replacement, ip, port)
+            except OSError:
+                raise ValueError("无法监听所选内网地址，请核对本机网卡和端口占用。") from None
+            cleanup.callback(replacement.server.server_close)
+
+        with self.lock:
+            _need(not self.closed, "工作台正在关闭。")
+            self.core._ensure_open(project)
+            self.keys.require_available()
+            rt = self.rooms.get(project)
+            _match(rt and rt.is_host, "只有协同主机可更换监听地址。")
+            with self.store._open() as db:
+                prior = self.store._receipt(db, rid, fingerprint)
+                if prior:
+                    return prior
+                room = _room(db, project)
+            replacement = _Runtime(room)
+            # Reserve a different endpoint first. A busy port must not disrupt a working room.
+            if (ip, port) != (room["ip"], room["port"]):
+                bind(replacement)
+            else:
+                peer.endpoint(ip, port, allow_loopback=self.allow_loopback, bind=True)
+                _need(ip in peer.local_addresses(allow_loopback=self.allow_loopback), "请选择本机当前可用的内网地址。")
+            was_paused = rt.stop.is_set()
+            rt.interrupt()
+            self._signal(project)
+        # The old listener and long polls need the desk lock to exit. Persist their
+        # replay window before starting a replacement, including on the same port.
+        rt.finish()
+        with self.lock:
+            _need(not self.closed, "工作台正在关闭。")
+            self.core._ensure_open(project)
+            self.keys.require_available()
+            try:
+                with self.store._open(write=True) as db:
+                    prior = self.store._receipt(db, rid, fingerprint)
+                    if prior:
+                        return prior
+                    _match(self.rooms.get(project) is rt, "协同监听已变化，请刷新后重试。")
+                    if not replacement.server:
+                        bind(replacement)
+                    answer = dict(ok=True, ip=ip, port=replacement.server.server_port)
+                    # host is the immutable host member ID. The endpoint lives in ip/port.
+                    db.execute("UPDATE collab_rooms SET ip=?,port=? WHERE project=?", (ip, answer["port"], project))
+                    db.execute("INSERT INTO requests VALUES(?,?,?)", (rid, fingerprint, _dump(answer)))
+                    saved = _room(db, project)
+            except BaseException:
+                cleanup.close()
+                if not was_paused and self.rooms.get(project) is rt:
+                    self._start(room)
+                raise
+            cleanup.pop_all()  # _start owns the socket, including on failure.
+            self._start(saved, replacement)
+            return answer
 
     def _invite(self, project):
         def current_host():
@@ -1816,7 +2006,7 @@ class Collaboration:
             kind=kind,
             memberId=room["member"],
             roomId=room["room"],
-            at=_now(),
+            at=payload["at"] if kind == "architecture.published" else _now(),
             payload=payload,
         )
         if kind in _GEOMETRY_EVENTS:
@@ -2626,6 +2816,8 @@ class Collaboration:
                 db.execute("UPDATE collab_rooms SET roster=? WHERE project=?", (_dump(roster), pid))
         elif kind in _PROPOSAL_EVENTS:
             self._apply_proposal(db, room, event, member, host_receive=host_receive, replica_seq=replica_seq)
+        elif kind == "architecture.published":
+            _check_architecture(data, member, event["at"], protect=self._protect)
         elif kind == "project.goal":
             _match(
                 member["isHost"] or "architecture" in member["domains"], "只有主机或架构负责人可修订共同目标。"
@@ -2935,7 +3127,7 @@ class Collaboration:
         rt.seen = {key: time.monotonic() for key in result["online"]}
         if not result["events"]:
             return
-        caught_up = gained_domain = False
+        caught_up = gained_domain = received_architecture = False
         # Commit the poll batch, cursor, acknowledgements and projection together. Never
         # validate an edit against an intermediate state when its echo is in this batch.
         has_material = any(record["event"]["kind"] == "material.published" for record in result["events"])
@@ -3014,6 +3206,7 @@ class Collaboration:
                     self._apply_replica(db, room, event, seq)
                 _append(db, pid, seq, event)
                 kind = event["kind"]
+                received_architecture |= kind == "architecture.published"
                 if kind == "takeover.decided":
                     data = event["payload"]
                     if data["decision"] == "approve" and data["fromMemberId"] == room["member"]:
@@ -3038,6 +3231,8 @@ class Collaboration:
         if caught_up or gained_domain:
             # A zero-seat join cannot claim pre-existing local designs until a transfer.
             self.gate.bind_existing(pid, self.identity(pid))
+        if (caught_up or received_architecture) and room["last_seq"] >= room["initial_seq"]:
+            self._seed_architecture(rt)
         self._signal(pid)
 
     def _released(self, rt):
@@ -3083,6 +3278,9 @@ class Collaboration:
                         return
                     wake.clear()
                     self.keys.require_available()
+                    if lane == "poll" and rt.architecture_pending:
+                        self._seed_architecture(rt)
+                        self._signal(pid)
                     if client is None:
                         key = self.keys.get(rt.room, room["member"])
                         client = peer.Client(
@@ -3200,7 +3398,15 @@ class Collaboration:
         deferred_marks = self._auto_share_materials(db, project, owner_me, parent_id)
         return bundled_cards, deferred_marks
 
-    def _auto_share_cards(self, db, project, *, preferred_domain="", parent_id=None, takeover_id=None):
+    def share_adopted(self, db, project, adopted):
+        """Publish only this batch's approved project heads within its receipt transaction."""
+        if not can_approve_knowledge(_me(_room(db, project))):
+            return 0
+        selected = {item["id"]: item["rev"] for item in adopted
+                    if item["library"] == "project" and item["state"] == "active"}
+        return len(self._auto_share_cards(db, project, selected=selected))
+
+    def _auto_share_cards(self, db, project, *, preferred_domain="", parent_id=None, takeover_id=None, selected=None):
         shared = {row[0] for row in db.execute("SELECT id FROM collab_cards WHERE project=?", (project,))}
         blocked = {
             row[0] for row in db.execute(
@@ -3210,13 +3416,17 @@ class Collaboration:
             )
         }
         ready_shared = shared - blocked
+        # Batch adoption has uncommitted heads. An independent read would still see drafts.
+        view = self.core.view(project) if selected is None else self.store._snapshot(project, _db=db)
         cards = {
-            c["id"]: c for c in self.core.view(project)["cards"]
-            if c["id"] not in ready_shared and c["state"] == "active"
+            c["id"]: c for c in view["cards"]
+            if (selected is None or selected.get(c["id"]) == c["rev"])
+            and c["id"] not in ready_shared and c["state"] == "active"
             and not c["stale"] and not c.get("peerReadOnly") and c.get("library") != "personal"
         }
         parents = {key: {r["id"] for r in c["refs"]} for key, c in cards.items()}
-        bundled_cards = []
+        # on_store already published revisions of previously shared heads.
+        bundled_cards = [] if selected is None else list(ready_shared.intersection(selected))
         for key in TopologicalSorter(parents).static_order():
             if key not in cards or not parents[key] <= ready_shared:
                 continue
@@ -3228,7 +3438,7 @@ class Collaboration:
                     takeover_id=takeover_id
                 )
                 ready_shared.add(key)
-                if key not in shared:
+                if key not in shared or selected is not None:
                     bundled_cards.append(key)
         return bundled_cards
 
@@ -3284,6 +3494,8 @@ class Collaboration:
             return self._proposal_command(db, room, me, d)
         if action == "collabSeat":
             self._seat(db, room, me, d)
+        elif action == "collabPublishArch":
+            return self._publish_architecture(db, project, me, d.get("rev"))
         elif action == "collabLeave":
             to = _leave_to(room["roster"], room["host"], me["memberId"], d.get("to", room["host"]))
             self._emit(db, project, "member.left", dict(to=to))
@@ -3419,13 +3631,17 @@ class Collaboration:
         action, project = d["action"], d.get("projectId")
         _need(set(d) <= ACTIONS[action] | {"action", "requestId", "projectId"}, "协同操作含未授权字段。")
         if action == "collabAddresses":
-            return dict(addresses=peer.local_addresses(allow_loopback=self.allow_loopback))
+            details = peer.local_address_details(allow_loopback=self.allow_loopback)
+            return dict(addresses=[d["ip"] for d in details], addressDetails=details)
         if action == "collabClearCorruptKeys":
             return self._clear_corrupt_keys(d)
         if action in ("collabJoin", "collabInspect"):
             return self._join(d)
         if action == "collabInvite":
             return self._invite(project)
+        if action == "collabRebind":
+            with ExitStack() as cleanup:
+                return self._rebind(d, cleanup)
         with self.lock:
             _need(not self.closed, "工作台正在关闭。")
             store._identifier(project, "P")

@@ -830,6 +830,17 @@ body.aw-core[data-edition="pmic"] #pmicAssistPanel .pa-group .pa-section {
   color: var(--pa-tone);
 }
 body.aw-core[data-edition="pmic"] #pmicAssistPanel .pa-group .pa-section button { margin-left: auto; }
+body.aw-core[data-edition="pmic"] #pmicAssistPanel .pa-team button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 4px;
+  text-align: left;
+  border-bottom-color: var(--line);
+}
+body.aw-core[data-edition="pmic"] .pa-team .pa-icon { color: var(--soft); }
 body.aw-core[data-edition="pmic"] .pa-group .pa-item { border-left: 3px solid var(--pa-tone); }
 body.aw-core[data-edition="pmic"] .pa-feed summary { cursor: pointer; color: var(--soft); margin: 12px 0 6px; }
 body.aw-core[data-edition="pmic"] .pa-feed details .pa-item { background: var(--subtle); }
@@ -1004,6 +1015,10 @@ body[data-edition="pmic"] #pmicAssistPanel .pa-context button {
 }
 body[data-edition="pmic"] #pmicAssistPanel .pa-context button:hover { background: var(--hover); }
 body[data-edition="pmic"] #pmicAssistPanel .pa-context [data-pa="openCutIn"] { max-width: 42%; color: var(--mint); }
+body[data-edition="pmic"] #pmicAssistPanel .pa-context [data-pa="goTeam"] {
+  color: var(--cyan);
+  background: var(--cyan-bg);
+}
 body[data-edition="pmic"] #pmicAssistPanel .pa-context [data-pa="openModelRouting"] { max-width: 36%; margin-left: auto; color: var(--cyan); }
 body[data-edition="pmic"] #pmicAssistPanel .pa-context .pa-count { color: var(--on-mint); background: var(--mint); }
 body.aw-core[data-edition="pmic"] .pa-send {

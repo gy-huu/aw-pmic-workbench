@@ -453,7 +453,7 @@ class _SpecText:
                     truncated=self.truncated, warnings=self.warnings)
 
 
-def _plain_spec(raw, ext):
+def _plain_spec_text(raw):
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -462,6 +462,11 @@ def _plain_spec(raw, ext):
         except UnicodeDecodeError:
             raise ValueError("文档编码无法识别，请使用 UTF-8 或 GB18030。") from None
     check_spec_text(text)
+    return text
+
+
+def _plain_spec(raw, ext):
+    text = _plain_spec_text(raw)
     out = _SpecText()
     lines = io.StringIO(text, newline=None)
     if ext == ".csv":
@@ -1834,6 +1839,9 @@ def organize_spec_document(parsed, *, mode="project_spec", existing_goal="") -> 
 
 
 _EXTERNAL_CARD_LIMIT = 120
+EXTERNAL_DOC_LIMIT = 24
+EXTERNAL_EXCERPT_CHARS = 4000
+EXTERNAL_TOTAL_CHARS = 48000
 _RETIRED_SCOPE = "[原存档状态：已撤回留痕 · 复用前须重新核验]"
 
 
@@ -1851,27 +1859,70 @@ def _external_json_cards(data):
     return []
 
 
-def _external_note_cards(parsed):
-    """Use complete, unstructured notes only when the specification parser found no rows."""
-    if parsed["truncated"]:
-        return []
-    text = "\n".join(block["text"] for block in parsed["blocks"])
+def _external_chunks(text, limit):
+    """Keep paragraphs intact unless one paragraph itself exceeds the limit."""
+    start = 0
+    while start < len(text):
+        end = min(start + limit, len(text))
+        if end < len(text):
+            boundary = text.rfind("\n", start + 1, end + 1)
+            if boundary > start:
+                end = boundary
+        if chunk := text[start:end].strip():
+            yield chunk
+        start = end + (text[end:end + 1] == "\n")
+
+
+def _external_json_text(data, rows):
+    """Never serialize sidecars, references, history, local metadata or withdrawn material."""
+    blocks = []
+    for row in rows or [data]:
+        if isinstance(row, str):
+            blocks.append(row)
+            continue
+        if (not isinstance(row, dict) or row.get("bodyOmitted") or row.get("tier") == "retired_trace"
+                or row.get("state") == "retired" or row.get("library") == "personal"):
+            continue
+        content = [row[k] for k in ("description", "body", "text", "markdown", "scope")
+                   if isinstance(row.get(k), str)]
+        for key, label in (("steps", "步骤"), ("checklist", "核查清单")):
+            items = row.get(key)
+            if isinstance(items, list):
+                lines = ["- " + item for item in items if isinstance(item, str) and item.strip()]
+                if lines:
+                    content.extend([label, *lines])
+        if content:
+            if isinstance(row.get("title"), str):
+                blocks.append("# " + row["title"])
+            blocks.extend(content)
+    return "\n".join(blocks)
+
+
+def _external_note_cards(parsed, text=None):
+    """Split plain notes into complete sections and bounded paragraph groups."""
+    if text is None:
+        text = "\n".join(block["text"] for block in parsed["blocks"])
     heading = re.search(r"(?m)^#[ \t]+(.+)$", text)
     title = heading[1].strip() if heading else posixpath.splitext(parsed["fileName"])[0]
     sections = re.split(r"(?m)^##[ \t]+(.+)$", text)
-    if len(sections) == 1 and not 20 <= len(text) <= 6000:
+    if len(sections) == 1 and len(text) < 20:
         return []
     sections[0] = re.sub(r"(?m)^#[ \t]+.+$", "", sections[0], count=1)
     cards = []
     for name, body in zip([title, *sections[1::2]], sections[::2]):
         body = body.strip()
-        if body and len(body) <= 6000:
-            kind = "decision" if re.search(r"决策|决定|选型|\bdecision\b", name, re.I) else "lesson"
-            cards.append(dict(kind=kind, title=name, body=body))
+        kind = "decision" if re.search(r"决策|决定|选型|\bdecision\b", name, re.I) else "lesson"
+        for number, chunk in enumerate(_external_chunks(body, 6000), 1):
+            label = f"{name[:140]} · 第 {number} 段" if len(body) > 6000 else name
+            cards.append(dict(kind=kind, title=label, body=chunk))
+            if len(cards) > _EXTERNAL_CARD_LIMIT:
+                return cards
     return cards
 
 
 def _external_card(row, origin, clean):
+    import core_store
+
     # A field allowlist deliberately drops references, state, approvals and local metadata.
     if not isinstance(row, dict) or row.get("bodyOmitted"):
         return
@@ -1879,7 +1930,7 @@ def _external_card(row, origin, clean):
     if not title or not body or len(body) > 32000:
         return
     kind = row.get("kind")
-    if kind not in ("rule", "target", "decision", "lesson", "question"):
+    if not isinstance(kind, str) or kind not in core_store._KINDS:
         kind = "lesson"
     scope = clean(row.get("scope"))
     if row.get("tier") == "retired_trace" or row.get("state") == "retired":
@@ -1895,7 +1946,7 @@ def _external_card(row, origin, clean):
 
 
 def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=None):
-    """Return (cards, skipped) for an in-memory folder preview. No model or store writes."""
+    """Return (cards, skipped, source_docs) for an offline preview. No model or store writes."""
     import core_demand
     import core_export
     import core_store
@@ -1910,7 +1961,7 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
             return ""
         check(value)
         text = (public_cleaner or core_demand.public_text)(value).strip()
-        check_spec_text(text)
+        check(text)
         _need(not core_export._private_material(text), "疑似私有资料")
         return text
 
@@ -1919,7 +1970,9 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
     paths = {name.casefold() for name, _ in entries} - claimed
     archive_files = {"readme_知识存档总览.md", core_store.ARCHITECTURE_FILE}
     archive_files.update(f"{i:02d}_{label}.md" for i, (_, label) in enumerate(core_store.ARCHIVE_CATEGORIES, 1))
-    cards, skipped = [], []
+    cards, skipped, source_docs = [], [], []
+    remaining = EXTERNAL_TOTAL_CHARS
+    card_limit_reported = False
     for name, raw in entries:
         path = name.casefold()
         folder, base = posixpath.split(path)
@@ -1930,17 +1983,21 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
                 or base.endswith(".source.json")):
             continue
         if (base in archive_files and posixpath.join(folder, "archive_manifest.json") in paths
-                or base in ("从这里继续.md", "版本与复验.md", core_store.ARCHITECTURE_FILE)
+                or base in ("从这里继续.md", "版本与复验.md", "index.json", "architectures.json", core_store.ARCHITECTURE_FILE)
                 and posixpath.join(folder, "knowledge.json") in paths):
             continue
         if len(cards) >= _EXTERNAL_CARD_LIMIT:
-            skipped.append(dict(file="", reason="已达到 120 张候选卡上限，请分批导入。"))
-            break
+            if not card_limit_reported:
+                skipped.append(dict(file="", reason="已达到 120 张候选卡上限，请分批导入。"))
+                card_limit_reported = True
+            if not remaining or len(source_docs) == EXTERNAL_DOC_LIMIT:
+                break
         origin = "〔已隐去〕"
         try:
             # Check components separately so a relative path after a Chinese
             # directory name is not mistaken for an absolute path in prose.
             origin = "/".join(clean(part) for part in name.split("/"))
+            _need(not core_export._private_material(origin), "疑似私有资料")
             if ext == ".json":
                 data = json.loads(_spec_bytes(raw))
                 if isinstance(data, dict) and data.get("schema") == "aw.design.geometry.v1":
@@ -1949,17 +2006,44 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
                 # Check decoded escapes and even omitted rows before previewing any part of the file.
                 check(json.dumps(data, ensure_ascii=False))
                 rows = _external_json_cards(data)
+                text = clean(_external_json_text(data, rows))
             else:
                 parsed = parse_spec_document(name, raw)
                 check(parsed["text"])
+                # Sanitize before splitting, so a path or credential cannot straddle a chunk boundary.
+                if parsed["truncated"] and ext in (".md", ".txt"):
+                    text = clean(_plain_spec_text(_spec_bytes(raw)))
+                else:
+                    text = clean("\n".join(block["text"] for block in parsed["blocks"]))
+            if text and remaining and len(source_docs) < EXTERNAL_DOC_LIMIT:
+                heading = re.search(r"(?m)^#{1,6}[ \t]+(.+)$", text)
+                title = (heading[1].strip() if heading else "") or posixpath.splitext(posixpath.basename(origin))[0]
+                title = clean(title[:160])[:160] or "外部文档"
+                for excerpt in _external_chunks(text, EXTERNAL_EXCERPT_CHARS):
+                    excerpt = clean(excerpt[:remaining])[:min(remaining, EXTERNAL_EXCERPT_CHARS)]
+                    if not excerpt:
+                        continue
+                    source_docs.append(dict(docId=f"DOC-{len(source_docs) + 1:02d}", title=title,
+                                            originFile=origin, chars=len(excerpt), excerpt=excerpt))
+                    remaining -= len(excerpt)
+                    if not remaining or len(source_docs) == EXTERNAL_DOC_LIMIT:
+                        break
+            if len(cards) == _EXTERNAL_CARD_LIMIT:
+                continue
+            if ext != ".json":
                 rows = organize_spec_document(parsed, mode="cards_only")["candidateCards"]
-                if not rows and ext in (".md", ".txt"):
-                    rows = _external_note_cards(parsed)
+                # The parser's own truncation marker can create a question even for a plain note.
+                if ext in (".md", ".txt") and (
+                    not rows or any(len(row["body"]) > 6000 for row in rows)
+                    or parsed["truncated"] and all(row["kind"] == "question" for row in rows)
+                ):
+                    rows = _external_note_cards(parsed, text)
             staged = []
             for row in rows:
                 if card := _external_card(row, origin, clean):
                     if len(cards) + len(staged) == _EXTERNAL_CARD_LIMIT:
                         skipped.append(dict(file=origin, reason="部分条目超过 120 张候选卡上限，请分批导入。"))
+                        card_limit_reported = True
                         break
                     staged.append(dict(index=len(cards) + len(staged), **card))
             if not staged:
@@ -1970,4 +2054,4 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
             reason = ("疑似含密钥或私有资料，请先脱敏。" if re.search(r"密钥|凭据|口令|私有", str(exc))
                       else "文件内容或格式无效，请核对原件。")
             skipped.append(dict(file=origin, reason=reason))
-    return cards, skipped
+    return cards, skipped, source_docs

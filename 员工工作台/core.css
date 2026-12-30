@@ -2647,6 +2647,25 @@ body.aw-core[data-edition="pmic"] :is(#extLibSources, #extLibResults, #extLibRes
 body.aw-core[data-edition="pmic"] .extlib-path-row { display: flex; flex-wrap: wrap; gap: 8px; }
 body.aw-core[data-edition="pmic"] .extlib-path-row input { flex: 1 1 300px; }
 body.aw-core[data-edition="pmic"] :is(#extLibResults:empty, #extLibSelection:empty) { display: none; }
+body.aw-core[data-edition="pmic"] :is(.extlib-ai, .shared-arch-banner) {
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--cyan-text);
+  border-radius: 9px;
+  background: var(--mint-bg);
+  padding: 14px 16px;
+  overflow-wrap: anywhere;
+}
+body.aw-core[data-edition="pmic"] .extlib-ai p { font-size: 13px; margin: 0; line-height: 1.65; }
+body.aw-core[data-edition="pmic"] .extlib-ai button { justify-self: start; white-space: normal; }
+body.aw-core[data-edition="pmic"] .cockpit-map-panel .shared-arch-banner { margin-bottom: 14px; }
+body.aw-core[data-edition="pmic"] :is(.shared-arch-banner pre, .extlib-excerpts) {
+  max-height: 32dvh;
+  overflow: auto;
+}
+body.aw-core[data-edition="pmic"] :is(.shared-arch-banner, .extlib-excerpts) pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 body.aw-core[data-edition="pmic"] .extlib-list {
   max-height: 28dvh;
   overflow: auto;
@@ -2654,7 +2673,17 @@ body.aw-core[data-edition="pmic"] .extlib-list {
   border-radius: 9px;
 }
 body.aw-core[data-edition="pmic"] .extlib-list .check { padding: 9px 12px; }
-body.aw-core[data-edition="pmic"] .extlib-list .check + .check { border-top: 1px solid var(--line); }
+body.aw-core[data-edition="pmic"] .extlib-item + .extlib-item { border-top: 1px solid var(--line); }
+body.aw-core[data-edition="pmic"] .extlib-item details { padding: 0 12px 10px 36px; }
+body.aw-core[data-edition="pmic"] .extlib-item summary { cursor: pointer; font-size: 13px; color: var(--cyan-text); }
+body.aw-core[data-edition="pmic"] .extlib-item pre {
+  padding: 10px;
+  background: var(--slab);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
 body.aw-core[data-edition="pmic"] .extlib-list .check:is(:hover, :focus-within) { background: var(--hover); }
 body.aw-core[data-edition="pmic"] .extlib-list .check > span { min-width: 0; }
 body.aw-core[data-edition="pmic"] .extlib-preview {
