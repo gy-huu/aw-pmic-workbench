@@ -475,6 +475,10 @@
   }
   const mayDiscardSource = (panel) => !panel?.hasDraft() || confirm('放弃尚未保存的本机原始文件位置标注？');
 
+  const waveSymbols = new Map([['s', 't'], ['Hz', 'f'], ['°C', 'T'], ['V', 'V'], ['A', 'I']]);
+  // Scaled time labels (ms, µs, ns, ps) still use t in the comparison view.
+  const waveSymbol = (xUnit) => waveSymbols.get(xUnit) || 't';
+  const axisReading = (value, xUnit) => waveSymbol(xUnit) + ' = ' + value + ' ' + xUnit;
   function waveData(wave) {
     const t = array(wave?.t);
     const valid =
@@ -486,7 +490,25 @@
     const channels = all.filter(
       (s) => s && Array.isArray(s.values) && s.values.length === t.length && s.values.every(Number.isFinite),
     );
-    return { t, channels: valid ? channels : [], all, timeUnit: text(wave?.unit) || 's' };
+    const xUnit = waveSymbols.has(wave?.unit) ? wave.unit : 's';
+    return { t, channels: valid ? channels : [], all, xUnit };
+  }
+
+  function waveMetrics(channel, ac) {
+    const unit = text(channel.unit);
+    const quantity = unit.match(/^(?:[fpnumµμkKMGTP]|meg)?([VA])$/)?.[1];
+    const ripple = quantity === 'V' ? 'ΔVpp' : quantity === 'A' ? 'ΔIpp' : '峰峰值';
+    return [
+      ['稳态均值', channel.steadyMean, unit],
+      ['稳态纹波 ' + ripple, channel.steadyRipplePp, unit],
+      ['建立时间', channel.settlingTime, 's'],
+      ['-3dB 带宽', channel.bandwidth3dBHz, 'Hz'],
+      ['DC 增益', ac?.dcGainDb, 'dB'],
+      ['UGB', ac?.ugbHz, 'Hz'],
+      ['PM', ac?.phaseMarginDeg, '°'],
+      ['GM', ac?.gainMarginDb, 'dB'],
+    ].filter(([, value]) => Number.isFinite(value)).map(([label, value, suffix]) =>
+      mark(label + ' ' + reading(number(value), suffix), 'blue'));
   }
 
   function watchPlot(graph, draw) {
@@ -508,8 +530,8 @@
     }
   }
 
-  // Both the full view and comparison draw in physical time, including non-uniform samples.
-  function plot(graph, ctx, from, to, low, high, timeUnit, factor = 1) {
+  // Both views use the original horizontal coordinates, including non-uniform samples.
+  function plot(graph, ctx, from, to, low, high, xUnit, factor = 1) {
     const w = graph.clientWidth, h = graph.clientHeight;
     if (!w || !h) return;
     const style = getComputedStyle(graph);
@@ -547,7 +569,7 @@
       ctx.fillText(String(+(timeAt(x) / factor).toPrecision(5)), x, h - 12);
     }
     ctx.textAlign = 'right';
-    ctx.fillText('t (' + timeUnit + ')', xStart - 6, h - 12, xStart - 10);
+    ctx.fillText(waveSymbol(xUnit) + ' (' + xUnit + ')', xStart - 6, h - 12, xStart - 10);
     const steps = high === low ? 0 : 4;
     for (let i = 0; i <= steps; i++) {
       const v = low + ((high - low) * i) / (steps || 1);
@@ -589,9 +611,10 @@
     const section = area('波形与原始极值', 'wave');
     section.append(source);
     parent.append(section);
-    const { t, channels, all } = waveData(wave);
+    const { t, channels, all, xUnit } = waveData(wave);
+    const timeAxis = xUnit === 's';
     if (!channels.length) {
-      section.append(make('p', 'alert', '时间或采样序列不完整，未绘制波形。请核对原始 CSV。'));
+      section.append(make('p', 'alert', (timeAxis ? '时间' : '横轴') + '或采样序列不完整，未绘制波形。请核对原始 CSV。'));
       return null;
     }
     const controls = make('div', 'line'),
@@ -601,18 +624,18 @@
     channels.forEach((s, i) => sel.add(new Option(title(s), String(i))));
     const minus = btn('−', 'waveOut'),
       plus = btn('＋', 'waveIn'),
-      reset = btn('全时段', 'waveFit'),
+      reset = btn(timeAxis ? '全时段' : '全范围', 'waveFit'),
       jump = btn('定位峰值', 'jumpPeak');
     jump.classList.add('cr-jump-peak');
-    minus.title = '缩小时间轴';
-    plus.title = '放大时间轴';
+    minus.title = timeAxis ? '缩小时间轴' : '缩小横轴';
+    plus.title = timeAxis ? '放大时间轴' : '放大横轴';
     controls.append(sel, minus, plus, reset, jump);
     const count = Number.isSafeInteger(wave.count) && wave.count >= t.length ? wave.count : null;
     const hint =
       (count ? '原始 ' + count + ' 点，' : '') +
       '视图 ' +
       t.length +
-      ' 点 · 时间单位 s。' +
+      ' 点' + (timeAxis ? ' · 时间单位 s。' : ' · 横轴单位 ' + xUnit + '。') +
       (count && count > t.length ? '曲线为选取的样本，极值采用源数据。' : '') +
       (channels.length < all.length ? ' 部分通道数据不完整，未显示。' : '');
     section.append(controls, make('p', 'muted', hint));
@@ -630,9 +653,10 @@
     if (!locate) point.hidden = true;
     const foot = make('div', 'line');
     foot.append(read, point);
-    const values = make('div', 'extremes'), multi = make('div', 'multi-readout');
+    const values = make('div', 'extremes'), metrics = make('p', 'line'), multi = make('div', 'multi-readout');
+    metrics.classList.add('cr-wave-metrics');
     board.append(graph, slider, foot, multi);
-    section.append(values, board);
+    section.append(values, metrics, board);
     if (wave.digest) section.append(make('p', 'hash', 'CSV SHA-256　' + text(wave.digest)));
     const ctx = graph.getContext('2d');
     if (!ctx) throw Error('无法创建波形画布，请检查浏览器的 Canvas 2D 支持。');
@@ -643,11 +667,11 @@
       last = t.length - 1,
       axes;
     const unit = () => (text(channel.unit) ? ' ' + text(channel.unit) : '');
-    const sampleText = () => title(channel) + '　t = ' + t[index] + ' s　' + channel.values[index] + unit();
+    const sampleText = () => title(channel) + '　' + axisReading(t[index], xUnit) + '　' + channel.values[index] + unit();
     function update() {
       slider.value = String(index);
       slider.setAttribute('aria-valuetext', sampleText());
-      read.textContent = 't = ' + number(t[index]) + ' s　' + number(channel.values[index]) + unit();
+      read.textContent = axisReading(number(t[index]), xUnit) + '　' + number(channel.values[index]) + unit();
       read.title = sampleText();
       multi.textContent = shared.map((s) =>
         [text(s.name) || '未命名通道', number(s.values[index]), text(s.unit)].filter(Boolean).join(' ')
@@ -660,7 +684,7 @@
         low = Math.min(low, channel.values[i]);
         high = Math.max(high, channel.values[i]);
       }
-      axes = plot(graph, ctx, t[first], t[last], low, high, 's');
+      axes = plot(graph, ctx, t[first], t[last], low, high, xUnit);
       if (!axes) return;
       axes.trace(t, channel.values, axes.ink('trace'), false, first, last);
       axes.cursor(t[index]);
@@ -686,6 +710,8 @@
       shared = channels.slice(0, 6);
       if (!shared.includes(channel)) shared[5] = channel;
       values.replaceChildren();
+      metrics.replaceChildren(...waveMetrics(channel, wave.acSummary));
+      metrics.hidden = !metrics.childElementCount;
       let peak = -1;
       for (const [title, kind, key] of [
         ['最小值', 'min', 'atMin'],
@@ -700,7 +726,7 @@
             : -1;
         const b = btn('', kind);
         const label = Number.isFinite(value) ? number(value) + unit() : '未提供';
-        const at = Number.isFinite(time) ? 't = ' + String(time) + ' s' : '时刻未提供';
+        const at = Number.isFinite(time) ? axisReading(time, xUnit) : timeAxis ? '时刻未提供' : '横坐标未提供';
         b.append(make('small', 'muted', title), make('strong', 'readout', label), make('small', 'at', at));
         b.disabled = i < 0;
         b.title = [
@@ -774,7 +800,7 @@
     return Number.isFinite(change) ? 'Δ ' + (change > 0 ? '+' : '') + reading(number(change), unit) : 'Δ —';
   };
 
-  // Interpolate only between samples of the same trace. Different time grids do not
+  // Interpolate only between samples of the same trace. Different sample grids do not
   // justify pairing by index, and a shorter recording has no value outside its window.
   function valueAt({ t, values }, time) {
     if (time < t[0] || time > t.at(-1)) return;
@@ -791,12 +817,12 @@
 
   function comparisonWaves(records) {
     return records.map(({ record, side }) => {
-      const { t, channels, timeUnit } = waveData(record.geometry?.wave);
+      const { t, channels, xUnit } = waveData(record.geometry?.wave);
       const signals = new Map();
       for (const channel of channels) {
         if (!channel.name) continue;
         // Neither the selector nor the plot may silently pick one of two namesakes.
-        signals.set(channel.name, signals.has(channel.name) ? null : { ...channel, unit: text(channel.unit), timeUnit });
+        signals.set(channel.name, signals.has(channel.name) ? null : { ...channel, unit: text(channel.unit), xUnit });
       }
       const label = record.state === 'sandbox' ? '沙盒 r' + text(record.rev) : version(record);
       return { t, signals, side, label: label || (side === 'base' ? '基线' : '本版') };
@@ -804,7 +830,7 @@
   }
   function differentUnits(base, current) {
     if (base.unit !== current.unit) return [base.unit || '未标', current.unit || '未标'];
-    if (base.timeUnit !== current.timeUnit) return [base.timeUnit, current.timeUnit];
+    if (base.xUnit !== current.xUnit) return [base.xUnit, current.xUnit];
   }
   function compareWave(parent, data, signal, sandbox = false) {
     const current = data.at(-1).signals, base = data[0].signals;
@@ -814,19 +840,19 @@
     for (const { t, signals, side, label } of data) {
       const channel = signals.get(name);
       if (!channel) continue;
-      const { values, unit, timeUnit } = channel;
+      const { values, unit, xUnit } = channel;
       const min = Number.isFinite(channel.min) ? channel.min : values.reduce((a, b) => Math.min(a, b));
       const atMin = Number.isFinite(channel.atMin) ? channel.atMin : t[values.indexOf(min)];
       const max = Number.isFinite(channel.max) ? channel.max : values.reduce((a, b) => Math.max(a, b));
       const atMax = Number.isFinite(channel.atMax) ? channel.atMax : t[values.indexOf(max)];
       const final = Number.isFinite(channel.final) ? channel.final : values.at(-1);
-      traces.push({ t, values, timeUnit, unit, min, atMin, max, atMax, final, side, label });
+      traces.push({ t, values, xUnit, unit, min, atMin, max, atMax, final, side, label });
     }
     if (!traces.length) {
       parent.append(ci('p', 'fallback', '没有可唯一匹配的有效波形，请核对信号名和原始数据。'));
       return;
     }
-    const { unit, timeUnit } = traces.at(-1);
+    const { unit, xUnit } = traces.at(-1);
     if (traces.length === 2 && differentUnits(...traces)) {
       traces.shift();
       parent.append(ci('p', 'notice', '两版单位不一致，仅显示本版，未换算差值。'));
@@ -836,13 +862,14 @@
     }
     const from = Math.min(...traces.map((s) => s.t[0])), to = Math.max(...traces.map((s) => s.t.at(-1)));
     const extent = Math.max(Math.abs(from), Math.abs(to));
-    const [factor, label] = timeUnit === 's'
+    const [factor, label] = xUnit === 's'
       ? [[1, 's'], [1e-3, 'ms'], [1e-6, 'µs'], [1e-9, 'ns'], [1e-12, 'ps']].find(([k]) => extent >= k) || [1, 's']
-      : [1, timeUnit];
-    const timestamp = (time) => 't = ' + reading(number(time / factor), label);
+      : [1, xUnit];
+    const coordinate = (value) => axisReading(number(value / factor), label);
+    const outside = xUnit === 's' ? '超出时间窗' : '超出横轴范围';
     const box = ci('figure', 'plot'), legend = ci('figcaption', 'legend');
     const canvas = ci('canvas', 'wave'), readout = ci('output', 'cursor');
-    const hint = '移动指针、轻触波形或用方向键读数 · 样点之间按直线插值';
+    const hint = '移动指针、轻触波形或用方向键读数 · 样点之间按直线插值' + (xUnit === 's' ? '' : ' · 横轴单位 ' + xUnit);
     canvas.tabIndex = 0;
     canvas.setAttribute('aria-label', name + ' 波形，基线虚线，本版实线。用左右方向键移动游标。');
     legend.append(ci('strong', 'signal', name + (unit ? ' (' + unit + ')' : '')));
@@ -857,7 +884,7 @@
       for (const trace of traces) {
         const time = at ? trace[at] : trace.t.at(-1);
         const cell = ci('span', trace.side, trace.label + '  ' + reading(number(trace[key]), unit));
-        if (Number.isFinite(time)) cell.append(ci('small', 'time', timestamp(time)));
+        if (Number.isFinite(time)) cell.append(ci('small', 'time', coordinate(time)));
         row.append(cell);
       }
       if (traces.length === 2) row.append(ci('b', 'delta', delta(traces[0][key], traces[1][key], unit)));
@@ -904,9 +931,9 @@
         readout.textContent = hint;
         return;
       }
-      readout.replaceChildren(ci('span', 'time', timestamp(time)));
+      readout.replaceChildren(ci('span', 'time', coordinate(time)));
       traces.forEach((trace, i) => readout.append(ci('span', trace.side,
-        trace.label + '  ' + (Number.isFinite(values[i]) ? reading(number(values[i]), unit) : '超出时间窗'))));
+        trace.label + '  ' + (Number.isFinite(values[i]) ? reading(number(values[i]), unit) : outside))));
       if (values.length === 2) readout.append(ci('b', 'delta', delta(values[0], values[1], unit)));
       if (traces.some((s, i) => Number.isFinite(values[i]) && !s.t.includes(time)))
         readout.append(ci('small', 'hint', '线性插值'));
@@ -1348,6 +1375,7 @@
     const peer = d.origin === 'peer';
     const sandbox = d.state === 'sandbox', sketch = d.state === 'sketch';
     const readOnly = Boolean(sketch || peer || actions?.readOnly);
+    const canPromote = !readOnly && sandbox && handler('promoteBaseline');
     const demand = !sketch && !sandbox && readOnly && handler('ask');
     const isCandidate = !readOnly && d.state === 'proposed';
     const canDecide = isCandidate && handler('decide');
@@ -1394,6 +1422,7 @@
       if (msg) status.scrollIntoView({ block: 'nearest' });
     }
     const buttons = [];
+    let promoteBtn = null;
     async function perform(fn, { completion = false, preserveSource = false, leaveMessage } = {}) {
       if (disposed || busy) return;
       if (leaveMessage && hasReviewDraft()) {
@@ -1466,6 +1495,15 @@
       };
       tools.append(wide);
     }
+    if (canPromote) {
+      const promote = btn('⚡ 一键晋升为模块基线', 'promoteBaseline');
+      promoteBtn = promote;
+      promote.onclick = () => {
+        if (!promote.disabled && unchanged()) perform(actions.promoteBaseline, { completion: true });
+      };
+      tools.append(promote);
+      buttons.push(promote);
+    }
     commands.push(['close', '返回']);
     for (const [name, caption] of commands) {
       if (!handler(name) || (readOnly && ['revise', 'restore', 'coSync'].includes(name))) continue;
@@ -1487,7 +1525,8 @@
       make(
         'span',
         '',
-        sandbox ? '仅保存在本机，不影响正式留版。同步时会随需求附上所选推演稿的示意副本。'
+        canPromote ? '沙盒稿仅保存在本机。晋升后，此稿将成为模块基线，请先核对版本和验证结果。'
+          : sandbox ? '仅保存在本机，不影响正式留版。同步时会随需求附上所选推演稿的示意副本。'
           : sketch ? '随单示意仅供参考，请由负责人独立核实后再提交候选。'
           : offline ? '离线副本只反映导出时的版本与意见，不具备工程签核效力。'
           : '接收仅适用于此版受控材料，不会修改工程库，也不构成工程签核。',
@@ -1589,6 +1628,8 @@
     const approve = btn('接收本版材料', 'approve'),
       back = btn('退回修订', 'return'),
       next = btn('交给 AI 继续', 'continue');
+    const backAndNext = canDecide && handler('returnAndContinue')
+      ? btn('↩ 退回并起草 AI 复验', 'returnAndContinue') : null;
     const marker = make('div', 'target');
     const quick = make('div', 'quick'),
       pickLabel = make('span', 'focus'),
@@ -1667,6 +1708,7 @@
       const locked = busy || finished;
       for (const b of buttons)
         b.disabled = busy || ((finished || outdated) && !['close', 'download'].includes(b.dataset.review));
+      if (promoteBtn) promoteBtn.disabled = busy || finished || outdated || failed || stale || d.sourceCurrent === false || actions?.current === false;
       refreshVerification?.();
       if (sourcePanel) sourcePanel.section.inert = busy;
       note.disabled = consent.disabled = ack.disabled = shared.disabled = locked;
@@ -1681,6 +1723,7 @@
       }
       const ready = reviewReady() && !locked;
       back.disabled = !(ready && consent.checked && valid && unchanged() && d.state === 'proposed');
+      if (backAndNext) backAndNext.disabled = back.disabled;
       approve.disabled =
         back.disabled ||
         failed ||
@@ -1807,6 +1850,14 @@
         approve.onclick = () => decide('approve');
         back.onclick = () => decide('return');
         row.append(back, approve);
+        if (backAndNext) {
+          backAndNext.onclick = () => {
+            refresh();
+            if (!backAndNext.disabled && canDecide && !finished)
+              perform(() => actions.returnAndContinue(note.value.trim()), { completion: true });
+          };
+          row.append(backAndNext);
+        }
         panel.append(row);
       }
       if (handler('continueWith')) {

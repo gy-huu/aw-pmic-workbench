@@ -348,7 +348,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <p>使用 <code>spectre_to_aw_csv.py</code> 读取 PSF ASCII、ViVA / ADE .vcsv、常规 CSV 或 ASCII print 表。二进制 PSF 先在 ViVA 导出实数瞬态。每组 X 轴都须明确为时间轴并标注时间单位。<code>--dialect auto</code> 采用 Spectre 倍率（<code>1M</code> 为一百万，<code>1m</code> 为千分之一），SPICE 表请指定 <code>--dialect spice</code>。多组 X,Y 在共同区间按时间并集线性插值。截窗参数始终用秒，输出时间列可选 s、ms、us、ns。</p>
 <p>PSF ASCII 时间轴按 <code>SWEEP</code> 引用的 <code>TYPE</code> 单位缩放。若两处时间单位冲突，或 ViVA 注释与显式列头的通道名、量纲或倍率矛盾，转换会中止。请核对原始导出设置。</p>
 <div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 &quot;$TOOLS/spectre_to_aw_csv.py&quot; --input tran.tran.tran --output tran.csv --format auto --signals VIN,VOUT,ILOAD --time-unit us --tstart 0 --tstop 2e-4 --max-rows 50000 --sim-condition &quot;TT 27C VIN 5V&quot; --write-source-meta</code></pre></div>
-<div class="gridwrap"><table><thead><tr><th scope="col">检查项</th><th scope="col">限制与动作</th></tr></thead><tbody><tr><td>图纸</td><td><code>aw.design.geometry.v1</code>，Y 轴向上，图元和实例合计 ≤ 30,000。也允许只提交含有效 <code>wave</code> 摘要（<code>aw.core.wave.v1</code>）的审阅材料，无需图元或实例。几何 JSON 最大嵌套深度为 24 层（根为 0），总节点数不超过 600,000。几何含波形摘要 ≤ 8 MiB，完整随单示意稿 ≤ 4 MiB</td></tr><tr><td>波形</td><td>UTF-8 CSV，时间严格递增，1～8 个有限数值通道，2～100,000 行样本，≤ 8 MiB。<code>spectre_to_aw_csv.py</code> 遇到重复时间戳会告警并保留最后值。网页直接上传 CSV 时严格拒绝重复时间戳。</td></tr><tr><td>复查</td><td>降采样保护去重与截窗后的各通道全局 min/max 时刻。核对 <code>tran.csv.source.json</code> 原始 SHA-256 与秒制极值。界面摘要最多 600 点，局部脉宽须回原波形</td></tr></tbody></table></div>
+<div class="gridwrap"><table><thead><tr><th scope="col">检查项</th><th scope="col">限制与动作</th></tr></thead><tbody><tr><td>图纸</td><td><code>aw.design.geometry.v1</code>，Y 轴向上，图元和实例合计 ≤ 30,000。也允许只提交含有效 <code>wave</code> 摘要（<code>aw.core.wave.v1</code>）的审阅材料，无需图元或实例。几何 JSON 最大嵌套深度为 24 层（根为 0），总节点数不超过 600,000。几何含波形摘要 ≤ 8 MiB，完整随单示意稿 ≤ 4 MiB</td></tr><tr><td>波形</td><td>UTF-8 CSV，横轴严格递增（支持瞬态时间 <code>s/ms/us/ns/ps</code>、AC 频率 <code>freq [Hz/kHz/MHz/GHz]</code> 及直流温度/电压/电流扫描），1～8 个有限数值通道，2～100,000 行样本，≤ 8 MiB。网页直接上传 CSV 时严格拒绝重复时间戳。瞬态自动提取尾段 20% 稳态均值、纹波与建立时间，AC 自动提取 DC 增益、UGB、PM 与 GM。</td></tr><tr><td>复查</td><td>降采样保护去重与截窗后的各通道全局 min/max 时刻。核对 <code>tran.csv.source.json</code> 原始 SHA-256 与秒制极值。界面摘要最多 600 点，局部脉宽须回原波形</td></tr></tbody></table></div>
 <h3>第三步：取回 Windows 审阅</h3>
 <p>在 Linux 检查图名、网名、信号名和自由文本，确认已脱敏。<code>--strip-source-meta</code> 把图纸定位信息分开保存，<code>--write-source-meta</code> 另存波形来源和极值。<code>raw.json</code> 和所有 <code>.source.json</code> 旁路文件只留在导出端本地，不回传、不共享。</p>
 <p>在 Windows 的空接收目录打开 PowerShell，只取回生成的审阅件。末尾的 <code>.</code> 表示当前目录。只导出一项时删去另一项，网表框图则把 <code>review.json</code> 换成 <code>block.json</code>。</p>
@@ -392,11 +392,11 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <tr><td><strong>L2 模块级任务</strong>（<code>module</code>）</td><td>先锁定内部节点，明确模块内部信号流、直流工作点与阻抗分配契约。</td><td>拆成 2～6 个内部小模块或子支路并行设计。独立审查岗复算 <code>aw-calc</code>，核对各支路接回后能否满足节点契约。</td></tr>
 <tr><td><strong>L3 小模块优化</strong>（<code>subblock_opt</code>）</td><td>先记录现有方案的性能基线和瓶颈，统一硬边界、测试工况与评价指标。</td><td>3～6 个通用电路或版图 Agent 并行竞标，分别评估方案A、方案B、方案C 等不同优化路线。独立审查岗定量比选，交由工程师拍板。</td></tr>
 </tbody></table></div>
-<p><strong>L3 如何优中选优</strong>　独立审查岗（砚衡 <code>tech_challenge</code>）统一复算各方案的 <code>aw-calc</code> 算式，淘汰违反硬边界的方案，输出《多方案定量横向比选与优中选优报告》。工程师对照同一工况下的指标矩阵，核查首选方案、备选方案、淘汰依据及最小 Spectre/Virtuoso 回验步骤，再决定采用哪条路线。</p>
+<p><strong>L3 如何优中选优与螺旋闭环</strong>　独立审查岗（砚衡 <code>tech_challenge</code>）统一复算各方案的 <code>aw-calc</code> 算式，淘汰违反硬边界的方案，输出《多方案定量横向比选与优中选优报告》及结构化 <code>aw-verdict</code> 裁决卡。作业详情页顶部自动展示「L3 多方案裁决台」，工程师可对照指标或手工改选方案，一键执行「✅ 采纳此方案 → 落验证沙盒」「🚀 仅带胜出方案深化下一轮」与「🛡 沉淀淘汰方案为反例卡」（后续同模块任务会自动反向召回反例，防止重走死胡同）。3～6 个同质 Agent 在底层 6 路并发池中真并行同步推演。</p>
 <p><strong>示例</strong>　要降低 Buck 的 SW 节点尖峰，可让方案A调整栅极电阻，方案B采用分段驱动，方案C增加缓冲电路。在相同输入电压、负载和温度下，比较尖峰电压、开关损耗与死区裕量。</p>
 <h4>按子任务自动瘦身上下文与交接</h4>
 <ul>
-<li><strong>预览工作包</strong>　为每个子任务填写不同的标题和明确的目标。系统按各 Agent 所领的子模块或竞标方案，自动匹配最多 6 条高相关可选经验卡。常驻硬边界规则与手选卡完整保留，不占这 6 条名额。本人知识卡仍须逐张手动授权。</li>
+<li><strong>预览工作包</strong>　为每个子任务填写不同的标题和明确的目标。本项目已核实生效的硬边界规则（<code>rule</code>）与定量规格指标（<code>target</code>）均全量常驻随附，不占可选名额；若已有 L1 系统架构，下游 L2/L3 任务自动按模块注入定量接口契约与 <code>Verilog-A</code> 端口骨架（项目架构页亦可一键下载 <code>.va</code> 文件，并明确区分「AI 复核完成（待仿真）」与「工程已验证架构」）。低频标签、预算与只读目录（含显式授权的 Windows 映射网络工程盘如 <code>Z:\</code>）收敛在「高级工作包与只读目录设置」。本人知识卡仍须逐张手动授权。</li>
 <li><strong>核对交接</strong>　上游交付超过 1200 字时，系统自动提炼核心结论与风险摘要，同时 <strong>100% 原样保留</strong> <code>Verilog-A</code> 行为模型代码框（<code>veriloga</code> 或 <code>verilog</code>）和 <code>aw-calc</code> 算式复算块，方便下游复用模型、核对算式。</li>
 </ul>
 <h3>把已有交付存入项目架构</h3>
@@ -413,7 +413,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <li>点「预览各岗工作包」，核对所选 AI 模型、知识版本、可用和预载的技能、资料外发范围、工程目录和调用上限，再确认派工。只读文件的片段也可能进入模型，请仅选允许外发的目录。</li>
 <li>在步骤轨迹和冻结的知识包中核对实际引用。运行中二次查库不会自动取得未选的本人知识。遇到选择题，从「待拍板」或主控台「待你处理」查看各项风险，按单选或多选规则提交。缺条件时先补证。</li>
 <li>在有交付的步骤点「追问」或「退回修改」，伴随式面板可停靠在左侧、下方或右侧，便于对照原文填写意见。要复用单步成果，在已完成的步骤点「提炼小型知识卡」，保留工况与证据后送入待核区。</li>
-<li>交付末尾的 <code>aw-calc</code> 公式块由本机复算。下例为理想 Buck 占空比，先统一单位。每份正文最多一个 JSON 数组，1～32 行，容差为非负绝对值。算术通过仍需复核公式假设、输入与工况。</li>
+<li>交付末尾的 <code>aw-calc</code> 公式块由本机复算（支持四则、整数幂、常量 <code>pi</code> 及初等函数 <code>sqrt/ln/log10/exp/atan/sin/cos</code>）。下例为理想 Buck 占空比，先统一单位。每份正文最多一个 JSON 数组，1～32 行，容差为非负绝对值。算术通过仍需复核公式假设、输入与工况。</li>
 </ol>
 <div class="snippet"><div><span>AW-CALC</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>```aw-calc
 [{&quot;label&quot;:&quot;理想占空比&quot;,&quot;expression&quot;:&quot;1.2/5&quot;,&quot;claimed&quot;:&quot;0.24&quot;,&quot;unit&quot;:&quot;1&quot;,&quot;tolerance&quot;:&quot;0&quot;}]
@@ -431,7 +431,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 </ul>
 <h3>独立后仿微调与联合回验</h3>
 <p>在「图纸与验证 → 本机跨模块沙盒」建立 <code>S-*</code>。可参考同事只读镜像，在独立工程副本做寄生提取或后仿验证，导入同工况波形与参数差异。未获原工程写入授权时只提出微调建议。保存沙盒不会覆盖负责人基线，也不会自动启动 EDA。</p>
-<ul><li>本方负责该域时，点「以此沙盒稿起草工程候选版」，复核附件、参数与验证记录后再提交审阅。起草不会自动批准。</li>
+<ul><li>未开启团队协同的单人项目可直接点「⚡ 一键晋升基线」将验证无误的沙盒稿设为当前模块设计基线；本方负责该域时，也可点「以此沙盒稿起草工程候选版」（主基线升版后自动重算参数差异），并在审阅页用「↩ 退回并起草 AI 复验」一键接力优化。</li>
 <li>需要其他域配合时，点「发送沙盒示意稿与协同需求」，核对目标域和随单示意稿，可另选本方正式新版一并交接。随单示意稿须控制在 4 MiB 内。负责人接单、核验、采纳为候选并另行批准，绑定新版交接后由发起人对照回验。断线先看主机、协同端口、防火墙和时钟，再点「立即同步」。</li></ul>
 </section>
 <section id="ch08" aria-labelledby="h08">

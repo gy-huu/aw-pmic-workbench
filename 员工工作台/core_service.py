@@ -7,6 +7,7 @@ from contextlib import ExitStack, nullcontext
 import copy
 from functools import cache
 import hashlib
+import inspect
 from itertools import chain, islice, zip_longest
 import json
 import logging
@@ -1506,38 +1507,77 @@ def _small_cards(rows, pmic_only):
     return result
 
 
-def _split_into_small_cards(text):
-    """Extract self-contained prose from the selection without promoting spec tables to findings."""
-    text = re.sub(r"```.*?(?:```|\Z)", "", text, flags=re.S)
+_QUANTITY = re.compile(r"(?<![a-zA-Z0-9_])\d")
+
+
+def _table_prose(lines, *, for_cards=False, convert=True):
+    """Map table lines to labeled, quantitative excerpts. Omit separators and unsupported rows."""
+    def cells(line):
+        return [cell.strip() for cell in line.strip().removeprefix("|").removesuffix("|").split("|")]
+
     # GFM tables can omit their leading and trailing pipes.
-    lines = text.splitlines()
-    tables = set()
+    tables = {}
+    headers = []
     for i, line in enumerate(lines):
         if "|" in line and re.fullmatch(r"[ \t|:-]+", line) and "---" in line:
-            tables.update((i - 1, i))
+            headers = cells(lines[i - 1]) if i else []
+            tables[i - 1] = tables[i] = ""
         elif line.lstrip().startswith("|") or ("|" in line and i - 1 in tables):
-            tables.add(i)
-    prose_only = "\n".join(line for i, line in enumerate(lines) if i not in tables)
+            tables[i] = ""
+            if not convert or not _QUANTITY.search(line):
+                continue
+            values = cells(line)
+            if for_cards and (not 2 <= len(values) <= 5 or _GOAL_PART.search(line)
+                              or any(re.search(r"型号|料号|SKU", h, re.I) for h in headers)):
+                continue
+            labels = headers if len(headers) == len(values) else [""] * len(values)
+            tables[i] = " · ".join(f"{k}：{v}" if k else v for k, v in zip(labels, values) if v)
+        else:
+            headers = []
+    return tables
+
+
+def _split_into_small_cards(text, *, pmic_only=True):
+    """Extract self-contained prose and simple engineering rows from the selection."""
+    text = re.sub(r"```.*?(?:```|\Z)", "", text, flags=re.S)
+    lines = text.splitlines()
+    tables = _table_prose(lines, for_cards=True, convert=pmic_only)
+    prose_lines = []
+    for i, line in enumerate(lines):
+        if i not in tables:
+            prose_lines.append(line.replace("|", " · ") if pmic_only else line)
+        elif tables[i]:
+            # The winner and a rejected alternative can occupy consecutive rows.
+            if tables.get(i - 1):
+                prose_lines.append("")
+            prose_lines.append(tables[i])
+    prose_only = "\n".join(prose_lines)
     cards = []
+    title = ""
     for section in re.split(r"(?m)(?=^#{1,6}[ \t]+|^[ \t]*(?:[-*]|\d+[.、])[ \t]+)|\n[ \t]*\n", prose_only):
         section = section.strip()
         if not section:
             continue
         heading = re.match(r"^#{1,6}\s+(.+)", section)
-        title = heading[1] if heading else ""
+        # A heading can be separated from its evidence by a blank line or a bullet.
+        if heading or not pmic_only:
+            title = heading[1] if heading else ""
         prose = section[heading.end():].strip() if heading else section
         if not prose:
             continue
+        counter = pmic_only and re.search(r"反例|淘汰|越界|失效边界|死因|证伪|不采纳|失败原因", f"{title}\n{prose}")
         if len(prose) > 700:
             # Avoid silently turning a truncated sentence into an engineering conclusion.
             boundary = max(prose.rfind(end, 0, 650) for end in ("。", "！", "？", "\n"))
             prose = prose[:boundary + 1 if boundary >= 0 else 650] + "…（节选，须回查原文完整条件。）"
-        cards.append(dict(kind="lesson", title=title or re.split(r"[。！？\n]", prose, 1)[0][:60],
-                          body=prose, scope="原文节选，复用前请核对工况、机理、反例和验证方法。", tags=["工程经验"]))
+        cards.append(dict(kind="counterexample" if counter else "lesson",
+                          title=title or re.split(r"[。！？\n]", prose, 1)[0][:60],
+                          body=prose, scope="原文节选，复用前请核对工况、机理、反例和验证方法。",
+                          tags=["失效反例" if counter else "工程经验"]))
         if len(cards) == 6:
             break
     if not cards and tables:
-        # Table-only selections have no narrative conclusions. Supply a review method, not inferred results.
+        # Leave part-specific ratings and complex tables in the source.
         topic = _goal_topic(text) or "规格参数"
         cards.append(dict(kind="note", title=topic + "的复核方法", tags=["验证方法"],
                           scope="仅供核对原表，尚未验证。",
@@ -1560,7 +1600,7 @@ def _delivery_cards(detail, pmic_only, normalizer):
             continue
         if cards := _small_cards(rows, pmic_only):
             return cards
-    cards = _small_cards(_split_into_small_cards(text), pmic_only)
+    cards = _small_cards(_split_into_small_cards(text, pmic_only=pmic_only), pmic_only)
     if not cards:
         cards = _small_cards([normalizer(detail)], pmic_only)
     need(cards, "本次交付未包含可复用的知识正文。")
@@ -1952,7 +1992,7 @@ def _template_basis(rows):
         elif label in ("设计参数", "申报变更"):
             before = f"{item['before']} → " if "before" in item else ""
             text = f"{label} {item['name']} = {before}{item['after']} {item['unit']}".rstrip()
-        elif label in ("原理图实例", "版图实例", "波形，时间单位 s"):
+        elif label in ("原理图实例", "版图实例", "AC环路摘要") or label.startswith("波形，"):
             text = label + " " + core_basis.wire(item)
         else:
             continue
@@ -2172,6 +2212,61 @@ _INLINE_MARKUP = re.compile(r"\*\*|__|`")
 def _plain_milestone_line(line):
     line = _INLINE_MARKUP.sub("", line).strip()
     return re.sub(r"^(?:[-*+•]\s+|\d+[.)、](?!\d)\s*)", "", line).strip()
+
+
+def _module_terms(key, name):
+    stem = re.sub(r"[（(][^）)]*[）)]", "", name).strip()
+    stem = re.sub(r"^(?:M\d+|模块\s*\d+)\s*[：:、.-]?\s*", "", stem, flags=re.I)
+    stem = re.sub(r"(?:模块|单元|电路|设计)+$", "", stem).strip()
+    aliases = re.findall(r"[（(]\s*([A-Za-z][\w-]+)\s*[）)]", name)
+    return [term for term in (name, stem, key, *aliases) if term]
+
+
+def _module_pattern(terms):
+    # Match "EA" in "优化EA模块" and "ea_model", but not in "MEAN".
+    patterns = []
+    for term in dict.fromkeys(terms):
+        left = r"(?<![a-zA-Z0-9])" if term[0].isascii() and term[0].isalnum() else ""
+        right = r"(?![a-zA-Z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
+        patterns.append(left + re.escape(term) + right)
+    return re.compile("|".join(patterns), re.I)
+
+
+def _module_limits(markdown, names, signals):
+    """Use explicit module rows and sections first, then rows for distinctive signals."""
+    prose = _REPORT_FENCE.sub("\n", markdown).splitlines()
+    tables = _table_prose(prose)
+    in_section = False
+    by_signal = []
+    for i, raw in enumerate(prose):
+        line = _plain_milestone_line(tables.get(i, raw))
+        if re.match(r"^#{1,6}\s+", line):
+            in_section = bool(names.search(line))
+        elif _QUANTITY.search(line):
+            if in_section or names.search(line):
+                yield line
+            elif len(by_signal) < 3 and any(s.search(line) for s in signals):
+                by_signal.append(line)
+    yield from by_signal
+
+
+def _module_interfaces(markdown, names, signals):
+    """Keep only the interface declarations of relevant Verilog-A modules."""
+    for fence in _REPORT_FENCE.finditer(markdown):
+        code = fence[0][3:-3].strip()
+        if not re.match(r"verilog-?a\b", code, re.I):
+            continue
+        code = re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+        for header, name, body in re.findall(r"\b(module\s+([\w$]+)[^;]*);(.*?)\bendmodule\b", code, re.S):
+            if not (names.search(name) or sum(bool(s.search(header)) for s in signals) >= 2):
+                continue
+            declarations = [header]
+            for part in body.split(";"):
+                if re.match(r"\s*analog\b", part):
+                    break
+                if re.match(r"\s*(?:input|output|inout|electrical|parameter)\b", part):
+                    declarations.append(part)
+            yield " ".join("; ".join(declarations).split()) + "; endmodule"
 
 
 def _mission_intent(mission):
@@ -2874,6 +2969,18 @@ class CoreService:
                 version.update(status=architecture["status"], riskCount=len(architecture["openRisks"]))
                 architecture.update(goalOutdated=outdated, currentGoalRev=goal_rev, updatedSpecs=changed)
 
+    def _has_approved_engineering_evidence(self, pid):
+        return any(
+            item.get("state") == "approved" and item.get("isCurrent")
+            and not any(check.get("status") == "failed" for check in item.get("checks", ()))
+            for item in self.reviews.gate.view(pid)
+        )
+
+    @staticmethod
+    def _mark_engineering_verified(items, approved):
+        for item in items:
+            item["engineeringVerified"] = bool(item.get("status") == "verified" and approved)
+
     def _version_tag(self, view, runs, models=None):
         stats = view["archiveStats"]
         return core_jobs.fingerprint(
@@ -2906,6 +3013,11 @@ class CoreService:
                 self._architecture_updates(data, data["architectures"], runs=runs, check_basis=check_basis)
             snapshot = [models, collaboration]
             if self.pmic_only:
+                if data["architectures"]:
+                    # A review decision can change the derived flag without a new architecture revision.
+                    approved = (any(a["status"] == "verified" for a in data["architectures"])
+                                and self._has_approved_engineering_evidence(selected))
+                    snapshot.append(approved)
                 cross_runs = self._cross_project_runs(data["projects"])
                 data["crossProjectRuns"] = cross_runs
                 snapshot.append([(r["runId"], r["state"], r["updatedAt"], r["hasAsking"]) for r in cross_runs])
@@ -2940,6 +3052,7 @@ class CoreService:
                 latest = data["architectures"][0]
                 architecture = self.store.architecture_snapshot(selected, latest["rev"])
                 self._project_latest_architecture(latest, architecture)
+                self._mark_engineering_verified(data["architectures"], approved)
             # Never send other projects' goals or the body of a long record in the list.
             data["projects"] = [dict(id=p["id"], name=p["name"], rev=p["rev"]) for p in data["projects"]]
             for card in data["cards"]:
@@ -4259,6 +4372,89 @@ class CoreService:
             self._protect_material(bindings)
         return bindings
 
+    def _extract_module_architecture_contract(self, arch, task_text, subtask_text=""):
+        """Select read-only IC boundaries from one saved architecture, without synthesizing links."""
+        topology = arch.get("topology") or {}
+        if not isinstance(topology, dict):
+            return ""
+
+        def records(field):
+            rows = topology.get(field)
+            if isinstance(rows, list):
+                yield from (row for row in rows if isinstance(row, dict))
+
+        task = f"{task_text}\n{subtask_text}"
+        blocks, matches, by_signal = {}, [], []
+        signal_owners = collections.defaultdict(set)
+        for block in records("blocks"):
+            key, name = _topology_text(block.get("id"), 48), _topology_text(block.get("name"))
+            summary = _topology_text(block.get("summary"), 240)
+            if (not key or not name or _external_module(key.lower(), name, summary)
+                    or re.fullmatch(r"(?:电感\s*)?L\d+(?:\s*电感)?", name, re.I)):
+                continue
+            blocks[key] = name
+            terms = _module_terms(key, name)
+            signals = _topology_signals(block.get("signals"))
+            for signal in signals:
+                signal_owners[signal.casefold()].add(key)
+            row = key, terms, signals, summary
+            if _module_pattern(terms).search(task):
+                matches.append(row)
+            else:
+                hits = {s.casefold() for s in signals if _module_pattern([s]).search(task)}
+                if len(hits) >= 2:
+                    by_signal.append((row, hits))
+
+        # Shared pins alone should not pull in neighbours of an explicitly named module.
+        named = {key for key, *_ in matches}
+        matches.extend(row for row, hits in by_signal if any(signal_owners[s].isdisjoint(named) for s in hits))
+        lines = [f"项目架构 V{arch['rev']}《{arch['title']}》边界："]
+        if not matches:
+            if title := _topology_text(topology.get("title"), 120):
+                lines.append(title)
+            application = topology.get("application")
+            if isinstance(application, dict):
+                lines.extend(f"{k.upper()} {v}" for k in ("vin", "vout", "fsw")
+                             if (v := _topology_text(application.get(k), 120)))
+            if blocks:
+                lines.append("片内模块：" + "、".join(islice(blocks.values(), 10)))
+        else:
+            ids = {key for key, *_ in matches}
+            details, links = [], []
+            for key, _, signals, summary in matches:
+                pins = "、".join(signals)
+                if len(pins) > 320:
+                    signals = sorted(signals, key=lambda s: not _module_pattern([s]).search(task))
+                    pins = "、".join(signals[:8]) + "…"
+                pins = "信号 " + pins if pins else ""
+                details.append(" · ".join(filter(None, (blocks[key], summary, pins))))
+            for flow in records("flows"):
+                start, end = (_topology_text(flow.get(k), 48) for k in ("from", "to"))
+                if start in blocks and end in blocks and (start in ids or end in ids):
+                    label = _topology_text(flow.get("label"))
+                    links.append(f"{blocks[start]} → {blocks[end]}" + (f" · {label}" if label else ""))
+
+            names = _module_pattern(term for _, terms, _, _ in matches for term in terms)
+            signals = [_module_pattern([s]) for s, owners in signal_owners.items() if owners <= ids]
+            markdown = arch.get("markdown") or ""
+            limits = islice(_module_limits(markdown, names, signals), 3)
+            interfaces = _module_interfaces(markdown, names, signals)
+            # Give each kind of boundary room even for a block with many connections.
+            for group in zip_longest(details, links, limits, interfaces):
+                lines.extend(line for line in group if line)
+
+        # Never truncate a quantitative statement into a different constraint.
+        snippet = ""
+        for line in dict.fromkeys(lines):
+            line = line.replace("|", " · ").strip()
+            if len(snippet) + len(line) + 1 <= 1100:
+                snippet += line + "\n"
+        snippet = snippet.strip()
+        try:
+            return "" if core_export._private_material(snippet) else self._protect_material(snippet)
+        except ValueError:
+            return ""
+
     def preview(self, d, *, grants=None, _dispatch=False):
         with self.desk.lock:
             self._ensure_task_access(d.get("projectId") if type(d) is dict else None)
@@ -4270,6 +4466,13 @@ class CoreService:
             self._ensure_task_access(pid)
             view = self._live_view(pid, allow_unreadable=True)[0]
             skills = self._skill_bindings(d, roles)
+            latest_arch = None
+            if (self.pmic_only and flow == "design" and task_tier in ("module", "subblock_opt")
+                    and self.store.list_architectures(pid)):
+                latest_arch = self.store.get_architecture(pid)["architecture"]
+        accepts_contract = (latest_arch
+                            and "architecture_contract" in inspect.signature(core_context.build_context).parameters)
+        contracts = {}
         embedded = "demandId" in d and task.endswith("\n回验条件\n" + accept)
         context_task = task + ("\n本轮验收要求 " + accept if accept and not embedded else "")
         lookup = {c["id"]: c for c in view["cards"]}
@@ -4318,8 +4521,7 @@ class CoreService:
                 context_options["subtask"] = f"{step_subtask} {goal}"
             elif worker == "tech_challenge" and task_tier == "subblock_opt":
                 goal = "独立复算各候选方案 aw-calc 与物理边界，淘汰越界方案，输出《多方案定量横向比选与优中选优报告》供工程师拍板。"
-            pack = core_context.build_context(
-                view,
+            context_options.update(
                 task=context_task,
                 role=worker,
                 budget=d.get("budget", 3200),
@@ -4330,8 +4532,18 @@ class CoreService:
                 notes=d.get("notes"),
                 auto=flow != "distill",
                 pmic_only=self.pmic_only,
-                **context_options,
             )
+            if accepts_contract:
+                subtask = context_options.get("subtask", step_subtask)
+                if subtask not in contracts:
+                    contracts[subtask] = self._extract_module_architecture_contract(latest_arch, task, subtask)
+                if contracts[subtask]:
+                    context_options["architecture_contract"] = contracts[subtask]
+            pack = core_context.build_context(view, **context_options)
+            if ("architecture_contract" in context_options
+                    and any(_BUDGET_OVERFLOW_RE.match(b) for b in pack["blockers"])):
+                del context_options["architecture_contract"]
+                pack = core_context.build_context(view, **context_options)
             if step_subtask:
                 pack["subtask"] = step_subtask
             role = team.ROLES.get(worker)
@@ -4551,6 +4763,10 @@ class CoreService:
                 runs = self._runs(view, check_basis) if any(v["runId"] for v in data["versions"]) else ()
                 self._architecture_updates(view, data["versions"], data["architecture"],
                                            runs=runs, check_basis=check_basis)
+                if self.pmic_only:
+                    self._mark_engineering_verified(
+                        [*data["versions"], data["architecture"]], self._has_approved_engineering_evidence(pid)
+                    )
             return self._protect_material(dict(ok=True, **data))
 
     def _adopt_shared_architecture(self, d):
@@ -4847,7 +5063,7 @@ class CoreService:
             # No model diagnostics or untrusted response fields enter the knowledge library.
             cards = []
         if not cards:
-            cards = _small_cards(_split_into_small_cards(text), self.pmic_only)
+            cards = _small_cards(_split_into_small_cards(text, pmic_only=self.pmic_only), self.pmic_only)
         need(cards, "未找到可复用的文字，请选择原理说明、反例或验证方法。")
         return [dict(c, source=provenance) for c in cards], source, engine
 

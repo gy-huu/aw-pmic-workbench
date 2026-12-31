@@ -252,7 +252,7 @@ def geometry_check(data):
         require(
             type(wave) is dict
             and wave.get("schema") == "aw.core.wave.v1"
-            and wave.get("unit") == "s"
+            and wave.get("unit") in ("s", "Hz", "°C", "V", "A")
             and type(wave.get("t")) is list
             and 2 <= len(wave["t"]) <= 600
             and type(wave.get("count")) is int
@@ -264,9 +264,22 @@ def geometry_check(data):
         ts = wave["t"]
         require(
             all(core_basis.number(t) for t in ts) and all(ts[i] > ts[i - 1] for i in range(1, len(ts))),
-            "波形时间必须严格递增。",
+            "波形时间必须严格递增。" if wave["unit"] == "s" else "波形横轴必须严格递增。",
         )
+        if wave["unit"] == "Hz":
+            require(ts[0] > 0, "频率必须大于零。")
+        if "acSummary" in wave:
+            summary = wave["acSummary"]
+            require(
+                type(summary) is dict
+                and set(summary) <= {"dcGainDb", "ugbHz", "phaseMarginDeg", "gainMarginDb"}
+                and all(core_basis.number(v) for v in summary.values()),
+                "AC 环路摘要仅接受指定指标的有限数值。",
+            )
         for channel in core_basis.wave_channels(wave):
+            for key in ("steadyMean", "steadyRipplePp", "settlingTime", "bandwidth3dBHz"):
+                if key in channel:
+                    require(core_basis.number(channel[key]), "波形统计量须为有限数值。")
             require(
                 type(channel.get("values")) is list
                 and len(channel["values"]) == len(ts)
@@ -659,7 +672,7 @@ class Reviews:
 
     def _valid(self, pid, data, *, delivery=None):
         # Walk the pinned inputs once, including the jobs behind referenced drawings.
-        live_runs = None
+        runs_by_id = None
         seen = set()
         while True:
             if data.get("origin") == "peer":
@@ -679,13 +692,25 @@ class Reviews:
             delivery = None  # The exported result belongs only to the first job.
             if not r or r["version"] != data.get("sourceRev") or digest != data.get("sourceHash"):
                 return False
-            if live_runs is None:
-                live_runs = {
-                    run["id"] for run in self.core._runs(self.core.view(pid))
-                    if not run["stale"] and run["state"] in ("done", "approved")
+            if runs_by_id is None:
+                runs_by_id = {
+                    run["id"]: run for run in self.core._runs(self.core.view(pid)) if not run["stale"]
                 }
-            if t.get("coreRun") not in live_runs:
+            run = runs_by_id.get(t.get("coreRun"))
+            if run is None:
                 return False
+            if run["state"] not in ("done", "approved"):
+                if run["state"] != "review" or t.get("phase") != "work":
+                    return False
+                # A finding on an eliminated scheme can keep the whole run in review.
+                checks = [s for s in run.get("steps", ()) if s.get("phase") == "check"]
+                if not any(s.get("state") in ("done", "approved", "review") for s in checks):
+                    return False
+                if any(
+                    t["id"] in (self.core.desk.rows.get(s["id"], {}).get("pendingFixes") or {})
+                    for s in checks
+                ):
+                    return False
             basis = t.get("coreBasis")
             if not basis:
                 return True

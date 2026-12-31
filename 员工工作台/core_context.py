@@ -17,6 +17,7 @@ from team import ROLES
 
 
 MIN_BUDGET = 800
+DEFAULT_BUDGET = 3200
 MAX_BUDGET = 32000
 MAX_PMIC_SPECIALIST_AUTO_CARDS = 6
 _SPECIALIST_ROLES = frozenset({
@@ -287,6 +288,8 @@ def _mandatory_reason(card, pmic_only):
         return ""
     if card.get("kind") == "rule" and (not pmic_only or tier == "spec_boundary"):
         return "有效规则"
+    if pmic_only and tier == "spec_boundary" and card.get("kind") == "target":
+        return "现行规格指标"
     return "项目固定卡" if card.get("pinned") else ""
 
 
@@ -660,8 +663,8 @@ def _envelope(project, version, task, role):
 
 
 def build_context(
-    view, *, task, role, budget=3200, tags=None, include=None, include_revs=None, exclude=None, notes=None,
-    auto=True, pmic_only=False, subtask=""
+    view, *, task, role="custom", budget=DEFAULT_BUDGET, tags=None, include=None, include_revs=None,
+    exclude=None, notes=None, auto=True, pmic_only=False, subtask="", architecture_contract=""
 ):
     """Build a bounded, auditable context. A blocked result never contains a partial prompt."""
     result = dict(
@@ -683,7 +686,10 @@ def build_context(
             f"请设置 {MIN_BUDGET} 至 {MAX_BUDGET} 个 Unicode 字符的预算。",
         )
         _need(_string(subtask, 800), "子任务须为不超过 800 字的有效文本。")
+        _need(_string(architecture_contract, 2400), "上游架构契约须为不超过 2400 字的有效文本。")
         prefix, suffix = _envelope(project, view.get("version"), task, role)
+        if pmic_only and architecture_contract.strip():
+            prefix += "\n【上游系统架构与行为级模块契约（只读边界）】\n" + architecture_contract.strip()
         include = _list(include, "手动选择")
         exclude = _list(exclude, "排除项")
         notes = _list(notes, "未核输入")

@@ -1929,15 +1929,18 @@
       update(picker, '');
       count(pick.querySelector('.pa-count'), 0);
     }
-    function updateRefs(s) {
-      if (picker.hidden && !basis && !picked.size) return;
-      const cards = (s.cards || []).filter((c) => c.state === 'active' && !c.stale && !c.staleReasons?.length &&
-        (personal(c) || !c.projectId || c.projectId === project()));
+    const selectableCards = (s) => (s.cards || []).filter((c) => c.state === 'active' && !c.stale &&
+      !c.staleReasons?.length && (personal(c) || !c.projectId || c.projectId === project()));
+    function selectableDrawings() {
       const { items = [], sandboxes = [] } = ctx.reviews();
-      const drawings = [
+      return [
         ...items.filter((d) => d.state !== 'approved' || d.isCurrent).map((d) => [ctx.referenceKey(d), d]),
         ...sandboxes.map((d) => [ctx.sandboxKey(d), d]),
       ];
+    }
+    function updateRefs(s) {
+      if (picker.hidden && !basis && !picked.size) return;
+      const cards = selectableCards(s), drawings = selectableDrawings();
       // A revised personal card needs fresh consent even if its id is unchanged.
       for (const [id, rev] of picked) {
         if (!cards.some((c) => c.id === id && Number(c.rev) === rev)) {
@@ -2121,6 +2124,33 @@
         taskTier: 'subblock_opt', researcher: 'feasibility', workers: subtasks.map((s) => s.worker), subtasks,
         include: [], exclude: [], notes: [], tags: [],
       };
+    }
+    function checkVerdict(steps) {
+      const check = steps.findLast((step) => step.phase === 'check');
+      const report = check?.history?.findLast((entry) => entry.kind === 'result')?.text;
+      const fence = typeof report === 'string' && report.match(/```aw-verdict\b([\s\S]*?)```/i);
+      if (!fence) return '';
+      let verdict;
+      try { verdict = JSON.parse(fence[1]); } catch { return ''; }
+      const winner = typeof verdict?.winner === 'string' && verdict.winner.trim();
+      const summary = typeof verdict?.summary === 'string' && verdict.summary.trim();
+      return [winner && '上轮优选方案　' + winner, summary && '复核摘要　' + summary].filter(Boolean).join('\n');
+    }
+    function continuationCards(steps) {
+      // Fixed project cards are added by the work package. Personal cards need fresh consent.
+      const eligible = new Set(selectableCards(state()).filter((c) =>
+        c.library !== 'personal' && !String(c.code || '').startsWith('M') && !c.pinned && c.kind !== 'target' &&
+        !(c.kind === 'rule' && c.tags?.some((tag) => tag === '规格基线' || tag === '文档导入'))
+      ).map((c) => c.id));
+      const ids = new Set();
+      for (const step of steps) {
+        for (const ref of [...(step.coreRefs || []), ...(step.coreDynamicRefs || [])]) {
+          const id = ref?.id || ref;
+          if (eligible.has(id)) ids.add(id);
+          if (ids.size === 32) return [...ids];
+        }
+      }
+      return [...ids];
     }
     function writable() {
       if (!project()) throw Error('请先创建或切入一个项目。');
@@ -2334,10 +2364,32 @@
         case 'goFlow': return navigate(project(), () => ctx.nav('flow'));
         case 'markAllRead': return markRead(rows);
         case 'openRun': return navigate(r.projectId, () => ctx.openRunInFlow(r.runId, r.projectId), r);
-        case 'continue':
-          if (!(await goProject(r.projectId))) return;
+        case 'continue': {
+          const targetPid = r.projectId || project();
+          if (!(await goProject(targetPid))) return;
           writable();
-          return ctx.startFlow(specialist(`接续「${r.milestoneTitle || r.task || '专项分析'}」继续局部优化。\n${r.nextStep || r.conclusionBrief || ''}`.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, ''), 'auto'));
+          const version = projectVersion;
+          const detail = typeof ctx.getRun === 'function' ? await ctx.getRun(r.runId).catch(() => null) : null;
+          if (!current(targetPid, version)) return;
+          writable();
+          const fullRun = detail || (state().runs || []).find((item) => item.id === r.runId);
+          const steps = fullRun?.steps || [];
+          const conclusion = checkVerdict(steps) || fullRun?.conclusionBrief || r.conclusionBrief;
+          const next = r.nextStep || fullRun?.nextStep;
+          const task = [
+            `接续「${r.milestoneTitle || r.task || '专项分析'}」继续局部优化。`,
+            next && '下一步　' + next,
+            conclusion,
+          ].filter(Boolean).join('\n').slice(0, 4000).replace(/[\uD800-\uDBFF]$/, '');
+          const specDraft = specialist(task, 'auto');
+          if (fullRun) {
+            const original = steps[0]?.coreBasis;
+            if (original && selectableDrawings().some(([key, d]) => key === original && !d.stale && d.sourceCurrent !== false))
+              specDraft.basis = original;
+            specDraft.include = continuationCards(steps);
+          }
+          return ctx.startFlow(specDraft);
+        }
         case 'prompt':
           if (sending || input.value.trim()) return input.focus();
           input.value = statusPrompt;

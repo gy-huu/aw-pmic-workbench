@@ -142,6 +142,7 @@
     'teamCoSync', 'teamPublish', 'teamCard', 'teamCommand', 'teamNew', 'teamAI', 'teamAdoptSketch',
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamRetarget', 'teamTakeoverReq', 'teamTakeoverDecide',
     ...(pmic ? ['relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
+      'adoptVerdictSandbox', 'continueWinnerRun', 'captureVerdictCounterexamples', 'promoteSandboxBaseline',
       'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
   ]);
   const btn = (action, label, key = '', css = '', extra = '') =>
@@ -363,6 +364,9 @@
   const isMemCardOpen = (id) => memDeck().all !== memDeck().exceptions.has(id);
   const memToggleLabel = () => memDeck().all ? '叠放收起' : '展开全部';
   const batchAudits = pmic ? new Map() : null;
+  const filteredBatchIds = pmic ? new Map() : null;
+  const pendingBatchSearch = pmic ? new Set() : null;
+  const verdictCaptures = pmic ? new Map() : null;
   const batchReason = '批量查重核实通过，采纳为现行';
   let cardSearchReq = 0, specSearchReq = 0;
   let reviewData = { items: [], sandboxes: [], scratch: {} },
@@ -612,8 +616,7 @@
   }
   async function file(read, args = {}) {
     const res = await api({ read, project: project(), ...args }, null, true),
-      blob = await res.blob(),
-      link = document.createElement('a');
+      blob = await res.blob();
     if (locked) return;
     const disposition = res.headers.get('content-disposition') || '';
     const encoded = disposition.match(/(?:^|;)\s*filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
@@ -624,7 +627,11 @@
       catch { /* A malformed filename* may still have a quoted fallback. */ }
     }
     if (!name) name = clean(disposition.match(/(?:^|;)\s*filename\s*=\s*"([^"\r\n]+)"/i)?.[1] || '');
-    link.download = name || 'AW-交付.' + (read === 'page' ? 'html' : 'zip');
+    downloadBlob(blob, name || 'AW-交付.' + (read === 'page' ? 'html' : 'zip'));
+  }
+  function downloadBlob(blob, name) {
+    const link = document.createElement('a');
+    link.download = name;
     link.href = URL.createObjectURL(blob);
     document.body.append(link);
     link.click();
@@ -4146,7 +4153,7 @@
       const delivered = matchedRun.steps?.find((s) => s.phase === 'work' && (s.resultVersion > 0 || s.resultHash ||
         s.history?.some((entry) => entry.kind === 'result' && entry.text?.trim())));
       const tier = matchedRun.stale || ['stale', 'blocked'].includes(matchedRun.state) ? 'recheck' :
-        delivered ? 'designed' : 'designing';
+        delivered && ['done', 'approved', 'review'].includes(matchedRun.state) ? 'designed' : 'designing';
       const evidence = ['作业 ' + matchedRun.id, delivered?.id].filter(Boolean).join(' · ');
       return { block, matchedRun, tier, evidence };
     }
@@ -4299,9 +4306,13 @@
   function relayNextStep(id) {
     const r = state.runs[0];
     if (r?.id !== id || !r.nextStep) return tell('最近一轮作业已更新，请重新选择。');
-    const workers = /架构|系统规划|顶层|框图|模块划分/.test(r.nextStep)
-      ? ['architect', 'rd_budget', 'rd_interface'] : ['design', 'rd_budget'];
-    return startFlow({ ...defaultTask('design'), workers, include: reusableBasis(runBasisIds(r)),
+    const level = r.nextStep.match(/L([123])\b/i)?.[1];
+    const tier = level ? ['system', 'module', 'subblock_opt'][level - 1] :
+      /小模块|子支路|优化|微调|竞标|多方案|优中选优|参数扫描|调优|subblock_opt/i.test(r.nextStep) ? 'subblock_opt' :
+      /架构|系统级|系统规划|顶层|框图|模块划分|system/i.test(r.nextStep) ? 'system' : 'module';
+    return startFlow({ ...defaultTask('design'), ...pmicContextualSubtasks(tier, r.nextStep),
+      deliveryTarget: tier === 'system' ? 'architecture' : 'cards',
+      basis: r.steps[0]?.coreBasis || '', include: reusableBasis(runBasisIds(r)),
       task: `接续上一轮「${milestoneTitle(r)}」的下一步建议：\n${r.nextStep}` });
   }
   function renderWork(previousDiagram) {
@@ -4497,7 +4508,7 @@
       ${stale.length > 4 || drafts ? `<div class="buttonbar">
         ${stale.length > 4 ? btn('staleSpecs', '查看全部 ' + stale.length + ' 条需复查规格', '', 'plain mini') : ''}
         ${pendingSpecLink(drafts)}</div>` : ''}
-      <p class="subtext">硬边界规则核实生效后常驻随附至每轮 AI 设计与复核；定量电气规格仅作本项目验收标尺，不混入跨项目「本人知识库」。通用边界可打开后提炼沉淀至知识库。</p>
+        <p class="subtext">规格指标与硬边界规则核实生效后，每轮 AI 设计与复核都会带入。规格仅用于本项目，通用边界可打开后提炼至知识库。</p>
     </section>`;
   }
   const specToggleLabel = () => expandAllSpecs ? '叠放收起' : '展开全部';
@@ -4799,8 +4810,36 @@
     const boundary = [module?.summary, module?.signals?.join(' · '),
       ...(module ? archConnections(a.topology, module) : []), bySection && section].filter(Boolean).join('\n');
     return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', workers: ['design', 'rd_budget'],
+      ...(pmic ? pmicContextualSubtasks('module', { moduleName: name }) : {}),
       task: short(`依据${source}，开展「${name}」子模块设计。核算参数与接口预算，明确工况、约束和待验证项。\n职责与信号边界：\n${boundary}`, 3999, 3999),
       accept: '给出可复核的电路方案、参数推导和输入输出约束，提炼可复用的模块设计经验。' });
+  }
+  function pmicModuleName(contextText) {
+    if (contextText?.moduleName) return contextText.moduleName.trim();
+    const text = String(contextText || '').replace(/^接续上一轮「.*」的下一步建议：\n/, '');
+    return (text.match(/开展「([^」]+)」/) || text.match(/「([^」]+)」/) ||
+      text.match(/(?:模块名称|模块名|模块|moduleName)\s*[:：=]\s*([^\n，。；,;]+)/i) ||
+      text.match(/根据材料 (.+?) V\d+ · r\d+/))?.[1].trim() || '';
+  }
+  function pmicContextualSubtasks(tier, contextText = '', domain = 'circuit') {
+    const modName = pmicModuleName(contextText);
+    const label = modName ? `「${short(modName, 42, 42)}」` : '';
+    const layout = domain === 'layout' || /版图|布线|布局|走线|护环|过孔|layout|\b(?:DRC|LVS|PEX)\b/i.test(modName + ' ' + contextText);
+    let rows;
+    if (tier === 'system') rows = tierPresets[0][4];
+    else if (tier === 'module') rows = layout ? [
+      ['layout', '子支路1：器件布局与匹配', '按器件分组核对对称、匹配、朝向和占用面积。'],
+      ['layout', '子支路2：关键网络与供电布线', '按信号边界核算走线寄生、压降、电流密度与过孔裕量。'],
+      ['layout', '子支路3：隔离与物理验证', '检查护环和敏感节点耦合，列出 DRC、LVS 和寄生回验条件。'],
+    ] : [
+      ['design', '子支路1：输入接口与前级', '核对输入范围、阈值、源阻抗和最坏工况下的接口裕量。'],
+      ['design', '子支路2：核心功能与内部信号', '按模块职责推导主信号通路、关键器件参数和内部节点预算。'],
+      ['design', '子支路3：输出接口与偏置', '核算输出负载、驱动能力、偏置功耗及异常工况下的边界。'],
+    ];
+    else rows = tierPresets[layout ? 3 : 2][4];
+    const subtasks = rows.map(([worker, title, goal]) => tier === 'system' || !label ? { worker, title, goal } :
+      { worker, title: title.replace('：', '：' + label), goal: label + goal });
+    return { taskTier: tier, researcher: 'feasibility', subtasks };
   }
   const archInspectorHint = '<small class="muted">点击模块查看信号与对应章节。元件参数及连接需对照原理图与仿真结果复核。</small>';
   function archReport(a, versions, report, latestRev, local, diagram) {
@@ -4816,7 +4855,9 @@
           ${pmic && archViewingRev && latestRev && archViewingRev !== Number(latestRev)
             ? `<span class="arch-history-notice" role="status">正在查看 V${archViewingRev} · 历史版
                 ${btn('latestArch', '返回最新', '', 'mini')}</span>` : ''}
-          ${tag(title, a.status === 'verified' ? 'ok' : a.status === 'manual' ? 'info' : 'warn')}
+          ${pmic && a.status === 'verified'
+            ? tag(a.engineeringVerified ? '工程已验证架构' : 'AI 复核完成（待仿真）', a.engineeringVerified ? 'ok' : 'info')
+            : tag(title, a.status === 'verified' ? 'ok' : a.status === 'manual' ? 'info' : 'warn')}
           ${tag(report.markdown.length.toLocaleString('zh-CN') + ' 字')}</div>
         ${a.runId ? btn('run', '源自运行 · 查看各岗推导', a.runId, 'plain mini') : ''}
       </div>
@@ -4826,6 +4867,8 @@
           ${btn('openSignalFlowModal', '⚡ 从图纸/模块更新信号流图', '', 'secondary')}
           ${btn('distillArchCards', '✨ 选中段落 → 提炼小型知识卡', '', 'primary')}
           ${btn('editArch', '✎ 编辑架构稿', '', 'secondary')}
+          ${pmic && /```veriloga?\b/i.test(report.markdown || '')
+            ? btn('downloadArchVeriloga', '⬇ 下载 Verilog-A 模型 (.va)', String(a.rev), 'secondary') : ''}
           ${pmic && state.collab?.enabled && canEditGoal() ? btn('collabPublishArch', '🌐 同步信号流图给团队', String(a.rev), 'secondary') : ''}
           ${btn('newArchFlow', '＋ 新一轮系统架构规划', '', 'ghost')}
         </div>
@@ -5151,16 +5194,19 @@
       ${merge ? btn('openBatchMerge', '预览并融合升版至 ' + item.combined.targetCode, c.id, 'mini primary') : ''}
     </div>`;
   }
-  function batchChoices(batch) {
-    return [...batch.byId.values()].filter((item) => canBatchAdopt(card(item.id), item)).map((item) => item.id);
+  function batchChoices(batch, key) {
+    const shown = filteredBatchIds.get(key);
+    return [...batch.byId.values()].filter((item) =>
+      (!shown || shown.has(item.id)) && canBatchAdopt(card(item.id), item)).map((item) => item.id);
   }
   function batchBar(key, batch) {
     if (!batch?.byId.size) return '';
+    const searching = pendingBatchSearch.has(key);
     const { library } = batchScope(key);
     const engine = library === 'personal' || batch.source === 'template' ? '本机工程规则' : batch.engine || 'AI';
     const counts = { clean: 0, merge: 0, conflict: 0, needs_detail: 0 };
     for (const item of batch.byId.values()) counts[item.verdict]++;
-    const disabled = batch.busy || batch.adopting ? 'disabled' : '';
+    const disabled = searching || batch.busy || batch.adopting ? 'disabled' : '';
     const visible = new Set([...document.querySelectorAll('#content .spec-index-card')].map((el) => el.dataset.card));
     const hidden = [...batch.byId.keys()].filter((id) => !visible.has(id));
     const summary = `<div class="row">
@@ -5169,7 +5215,7 @@
       (hidden.length ? note(`当前列表未显示本批中的 ${hidden.length} 条，其中已勾选 ${hidden.filter((id) => batch.selected.has(id)).length} 条。请核对筛选条件或加载更多卡片。`) : '');
     if (library === 'project' && !canApproveKnowledge())
       return summary + note('当前协同席位为提报模式，查重结果仅供核对；采纳为项目现行需负责人或架构席位，或点开单卡提报提案。');
-    const choices = batchChoices(batch);
+    const choices = batchChoices(batch, key);
     if (!choices.length) return summary;
     const count = batch.selected.size;
     return summary + `<div class="hgroup batch-controls">
@@ -5181,10 +5227,12 @@
     </div>`;
   }
   function pendingBatchCards(key) {
-    return state.cards.filter((c) => pendingAudit(c) && batchPart(c) === key);
+    const shown = filteredBatchIds.get(key);
+    return state.cards.filter((c) => pendingAudit(c) && batchPart(c) === key && (!shown || shown.has(c.id)));
   }
   function renderBatchTools(key) {
     const batch = batchAudits.get(key);
+    const searching = pendingBatchSearch.has(key);
     const { pmicModule, library } = batchScope(key);
     const prefix = key === 'specs' ? 'specBatch' : 'memBatch';
     const n = pendingBatchCards(key).length, local = library === 'personal';
@@ -5193,10 +5241,12 @@
     const trigger = $(prefix + 'Trigger');
     if (!trigger) return;
     const filtered = $(key === 'specs' ? 'specTiles' : 'tiles').dataset.filteredCount || 0;
-    const scope = `<span class="batch-scope" title="验核覆盖本区待核卡，每批最多 24 条，优先处理当前列表">当前筛选 ${h(filtered)} 条 / 本区待核 ${n} 条</span>`;
+    const scope = `<span class="batch-scope" title="仅验核当前筛选中的待核卡，每批最多 24 条">当前筛选 ${h(filtered)} 条 / 其中待核 ${n} 条</span>`;
+    const shown = filteredBatchIds.get(key);
+    if (batch && shown && !searching) for (const id of batch.selected) if (!shown.has(id)) batch.selected.delete(id);
     trigger.innerHTML = n || batch?.busy ? scope + btn('batchAnalyzeCards', label, pmicModule, 'mini secondary',
       (local ? 'title="100% 本机离线查重，不调用模型，内容不外发" ' : '') +
-      (batch?.busy || batch?.adopting ? 'disabled' : '')) : '';
+      (searching || batch?.busy || batch?.adopting ? 'disabled' : '')) : '';
     const bar = $(prefix + 'Bar');
     const activeInput = document.activeElement;
     const next = document.createElement('template');
@@ -5218,7 +5268,7 @@
     for (const input of document.querySelectorAll('#content [data-batch-select]')) {
       const id = input.dataset.batchSelect, c = card(id);
       const eligible = canBatchAdopt(c, currentBatchItem(c));
-      input.disabled = !eligible || !!(batch?.busy || batch?.adopting);
+      input.disabled = searching || !eligible || !!(batch?.busy || batch?.adopting);
       input.checked = !!(eligible && batch?.selected.has(id));
     }
   }
@@ -5227,14 +5277,15 @@
   }
   async function batchAnalyzeCards(module) {
     const key = activeBatchPart();
-    if (!key || module !== batchScope(key).pmicModule) return;
+    const searching = pendingBatchSearch.has(key);
+    if (searching || !key || module !== batchScope(key).pmicModule) return;
     const batch = batchAudits.get(key) || {
       byId: new Map(), selected: new Set(), applySuggested: true, reason: batchReason, busy: false, adopting: false,
     };
     if (batch.busy || batch.adopting) return;
     const pending = pendingBatchCards(key);
     if (!pending.length) return;
-    // Prefer the current view on a large page while keeping the audit scoped to the entire partition.
+    // Filter before pagination, then prioritize the cards already on screen.
     if (pending.length > 24) {
       const visible = new Set([...document.querySelectorAll('#content .spec-index-card')].map((el) => el.dataset.card));
       pending.sort((a, b) => Number(visible.has(b.id)) - Number(visible.has(a.id)));
@@ -5259,7 +5310,7 @@
       batch.shareAdopted = false; // Sharing consent applies only to the reviewed selection.
       batch.byId = new Map(result.items.map((item) => [item.id, { ...item, ...atRequest.get(item.id) }]));
       pruneBatch(key, batch);
-      batch.selected = new Set(batchChoices(batch));
+      batch.selected = new Set(batchChoices(batch, key));
       // The engineer may have switched libraries while the analysis was running.
       const { all: allOpen, exceptions } = key === 'specs' ?
         { all: expandAllSpecs, exceptions: specExpandExceptions } : memDeck(batchScope(key).library);
@@ -5281,7 +5332,7 @@
   function updateBatchSelection(key, id, checked) {
     const batch = batchAudits.get(key);
     if (key !== activeBatchPart() || !batch || batch.busy || batch.adopting) return;
-    const choices = batchChoices(batch);
+    const choices = batchChoices(batch, key);
     if (!id) batch.selected = new Set(batch.selected.size === choices.length ? [] : choices);
     else if (checked && choices.includes(id)) batch.selected.add(id);
     else batch.selected.delete(id);
@@ -5380,7 +5431,7 @@
     const bodyId = (spec ? 'spec-body-' : 'mem-body-') + index;
     const audit = currentBatchItem(c);
     const badges = batchBadge(c, audit) +
-      ((c.pinned || (spec && c.kind === 'rule')) && c.state === 'active' ? tag(spec ? '常驻' : '固定', 'ok') : '') +
+      ((c.pinned || (spec && fixedBasis(c))) && c.state === 'active' ? tag(spec ? '常驻' : '固定', 'ok') : '') +
       (c.shared ? tag('共享', 'info') : '') + statusCard(c);
     const tags = spec ? c.tags.filter((t) => t !== '规格基线').slice(0, 4) : c.tags;
     return `<article class="tile spec-index-card${open ? ' is-open' : ''}${c.stale ? ' stale' : ''}"
@@ -5445,6 +5496,10 @@
     // A search belongs to the page even if an unrelated dialog has since opened.
     toast(error.message, true);
   }
+  function restoreBatchTools(key) {
+    // A failed search leaves the previous list and its selection on screen.
+    if (pendingBatchSearch?.delete(key)) renderBatchTools(key);
+  }
   async function listSpecs(retried = false) {
     const target = $('specTiles');
     if (!target) return;
@@ -5455,10 +5510,11 @@
       const current = () => !stopped && reqId === specSearchReq && epoch === projectEpoch &&
         target === $('specTiles') && q === specSearch.trim().toLowerCase();
       const data = await get('search', { q }).catch((e) => { if (current()) searchError(e); });
-      if (!data || !current()) return;
-      if (data.version !== undefined && data.version !== state.version) {
-        if (data.version > state.version) return refresh(project(), true, true);
-        if (!retried && state.version !== snapVersion) return listSpecs(true);
+      if (!current()) return;
+      if (!data || (data.version !== undefined && data.version !== state.version)) {
+        if (data?.version > state.version) await refresh(project(), true, true);
+        else if (data && !retried && state.version !== snapVersion) return listSpecs(true);
+        if (current()) restoreBatchTools('specs');
         return;
       }
       ids = new Set(data.ids);
@@ -5475,12 +5531,14 @@
     if (specKind) candidates = candidates.filter((c) => c.kind === specKind);
     $('specFilters').innerHTML = statusFilters(candidates, specFilter, 'specFilter');
     const shown = candidates.filter((c) => matchesStatus(c, specFilter));
+    filteredBatchIds.set('specs', new Set(shown.map((c) => c.id)));
     $('specToggleAll').textContent = specToggleLabel();
     $('specToggleAll').disabled = !shown.length;
     target.innerHTML = shown.length
       ? deckColumns(shown.slice(0, specLimit), specTile)
       : empty('没有符合条件的规格或硬边界', '调整筛选，或新增条目、从规格书提炼指标。');
     target.dataset.filteredCount = shown.length;
+    pendingBatchSearch.delete('specs');
     renderBatchTools('specs');
     if (shown.length > specLimit) target.insertAdjacentHTML('beforeend', btn('specMore', '再显示 32 条'));
   }
@@ -5541,10 +5599,11 @@
       const current = () => !stopped && reqId === cardSearchReq && epoch === projectEpoch &&
         target === $('tiles') && q === search.trim().toLowerCase();
       const data = await get('search', { q }).catch((e) => { if (current()) searchError(e); });
-      if (!data || !current()) return;
-      if (data.version !== undefined && data.version !== state.version) {
-        if (data.version > state.version) return refresh(project(), true, true);
-        if (!retried && state.version !== snapVersion) return listCards(true);
+      if (!current()) return;
+      if (!data || (data.version !== undefined && data.version !== state.version)) {
+        if (data?.version > state.version) await refresh(project(), true, true);
+        else if (data && !retried && state.version !== snapVersion) return listCards(true);
+        if (current()) restoreBatchTools('memory:' + libraryFilter);
         return;
       }
       ids = new Set(data.ids);
@@ -5572,6 +5631,7 @@
     $('filters').innerHTML = statusFilters(candidates, filter, 'filter');
     const shown = candidates.filter((c) => matchesStatus(c, filter));
     if (pmic) {
+      filteredBatchIds.set('memory:' + libraryFilter, new Set(shown.map((c) => c.id)));
       $('memToggleAll').textContent = memToggleLabel();
       $('memToggleAll').disabled = !shown.length;
     }
@@ -5580,6 +5640,7 @@
       empty('没有符合条件的卡片', '调整筛选，或从工作现场留下一条想法。');
     if (pmic) {
       target.dataset.filteredCount = shown.length;
+      pendingBatchSearch.delete('memory:' + libraryFilter);
       renderBatchTools('memory:' + libraryFilter);
     }
     if (shown.length > limit) target.insertAdjacentHTML('beforeend', btn('more', '再显示 32 条'));
@@ -5587,10 +5648,11 @@
   function references(c) {
     return state.cards
       .filter((x) => x.state === 'active' && !x.stale && x.id !== c?.id)
-      .map(
-        (x) =>
-          `<label class="check"><input type="checkbox" name="ref" value="${h(x.id)}" data-library="${h(cardLibrary(x))}" data-rev="${h(x.rev)}" ${!c?.stale && c?.refs?.some((r) => r.id === x.id && r.rev === x.rev) ? 'checked' : ''}><span><span class="mono">${h(x.code)} · R${h(x.rev)}</span>　${h(short(x.title, 83))}</span></label>`,
-      )
+      .map((x) => {
+        const old = pmic && c?.stale && c.refs?.find((r) => r.id === x.id && r.rev !== x.rev);
+        const checked = (pmic || !c?.stale) && c?.refs?.some((r) => r.id === x.id && r.rev === x.rev) ? 'checked' : '';
+        return `<label class="check"><input type="checkbox" name="ref" value="${h(x.id)}" data-library="${h(cardLibrary(x))}" data-rev="${h(x.rev)}" ${checked}><span><span class="mono">${h(x.code)} · R${h(x.rev)}</span>　${h(short(x.title, 83))}${old ? `<small class="amber">（原引 R${h(old.rev)} 已更新，请复核后勾选）</small>` : ''}</span></label>`;
+      })
       .join('');
   }
   function libraryChoices(c, fixed = false) {
@@ -5768,7 +5830,7 @@
  </section>
  <details ${c.stale ? 'open' : ''}><summary>关联依据 · ${spec ? '勾选现行依据或填写规格书页码与来源定位' : recheck ? '勾选现行依据卡，或在“依据与定位”写明核实后的外部依据' : '反例请勾选它要核对的结论'}</summary><div class="sourceList">${linked || '<p class="muted">还没有可引用的现行卡。</p>'}</div></details>
  ${field(id ? '本次修订或采纳的理由' : '判断理由（可选）', 'reason', mergeReason, 1000, '说明为什么这样选，哪种情况需要推翻', 2, !!id)}
- ${check('pinned', spec ? '作为常驻依据。硬边界规则生效后始终随附。' : pmic
+          ${check('pinned', spec ? '作为常驻依据。规格指标与硬边界规则生效后始终随附。' : pmic
     ? '固定此卡。项目经验核实后随附，本人知识仍需手动随包带入。' : '作为常驻依据。工作规范生效后始终随附。', c.pinned)}
  ${original ? '<div id="conversionHint">' + note('转化首次保存统一存为待核草稿且不自动共享；保存后可在目标库核对条件后再启用或共享，也可先查重结合至既有现行卡') + '</div>' : ''}
  ${check('active', '我已核实这条内容，允许后续工作在适用范围内引用。', current)}
@@ -6308,7 +6370,7 @@
 
   function fixedBasis(c) {
     if (!pmic) return c.pinned || c.kind === 'rule';
-    return cardLibrary(c) === 'project' && (c.pinned || (c.kind === 'rule' && isSpecBaselineCard(c)));
+    return cardLibrary(c) === 'project' && (c.pinned || ((c.kind === 'rule' || c.kind === 'target') && isSpecBaselineCard(c)));
   }
   function sourceBadge(c) {
     if (!pmic) return '';
@@ -6319,7 +6381,7 @@
   function estimateMandatoryChars(d) {
     let chars = 420 + JSON.stringify(state.project?.goal || '').length +
       JSON.stringify((d?.task || '') + (d?.accept ? '\n本轮验收要求 ' + d.accept : '')).length +
-      (d?.basis ? 1600 : 0);
+      (d?.basis ? 3600 : 0);
     const pid = project(), include = new Set(d?.include), exclude = new Set(d?.exclude), notes = new Set(d?.notes);
     const active = new Map(), counterexamples = new Map(), mandatory = new Set();
     for (const c of state.cards) {
@@ -6386,13 +6448,15 @@
     const { flow, task, roughIdea } = f.elements;
     if (flow.value === 'distill') return 'cards';
     if (preferred === 'architecture' || preferred === 'cards' || (pmic && preferred === 'analysis')) return preferred;
-    if (pmic && flow.value === 'design') {
-      if (f.elements.taskTier?.value === 'system') return 'architecture';
-      if (f.elements.taskTier?.value === 'subblock_opt') return 'analysis';
-    }
     const workers = flow.value === 'design' ?
       [...f.querySelectorAll('[name=workers]:checked')].map((box) => box.value) : [];
-    return inferDeliveryTarget({ flow: flow.value, task: task.value, workers }, roughIdea.value);
+    const byText = inferDeliveryTarget({ flow: flow.value, task: task.value, workers }, roughIdea.value);
+    if (pmic && flow.value === 'design') {
+      if (f.elements.taskTier?.value === 'system' || byText === 'architecture') return 'architecture';
+      if (f.elements.taskTier?.value === 'module') return 'cards';
+      if (f.elements.taskTier?.value === 'subblock_opt') return 'analysis';
+    }
+    return byText;
   }
   function updateDeliveryTarget(f, suggested) {
     if (!pmic || planDraft.targetCustom || f.elements.flow.value === 'distill') return;
@@ -6621,11 +6685,9 @@
       const preset = tierPresets.find(([id]) => id === key);
       if (!preset) return;
       f.elements.flow.value = 'design';
-      f.elements.researcher.value = preset[3];
-      replaceRdAssignment(f, {
-        taskTier: preset[2],
-        subtasks: preset[4].map(([worker, title, goal]) => ({ worker, title, goal })),
-      });
+      const assignment = pmicContextualSubtasks(preset[2], f.elements.task.value, key === 'opt_3layout' ? 'layout' : 'circuit');
+      f.elements.researcher.value = assignment.researcher;
+      replaceRdAssignment(f, assignment);
       delete planDraft.aiSuggestedTarget;
       updateDeliveryTarget(f);
     } else {
@@ -6679,7 +6741,7 @@
    )
    .join('')}</div>
  ${d.demandId ? '<div id="linkedDemand">' + note('已关联接单任务 · ' + (state.collab.demands.find((v) => v.id === d.demandId)?.code || d.demandId)) + '</div>' : ''}
- <div class="stack compact">${field('本次要得到什么', 'task', d.task, 4000, '说明要解决的问题、约束、希望比较的方案和交付物。', 5, true)}
+ <div class="stack compact">${field('本次要得到什么', 'task', d.task, 4000, '说明要解决的问题、约束、希望比较的方案和交付物。', 5, !pmic)}
  ${field('怎样才算完成', 'accept', d.accept, 1500, '给出判断依据、适用条件及能推翻结论的试验。', 2)}</div>
  ${pmic ? '<div class="row flow-step-title"><h2>② 分工与产出</h2><small id="sequenceInfo"></small></div>' + deliveryTargetPicker(d)
     : drawingPicker(d) + '</section><section class="panel"><div class="panel-head"><h2>分工与顺序</h2><small id="sequenceInfo"></small></div>'}
@@ -6690,8 +6752,10 @@
  <div id="graphPreview"></div></div></section>
  <section class="panel stack compact"><div class="panel-head"><h2>${pmic ? '③ 工作包与授权' : '哪些内容可以交给 AI'}</h2><small>${pmic ? '项目与本人知识' : '限当前项目'}</small></div>
  ${pmic ? drawingPicker(d) : ''}
+ ${pmic ? `<details id="pmicAdvancedPackage" class="stack compact" ${(d.tags?.length || d.notes?.length || d.include?.length || d.exclude?.length || d.preloadSkills?.length || d.excludeSkills?.length || d.systemRoots) ? 'open' : ''}>
+   <summary>高级工作包与只读目录设置（每岗预算 ${h(d.budget)} 字 · 规格与硬边界自动常驻）</summary>` : ''}
  <div class="cols">${field('检索标签', 'tags', d.tags.join('，'), 840, '用逗号分隔')}<label class="form-group"><span>每岗知识预算 · 字符</span><input type="number" id="budget" name="budget" min="${MIN_CONTEXT_BUDGET}" max="${MAX_CONTEXT_BUDGET}" value="${d.budget}" required></label></div>
- <p class="notice-text">${pmic ? '项目目标、现行硬边界规则与固定卡均预设自动带入。固定卡仅限本项目，其他项目条目按相关性选取。本人知识默认不外发，须手动选择。派发前请核对工作包。' :
+ <p class="notice-text">${pmic ? '项目目标、现行规格指标、硬边界规则与项目固定卡自动带入。其他项目条目按相关性选取。本人知识默认不外发，须手动选择。派发前请核对工作包。' :
    '预算包含首轮目标、规则和检索正文，岗位指令、前置成果与中途查阅另计。模型可二次检索本项目的现行卡，本次手动排除的条目不会返回。'}</p>
  <details id="flowNotes" ${d.notes.length || d.flow === 'distill' ? 'open' : ''}>${flowNotes(d.notes)}</details>
  ${pmic ? basisPicker(d, live.filter(isSpecBaselineCard), '本项目现行规格与硬边界标尺') +
@@ -6705,6 +6769,7 @@
        8200, '例如 D:\\Projects\\ChipA\\Netlist', 3)}
      <p class="notice-text">预览和浏览目录只核对文件元数据。搜索与精读会检查正文。每批最多 8 个片段、24,000 字，每岗每轮最多 64,000 字。所选模型可能收到工程文件内容，请核对保密边界。</p>
    </div></details>
+ ${pmic ? '</details>' : ''}
  <div class="row"><span class="muted tight">预览不调用模型</span><button class="primary" id="preview" type="submit">预览各岗工作包　→</button></div></section>
  </form>` + (pmic ? '' : `<div class="stack">${goalPanel()}<section class="panel"><h2>上下文如何分配</h2>
  <div class="workflow-row"><b>始终带入</b><p>目标、现行规则、已固定内容。直接关联的反例与结论同行。</p></div>
@@ -6798,6 +6863,11 @@
       if (pmic && plan.deliveryTarget) planDraft.aiSuggestedTarget = plan.deliveryTarget;
       updateDeliveryTarget(f, plan.deliveryTarget);
       planDraft.result = { rationale, warning, source, engine };
+      if (pmic) {
+        planDraft.syncedIdea = ideaBox.value.trim();
+        planDraft.syncedTweak = tweak;
+        if (fields.tags.value || plan.include?.length) $('pmicAdvancedPackage').open = true;
+      }
       $('planSummary').innerHTML = planSummary();
       flowDirty = true;
       f.autoFitFormBudget();
@@ -6842,6 +6912,10 @@
       }
     };
     const updateTask = countField(task, false), updateAccept = countField(accept, false);
+    const budgetLabel = $('pmicAdvancedPackage')?.querySelector('summary');
+    function updateBudgetLabel() {
+      if (budgetLabel) budgetLabel.textContent = `高级工作包与只读目录设置（每岗预算 ${f.elements.budget.value} 字 · 规格与硬边界自动常驻）`;
+    }
     function draw(d) {
       const dis = d.flow === 'distill',
         design = d.flow === 'design';
@@ -6871,14 +6945,19 @@
       $('sequenceInfo').textContent = rows.length + (analysis ? ' 岗 · 省去自动建卡汇总' : ' 岗 · 每岗每轮至多 6 步');
       for (const box of f.querySelectorAll('[name=workers]'))
         box.disabled = !box.checked && d.workers.length >= (pmic ? 6 : 3);
-      if (dis) $('flowNotes').open = true;
+      if (dis) {
+        $('flowNotes').open = true;
+        if (pmic) $('pmicAdvancedPackage').open = true;
+      }
     }
     f.autoFitFormBudget = () => {
       const d = getSpec();
       draw(d);
-      if (planDraft.budgetCustom) return;
-      const next = recommendedTaskBudget(d, d.budget || DEFAULT_CONTEXT_BUDGET);
-      if (next > (d.budget || 0)) f.elements.budget.value = String(next);
+      if (!planDraft.budgetCustom) {
+        const next = recommendedTaskBudget(d, d.budget || DEFAULT_CONTEXT_BUDGET);
+        if (next > (d.budget || 0)) f.elements.budget.value = String(next);
+      }
+      updateBudgetLabel();
     };
     draw(getSpec());
     initDocUpload(f, (res) => {
@@ -6917,7 +6996,10 @@
       if (e.target === task || e.target.id === 'roughIdea') updateDeliveryTarget(f);
       if (pmic && (e.target === task || e.target.id === 'roughIdea' || e.target.name === 'systemRoots'))
         updatePackageSummary();
-      if (e.target.id === 'budget') planDraft.budgetCustom = true;
+      if (e.target.id === 'budget') {
+        planDraft.budgetCustom = true;
+        updateBudgetLabel();
+      }
       if (e.target.id === 'roughIdea' || e.target.id === 'planTweak') {
         planDraft.idea = $('roughIdea').value;
         planDraft.tweak = $('planTweak').value;
@@ -6928,6 +7010,7 @@
     };
     // Native required validation fires before submit, while whitespace-only fields reach onsubmit.
     if (pmic) f.addEventListener('invalid', (e) => {
+      if ($('pmicAdvancedPackage').contains(e.target)) $('pmicAdvancedPackage').open = true;
       if (e.target.matches('[data-subtask-title], [data-subtask-goal]') && e.target.validity.valueMissing)
         toast('请填写每名并行 Agent 的子任务名称和具体目标。');
     }, true);
@@ -6936,6 +7019,29 @@
       if (!boundToProject(f)) return tell(projectHint);
       if ($('preview').disabled) return;
       if (planButton.disabled) return toast('请等方案整理完成后再预览。');
+      if (pmic) {
+        const idea = $('roughIdea').value.trim(), tweak = $('planTweak').value.trim();
+        const text = task.value.trim();
+        const extra = [
+          idea && (!text || (idea !== planDraft.syncedIdea && !text.includes(idea))) && idea,
+          tweak && (!text || (tweak !== planDraft.syncedTweak && !text.includes(tweak))) && '补充要求：' + tweak,
+        ].filter(Boolean).join('\n');
+        if (!text && !extra) {
+          task.focus();
+          return toast('请填写设计任务或下方任务说明。');
+        }
+        if (extra && (!text || confirm('顶部「设计任务 / 补充修补意见」有尚未合并到下方任务说明的内容，是否自动追加到本次任务后再预览？'))) {
+          const merged = text ? text + '\n' + extra : extra;
+          if (text && merged.length > 4000 && text.length >= 3998)
+            return toast('任务说明已满，请精简后再追加。顶部内容已保留。');
+          task.value = text && merged.length > 4000 ? short(merged, 3999, 3999) : merged;
+          if (task.value !== merged) toast('合并内容超过 4000 字，仅追加了部分内容。顶部原文已保留，请核对预览。');
+          task.dispatchEvent(new Event('input', { bubbles: true }));
+          updateTask();
+        }
+        planDraft.syncedIdea = idea;
+        planDraft.syncedTweak = tweak;
+      }
       // Setting .value or changing maxlength never guarantees a native tooLong error.
       const over = updateTask() ? task : updateAccept() ? accept : null;
       if (over) {
@@ -7188,10 +7294,130 @@
  <details><summary>意见与版本历史 · ${s.history.length}</summary>${s.history.map((x) => `<div class="lineage">${h(x.by)} · ${h(smallDate(x.at))} · ${h(x.kind === 'result' ? '交付 V' + x.version : { question: '追问', answer: '答复', choice_question: '员工提问', choice_answer: '工程师拍板', approve: '接收', feedback: '反馈', error: '异常', retry: '重试', invalidate: '依据失效' }[x.kind] || x.kind)}<p class="wrap">${h(x.text)}</p></div>`).join('')}</details>
  </details>`;
   }
+  function pmicVerdict(r) {
+    if (!pmic || r.taskTier !== 'subblock_opt' || r.stale) return;
+    const latest = (step) => step?.history?.findLast((x) => x.kind === 'result');
+    const check = r.steps.find((s) => s.phase === 'check'), result = latest(check);
+    if (!result?.text) return;
+    // The researcher's framing step is also marked work and carries a subtask title.
+    const candidates = r.steps.filter((s) => s.phase === 'work' && s.coreSubtask &&
+      !['research', 'feasibility'].includes(s.worker) && ['approved', 'done'].includes(s.state) && latest(s)?.text);
+    if (!candidates.length) return;
+    const block = result.text.match(/^[ \t]*```aw-verdict[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/im);
+    let data;
+    try { if (block) data = JSON.parse(block[1]); } catch { /* Keep manual selection available. */ }
+    const text = (v, max = 160) => typeof v === 'string' || typeof v === 'number' ? short(String(v).trim(), max, max, '') : '';
+    const rows = (v) => Array.isArray(v) ? v.filter((row) => row && typeof row === 'object').slice(0, 128) : [];
+    const winner = text(data?.winner), runnerUp = text(data?.runnerUp);
+    const scheme = (v) => v.normalize('NFKC').replace(/\s+/g, '').toUpperCase().match(/^(?:方案)?([A-Z])(?:[:、.（(\-]|$)/)?.[1];
+    const picked = candidates.find((s) => s.id === winner || s.coreSubtask === winner) ||
+      (scheme(winner) && candidates.find((s) => scheme(s.coreSubtask) === scheme(winner))) ||
+      (winner && candidates.find((s) => s.coreSubtask.includes(winner) || winner.includes(s.coreSubtask)));
+    const parameters = rows(data?.parameters).map((p) => ({
+      name: text(p.name), before: text(p.before, 1000), after: text(p.after, 1000), unit: text(p.unit, 64),
+    })).filter((p) => p.name && p.after);
+    const checks = rows(data?.checks).map((c) => ({
+      name: text(c.name), status: 'unverified',
+      detail: [text(c.target, 1000), text(c.method, 997)].filter(Boolean).join(' · ') || '待补验证目标与方法',
+    })).filter((c) => c.name);
+    const eliminated = rows(data?.eliminated).map((e) => ({
+      scheme: text(e.scheme), reason: text(e.reason, 2000), scope: text(e.scope, 2000),
+    })).filter((e) => e.scheme);
+    return { winner, runnerUp, picked, summary: text(data?.summary, 2000), parameters, checks, eliminated,
+      candidates, latest, check, result };
+  }
+  function verdictCard(r) {
+    const verdict = pmicVerdict(r);
+    if (!verdict) return '';
+    const { winner, runnerUp, picked, summary, parameters, eliminated, candidates, latest, check, result } = verdict;
+    return `<section class="panel strong stack compact" id="pmicVerdictCard">
+      <div class="row"><h2>L3 多方案裁决</h2><div class="cardline">
+        ${tag('胜出 · ' + (winner || '待选择'), picked ? 'ok' : 'warn')}${tag('次优 · ' + (runnerUp || '未指定'), 'info')}</div></div>
+      <p class="wrap">${h(summary || '未提取到结构化裁决摘要，请核对独立复核交付后手动选择方案。')}</p>
+      ${parameters.length ? `<div class="cardline">裁决参数差异 ${parameters.slice(0, 6).map((p) =>
+        tag(short(p.name, 32) + '　' + short(p.before || '待核', 24) + ' → ' + short(p.after, 24) + ' ' + short(p.unit, 12))).join('')}
+        ${parameters.length > 6 ? `等 ${parameters.length} 项` : ''}</div>` : ''}
+      ${eliminated.length ? `<details><summary>淘汰方案 · ${eliminated.length}</summary><ul>${eliminated.map((e) =>
+        `<li class="wrap"><b>${h(e.scheme)}</b>　${h(e.reason)}${e.scope ? '（' + h(e.scope) + '）' : ''}</li>`).join('')}</ul></details>` : ''}
+      <label class="form-group" data-verdict-check="${h([check.id, result.version, check.resultHash].join('|'))}">
+        <span>选定方案 · 可改选其他交付，裁决参数请独立复核</span><select data-verdict-scheme="${h(r.id)}">
+          ${candidates.map((s) => `<option value="${h(s.id)}" data-rev="${h(latest(s).version)}" data-sha="${h(s.resultHash)}" ${s === picked ? 'selected' : ''}>${h(s.coreSubtask)}</option>`).join('')}
+        </select></label>
+      <div class="buttonbar">
+        ${btn('adoptVerdictSandbox', '✅ 采纳此方案 → 落验证沙盒', r.id, 'primary mini')}
+        ${btn('continueWinnerRun', '🚀 仅带胜出方案深化下一轮', r.id, 'secondary mini')}
+        ${eliminated.length ? btn('captureVerdictCounterexamples', '🛡 沉淀淘汰方案为反例卡', r.id, 'secondary mini') : ''}
+      </div></section>`;
+  }
+  async function captureVerdictCounterexamples(r, verdict) {
+    const pid = project(), epoch = projectEpoch;
+    const refs = runBasisIds(r).slice(0, 8).map(card)
+      .filter((c) => c?.state === 'active' && !c.stale && cardLibrary(c) === 'project')
+      .map(({ id, rev }) => ({ id, rev }));
+    let saved = 0;
+    const sameProject = () => !stopped && epoch === projectEpoch && pid === project();
+    try {
+      for (const { scheme, reason, scope } of verdict.eliminated.slice(0, 5)) {
+        if (!sameProject()) return;
+        const key = [r.id, verdict.result.version, scheme].join('|');
+        const request = verdictCaptures.get(key) || { rid: uid() };
+        if (request.busy || request.saved) continue;
+        request.busy = true;
+        verdictCaptures.set(key, request);
+        try {
+          await mutation({ action: 'capture', kind: 'counterexample', library: 'project', state: 'draft', origin: 'worker',
+            title: short('淘汰方案 · ' + scheme, 159, 159), body: scheme + '\n淘汰原因：' + (reason || '待核对复核交付'),
+            scope, source: `${r.id} · ${verdict.check.id} V${verdict.result.version} · 多方案复核`, refs }, request.rid);
+          request.saved = true;
+          saved++;
+        } finally {
+          request.busy = false;
+        }
+      }
+    } finally {
+      if (saved && sameProject()) await refresh(pid, true);
+    }
+    if (sameProject()) toast(saved ? `已保存 ${saved} 张项目反例待核草稿。` : '本轮反例已保存或正在保存。');
+  }
+  async function verdictAction(action, id) {
+    const select = $('pmicVerdictCard')?.querySelector('[data-verdict-scheme]');
+    if (!pmic || select?.dataset.verdictScheme !== id) return;
+    const current = guardUI(true), option = select.selectedOptions[0];
+    const r = await get('run', { id });
+    if (!current() || !select.isConnected || select.value !== option?.value) return;
+    const verdict = pmicVerdict(r);
+    if (r.id !== id || !verdict || select.closest('[data-verdict-check]').dataset.verdictCheck !==
+        [verdict.check.id, verdict.result.version, verdict.check.resultHash].join('|'))
+      return tell('裁决或依据已变化，请刷新后重新核对。');
+    if (action === 'captureVerdictCounterexamples') return captureVerdictCounterexamples(r, verdict);
+    const step = verdict.candidates.find((s) => s.id === option.value), result = verdict.latest(step);
+    if (!result || Number(option.dataset.rev) !== result.version || option.dataset.sha !== step.resultHash)
+      return tell('候选方案已变化，请重新核对交付。');
+    const title = step.coreSubtask, excerpt = result.text.trim();
+    if (action === 'continueWinnerRun') {
+      // Neither the original comparison task nor the check report belongs in the new work package.
+      return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', taskTier: 'subblock_opt',
+        task: short(`仅深化「${title}」，按本方案交付复算并优化关键参数。\n${excerpt}`, 3999, 3999),
+        subtasks: [{ worker: step.worker, title, goal: '在所选方案内优化，按统一工况给出参数差异、裕量及复验步骤。' }],
+        basis: r.steps[0]?.coreBasis || '', include: reusableBasis(runBasisIds(r)) });
+    }
+    const why = step === verdict.picked ? '依据胜出方案的裁决建议，待独立验证。' : '裁决建议值，请核对是否适用于所选方案。';
+    return sandboxEditor({
+      domain: ['layout', 'rd_floorplan', 'rd_interconnect'].includes(step.worker) ? 'layout' : 'circuit',
+      subject: short((pmicModuleName(r.task) || title).normalize('NFKC').replace(/[:\/\\\r\n\t]+|\.{2,}/g, ' ').trim().replace(/^\.$/, '') || '候选模块', 80, 80, ''),
+      title, summary: short(excerpt, 5999, 5999), sourceJob: step.id, sourceRev: result.version, sourceHash: step.resultHash,
+      changes: verdict.parameters.map((p) => ({ ...p, before: p.before || '待核', why })),
+      checks: [...(result.checks || []).map((c) => ({
+        name: short(c.label || '计算核对', 159, 159), status: c.status === 'pass' ? 'passed' : 'failed',
+        detail: short([c.message, c.unit].filter(Boolean).join(' · ') || '请核对计算记录', 1999, 1999),
+      })), ...verdict.checks].slice(0, 128),
+    });
+  }
   function runContent(r) {
     const id = r.id, publishable = canPublishRunArch(r);
     return `<div class="row"><b>${h(flows[r.flow])} · 目标 R${r.goalRev}</b>${r.stale ? status('stale') : status(r.state)}
  ${pmic ? tag(targetName(r), 'info') : ''}${pmic && r.taskTier ? tag(tierLabels[r.taskTier] || r.taskTier, 'ok') : ''}${publishable ? btn('publishRunArch', '存入项目架构', r.id, 'mini secondary') : ''}</div>
+ ${pmic ? verdictCard(r) : ''}
  ${pmic && r.summaryPaused && r.pausedCheckId ? `<div class="hint attn row">汇总已暂停，待验证项将保留在风险章节。
  ${btn('operate', '直接继续汇总（保留待验证风险）', r.pausedCheckId + '|continueSummary', 'mini',
     `data-rev="${h(r.pausedCheckRev)}" data-check-id="${h(r.pausedCheckId)}" data-paused-run="${h(r.id)}"`)}</div>` : ''}
@@ -7216,6 +7442,11 @@
     const steps = new Map([...pane.querySelectorAll('.task-block')].map((step) => [step.dataset.step, step]));
     const next = document.createElement('template');
     next.innerHTML = body;
+    const previousScheme = pane.querySelector('[data-verdict-scheme]');
+    const nextScheme = next.content.querySelector('[data-verdict-scheme]');
+    if (previousScheme && nextScheme && previousScheme.closest('[data-verdict-check]').dataset.verdictCheck ===
+        nextScheme.closest('[data-verdict-check]').dataset.verdictCheck &&
+        [...nextScheme.options].some((o) => o.value === previousScheme.value)) nextScheme.value = previousScheme.value;
     const acting = $('panel').open && $('panelForm')?.dataset.stepId;
     const previousList = pane.querySelector('[data-run-steps]'), nextList = next.content.querySelector('[data-run-steps]');
     const sameSteps = previousList && previousList.children.length === nextList.children.length &&
@@ -7464,6 +7695,7 @@
       <div class="tail">${btn('reviewOpen', '查看四视图推演', s.id, 'mini secondary')}
       ${btn('editSandbox', '继续推演修改', s.id, 'mini')}${btn('delSandbox', '删除沙盒稿', s.id, 'mini ghost')}
       ${pmic && s.hasGeometry ? btn('drawingToSignalFlow', '🔀 提取信号流图', sandboxKey(s), 'mini secondary') : ''}
+      ${pmic && !state.collab?.enabled ? btn('promoteSandboxBaseline', '⚡ 一键晋升基线', s.id, 'mini primary') : ''}
       ${pmic ? btn('sandboxToProposal', '以此沙盒稿起草工程候选版', s.id, 'mini secondary') : ''}${
         team.canCoSync(s) ? btn('teamCoSync', pmic ? '发送沙盒示意稿与协同需求' : '定稿并同步给负责人 →', s.id, 'mini primary') : ''}</div></article>`;
   }
@@ -8207,6 +8439,78 @@
       throw Error('沙盒稿已变化，请重新打开最新版。');
     return adoptSketch(sketch);
   }
+  function alignedSandboxChanges(sketch, original) {
+    const rows = (parameters) => Array.isArray(parameters) ? parameters :
+      Object.entries(parameters || {}).map(([name, value]) => ({ name, value }));
+    const sourceRows = hasParameters(sketch.parameters) ? rows(sketch.parameters) : (sketch.changes || []);
+    const baseRows = hasParameters(original.parameters) ? rows(original.parameters) : (original.changes || []);
+    const beforeByName = new Map(baseRows.map((p) => [p.name ?? p.label, p]));
+    const previous = new Map((sketch.changes || []).map((c) => [c.name, c]));
+    const changes = [];
+    for (const p of sourceRows) {
+      const name = p.name ?? p.label, base = beforeByName.get(name), prior = previous.get(name);
+      const before = base?.after ?? base?.value ?? '基线未列出', after = p.after ?? p.value;
+      const unit = p.unit || prior?.unit || base?.unit || '';
+      const unitChanged = base?.unit && base.unit !== unit;
+      if (base && String(before) === String(after) && !unitChanged) continue;
+      const beforeText = short(String(unitChanged ? before + ' ' + base.unit : before), 1000, 1000, '');
+      changes.push({ name, before: beforeText, after, unit,
+        why: prior?.why || p.why || '按当前基线对齐沙盒参数' });
+    }
+    return changes;
+  }
+  async function promoteSandboxToBaseline(id) {
+    // The review pane treats an undefined return value as a completed approval.
+    const block = (error) => { tell(error); return { ok: false, error }; };
+    if (!pmic || state.collab?.enabled || projectReadOnly()) return block('仅可在可写的个人项目中直接晋升沙盒稿。');
+    const pid = project(), epoch = projectEpoch, current = guardUI(true);
+    const listed = viewedMaterial?.id === id ? viewedMaterial : reviewData.sandboxes?.find((s) => s.id === id);
+    const sketch = await get('review', { id });
+    if (!current()) return false;
+    const latest = await get('reviews');
+    if (!current()) return false;
+    const fresh = latest.sandboxes?.find((s) => s.id === id);
+    if (sketch.id !== id || sketch.state !== 'sandbox' || !fresh || !listed ||
+        [fresh, listed].some((s) => s.rev !== sketch.rev || s.sha !== sketch.sha))
+      return block('沙盒稿已变化，请重新打开最新版。');
+    if (sketch.checks?.some((c) => c.status === 'failed')) return block('沙盒仍有未通过的验证，请修正后再晋升。');
+    if (sketch.sourceCurrent === false) return block('沙盒来源工作已过期或存在未决缺陷，请核对来源后再晋升。');
+    if (hasPending(latest.items, sketch)) return block('该对象已有待处理候选版，请先完成审阅或修订。');
+    const base = latest.items.find((m) => m.state === 'approved' && m.isCurrent && subjectKey(m) === subjectKey(sketch));
+    if (base?.domain && base.domain !== sketch.domain) return block('当前基线职责域不同，请核对沙盒稿的对象和职责域。');
+    let changes = sketch.changes || [];
+    if (base && base.sha !== sketch.baseHash && (hasParameters(sketch.parameters) || sketch.changes?.length)) {
+      const original = await get('review', { id: base.id });
+      if (!current()) return false;
+      if (!original.isCurrent || referenceKey(original) !== referenceKey(base)) return block('基线已变化，请刷新后核对。');
+      changes = alignedSandboxChanges(sketch, original);
+    }
+    const writable = () => !stopped && epoch === projectEpoch && pid === project() && !state.collab?.enabled && !projectReadOnly();
+    if (!writable()) return false;
+    const proposal = {
+      domain: sketch.domain, subject: sketch.subject, title: sketch.title, summary: sketch.summary,
+      baseHash: base?.sha || '', note: sketch.note || '', changes, checks: sketch.checks || [],
+      parameters: sketch.parameters, geometry: sketch.geometry, localSource: sketch.localSource || {},
+      sourceJob: sketch.sourceJob || '', sourceRev: sketch.sourceRev || 0, sourceHash: sketch.sourceHash || '',
+    };
+    const candidate = await mutation({ action: 'stage', proposal }, uid());
+    if (!writable()) return false;
+    let approved;
+    try {
+      approved = await mutation({ action: 'decide', id: candidate.id, rev: candidate.rev, sha: candidate.sha,
+        decision: 'approve', confirmed: true, ackUnknown: true, note: '单人模式沙盒验证通过，直接晋升为当前模块设计基线。' }, uid());
+    } finally {
+      // A failed approval still leaves a real candidate in the review queue.
+      if (writable()) await refresh(pid, true);
+    }
+    if (!current()) return;
+    if (viewedMaterial?.id === id) {
+      leaveReview();
+      page = 'review';
+      render();
+    }
+    toast(['「' + sketch.subject + '」已晋升为当前模块设计基线。', approved.warning, approved.noteWarning].filter(Boolean).join(' '));
+  }
   async function adoptSketch(sketch, demand) {
     const fromSandbox = pmic && !demand && sketch.state === 'sandbox';
     if ((!fromSandbox || state.collab?.enabled) && !team.domains(state.collab).includes(sketch.domain))
@@ -8248,6 +8552,11 @@
       const original = await get('review', { id: base.id });
       if (!current()) return;
       if (!original.isCurrent || referenceKey(original) !== referenceKey(base)) throw Error('本域基线已变化，请核对最新图纸。');
+      if (fromSandbox && sketch.baseHash && sketch.baseHash !== original.sha &&
+          (hasParameters(sketch.parameters) || sketch.changes?.length)) {
+        fields.changes = alignedSandboxChanges(sketch, original);
+        toast('基线已升至 V' + original.major + '，已自动按最新基线重新对齐参数差异。');
+      }
       return proposalEditor(original, fields);
     }
     return proposalEditor({ domain: sketch.domain, subject: sketch.subject }, fields);
@@ -8284,6 +8593,7 @@
         const localActions = { close: closeReview, revise: () => sandboxEditor(d), loadBase: actions.loadBase,
           updateLocalSource: actions.updateLocalSource };
         if (pmic) localActions.promoteProposal = () => sandboxToProposal(id);
+        if (pmic && !state.collab?.enabled) localActions.promoteBaseline = () => promoteSandboxToBaseline(id);
         if (team.canCoSync(d)) localActions.coSync = () => team.coSync(d);
         return showReview(d, localActions);
       }
@@ -8357,13 +8667,10 @@
           actions.revise = () => proposalEditor(d);
         if (d.state === 'approved' && !d.isCurrent && !hasCandidate && d.sourceCurrent !== false)
           actions.restore = () => proposalEditor(d);
-        actions.continueWith = async (noteText) => {
-          const active = guardUI();
-          const fresh = await get('review', { id });
-          if (!active() || !current()) return false;
-          if (fresh.sha !== d.sha || fresh.state !== d.state || fresh.sourceCurrent === false)
-            throw Error('来源或版本已变化，请重新查看。');
+        const continueReview = (d, noteText, returned = false) => {
           const t = defaultTask();
+          if (pmic) Object.assign(t, pmicContextualSubtasks('subblock_opt', { moduleName: d.subject },
+            d.domain === 'layout' ? 'layout' : 'circuit'), { deliveryTarget: 'cards' });
           if (d.state !== 'approved' || d.isCurrent) t.basis = referenceKey(d);
           const change = d.changes.map((c) => c.name + ' ' + c.before + ' → ' + c.after + ' ' + c.unit).join('，');
           const risks = d.checks
@@ -8380,17 +8687,42 @@
             d.summary +
             (!t.basis && change ? '\n本版参数\n' + change : '') +
             (!t.basis && risks ? '\n待核验项\n' + risks : '');
-          if (lead.length + noteText.length > 3880)
-            throw Error('请将本轮意见缩短到 3600 字以内，完整意见可先留在审阅记录。');
-          t.task =
-            handoff.length > 4000
-              ? short(handoff, 3930, 3930, '\n（材料为摘录，尚未携带完整附件。请先补齐本轮必要数据。）')
-              : handoff;
+          if (lead.length + noteText.length > 3880) {
+            if (!returned) throw Error('请将本轮意见缩短到 3600 字以内，完整意见可先留在审阅记录。');
+            // The returned material is already pinned. Preserve even a full 4000-character review note.
+            t.task = noteText;
+          } else t.task = handoff.length > 4000
+            ? short(handoff, 3930, 3930, '\n（材料为摘录，尚未携带完整附件。请先补齐本轮必要数据。）')
+            : handoff;
           t.accept =
             '逐条回应工程师的优化意见，说明修改对象、前后数值、单位、依据和必要的复验。附件和原生工程未随文字发送，资料不足时列出缺口。';
           t.budget = Math.max(t.budget, recommendedTaskBudget(t, 6800));
           if (!startFlow(t, { carryingReview: true })) return false;
           toast('已带入意见和材料文字，尚未派工。图纸与波形文件未发送。');
+        };
+        actions.continueWith = async (noteText) => {
+          const active = guardUI();
+          const fresh = await get('review', { id });
+          if (!active() || !current()) return false;
+          if (fresh.sha !== d.sha || fresh.state !== d.state || fresh.sourceCurrent === false)
+            throw Error('来源或版本已变化，请重新查看。');
+          return continueReview(pmic ? fresh : d, noteText);
+        };
+        if (pmic && actions.decide && actions.continueWith) actions.returnAndContinue = async (noteText) => {
+          if (!current()) return false;
+          await mutation({ action: 'decide', id, rev: d.rev, sha: d.sha, decision: 'return',
+            note: noteText, confirmed: true, ackUnknown: false }, uid());
+          if (!current() || !(await refresh(pid, true)) || !current()) return false;
+          leaveReview();
+          page = 'review';
+          render();
+          const active = guardUI(true);
+          const updated = await get('review', { id });
+          if (!active()) return false;
+          if (updated.id !== id || updated.rev !== d.rev || updated.sha !== d.sha ||
+              updated.state !== 'returned' || updated.sourceCurrent === false)
+            return tell('已退回，但材料或来源已变化，请重新打开核对后复验。');
+          return continueReview(updated, noteText, true);
         };
       }
     }
@@ -8501,6 +8833,8 @@
         deck.all = false;
       }
       batchAudits.clear();
+      filteredBatchIds.clear();
+      pendingBatchSearch.clear();
       cockpitArchCache = null;
       archSvgCache.clear();
       cockpitSignalFlowOpen = false;
@@ -8601,6 +8935,9 @@
       const box = $('specLookup');
       box.oninput = () => {
         specSearch = box.value;
+        specSearchReq++;
+        pendingBatchSearch.add('specs');
+        renderBatchTools('specs');
         specLimit = 32;
         clearTimeout(specSearchTimer);
         specSearchTimer = setTimeout(() => listSpecs().catch(searchError), 180);
@@ -8613,6 +8950,12 @@
       box.maxLength = 200;
       box.oninput = () => {
         search = box.value;
+        if (pmic) {
+          const key = 'memory:' + libraryFilter;
+          cardSearchReq++;
+          pendingBatchSearch.add(key);
+          renderBatchTools(key);
+        }
         limit = 32;
         clearTimeout(timerSearch);
         timerSearch = setTimeout(() => listCards().catch(searchError), 180);
@@ -8666,7 +9009,9 @@
     leaveReview();
     d.budget = Math.max(d.budget || DEFAULT_CONTEXT_BUDGET, recommendedTaskBudget(d, d.budget || DEFAULT_CONTEXT_BUDGET));
     taskDraft = d;
-    planDraft = pmic && d.task && d.deliveryTarget ? { targetCustom: true, deliveryTarget: d.deliveryTarget } : {};
+    planDraft = pmic ? { syncedIdea: '', syncedTweak: '' } : {};
+    if (pmic && d.task && d.deliveryTarget && !d.taskTier)
+      Object.assign(planDraft, { targetCustom: true, deliveryTarget: d.deliveryTarget });
     if (pmic) flowView = 'compose';
     page = 'flow';
     flowDirty = !!d.task;
@@ -8910,9 +9255,12 @@
       const sourcesChanged = (viewing || drawer?.refresh) && data && JSON.stringify(state.runs) !== JSON.stringify(next.runs);
       const cardsChanged = pmic && was === id && state.version !== next.version;
       // Keep the reading position, text selection and local table scrolls during unrelated job updates.
+      const viewedRev = Number($('archPage')?.architecture?.rev);
       const sameReport = pmic && page === 'arch' && !force && was === id && $('archPage')?.architecture &&
         !cardsChanged && state.project?.rev === next.project?.rev &&
         state.architectures?.[0]?.staleRefCount === next.architectures?.[0]?.staleRefCount &&
+        state.architectures?.find((a) => a.rev === viewedRev)?.engineeringVerified ===
+          next.architectures?.find((a) => a.rev === viewedRev)?.engineeringVerified &&
         state.architectures?.[0]?.rev === next.architectures?.[0]?.rev;
       const prev = state, prevReviews = reviewData, wasReadOnly = pmic && projectReadOnly();
       state = next;
@@ -9296,8 +9644,9 @@
         if (!pmic) break;
         const a = cockpitArchitecture();
         if (!a?.openRisks?.length || String(a.rev) !== key) return tell('架构已更新，请重新选择。');
-        return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', workers: ['design', 'rd_budget'],
-          task: `依据项目架构 V${a.rev}，专项核算并消解待验证风险：\n${a.openRisks.slice(0, 2).join('\n')}` });
+        const risks = a.openRisks.slice(0, 2).join('\n');
+        return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', ...pmicContextualSubtasks('subblock_opt', risks),
+          task: `依据项目架构 V${a.rev}，专项核算并消解待验证风险：\n${risks}` });
       }
       case 'relayFirstSandbox':
         if (!pmic) break;
@@ -9314,13 +9663,27 @@
       case 'selectFlowRun':
         if (pmic) return openRun(key);
         break;
+      case 'adoptVerdictSandbox':
+      case 'continueWinnerRun':
+      case 'captureVerdictCounterexamples':
+        if (pmic) return verdictAction(k, key);
+        break;
       case 'distillJobCards':
         if (pmic) return distillCards({ jobId: key, stepVersion: Number(b.dataset.rev) });
         break;
       case 'newArchFlow':
         if (!pmic) break;
-        return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', researcher: 'feasibility',
-          workers: ['architect', 'rd_budget', 'rd_interface'] });
+        return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', ...pmicContextualSubtasks('system') });
+      case 'downloadArchVeriloga': {
+        if (!pmic) break;
+        const root = $('archPage'), a = root?.architecture;
+        if (!a || String(a.rev) !== key || root.getAttribute('aria-busy') === 'true')
+          return tell('架构已变化，请重新选择版本。');
+        const blocks = [...(a.markdown || '').matchAll(/^[ \t]*```veriloga?\b[^\n]*\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/gim)]
+          .map((match) => match[1].trimEnd()).filter(Boolean);
+        if (!blocks.length) return tell('当前版本未找到完整的 Verilog-A 代码块。');
+        return downloadBlob(new Blob([blocks.join('\n\n') + '\n'], { type: 'text/plain;charset=utf-8' }), `pmic_arch_v${a.rev}.va`);
+      }
       case 'publishRunArch':
         if (!pmic) break;
         return saveArch({ action: 'publishRunArchitecture', runId: key }, b);
@@ -9540,6 +9903,9 @@
         return forkToSandbox(reviewData.items.find((d) => d.id === key));
       case 'sandboxToProposal':
         if (pmic) return sandboxToProposal(key);
+        break;
+      case 'promoteSandboxBaseline':
+        if (pmic) return promoteSandboxToBaseline(key);
         break;
       case 'editSandbox': {
         const current = guardUI(true);
@@ -9772,6 +10138,7 @@
   });
   const assistant = pmic ? window.PmicAssistant({
     pmic, $, h, uid, toast, tell, modal, close, project, state: () => state, refresh, projectReadOnly, isWriting,
+    getRun: (id) => get('run', { id }),
     openSignalFlowSynthesizer: (opts) => openSignalFlowModal(opts),
     openExternalLibrary: (opts) => openExternalLibraryModal(opts),
     focusTeamItem: async ({ kind, id } = {}) => {

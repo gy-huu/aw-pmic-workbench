@@ -22,6 +22,7 @@ MAX_HITS = 40
 MAX_FILE_BYTES = 16 * 1024 * 1024
 _SCAN_BYTES = 256 * 1024 * 1024
 _SCAN_ENTRIES = 20_000
+_DRIVE_REMOTE = 4
 _EXTENSIONS = frozenset(
     (
         ".md .txt .json .csv .tsv .yaml .yml .toml .ini .cfg .py .js .mjs .cjs .ts .html .css .xml .svg "
@@ -120,6 +121,19 @@ def relative(value):
     return "/".join(parts)
 
 
+def _drive_type(path):
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    return ctypes.windll.kernel32.GetDriveTypeW(path.anchor)
+
+
+def _allowed_link_count(path, info):
+    # Some SMB servers report zero links for an ordinary file.
+    return info.st_nlink == 1 or (info.st_nlink == 0 and _drive_type(path) == _DRIVE_REMOTE)
+
+
 def _checked(path, *, file=False):
     """Walk from the volume for each use, including when a parent changed after preview."""
     for item in (*reversed(path.parents), path):
@@ -127,7 +141,11 @@ def _checked(path, *, file=False):
         kind = stat.S_ISREG if file and path == item else stat.S_ISDIR
         _require(kind(info.st_mode) and not runner._is_disallowed_reparse(item, info))
     try:
-        _require(path.resolve(strict=True) == path)
+        resolved = path.resolve(strict=True)
+        if resolved != path:
+            # A mapped drive may resolve to UNC. Only the drive prefix may change.
+            _require(_drive_type(path) == _DRIVE_REMOTE)
+            _require(resolved == Path(path.anchor).resolve(strict=True) / path.relative_to(path.anchor))
     except RuntimeError:  # Python 3.12 reports symlink loops as RuntimeError.
         raise ValueError(_DENIED) from None
     return info
@@ -139,10 +157,8 @@ def _root(value, protected):
     path = Path(value)
     _require(path.is_absolute() and path.parent != path and all(_part(p) for p in path.parts[1:]))
     if os.name == "nt":
-        import ctypes
-
         _require(re.fullmatch(r"[a-zA-Z]:", path.drive))
-        _require(ctypes.windll.kernel32.GetDriveTypeW(path.anchor) in (2, 3, 6))
+        _require(_drive_type(path) in (2, 3, _DRIVE_REMOTE, 6))
         _require(
             not (len(path.parts) <= 3 and path.parts[1].casefold() in ("users", "documents and settings"))
         )
@@ -177,11 +193,13 @@ def _file(root, name, *, limits=None, stop=None, deadline=None):
     _check_active(stop, deadline)
     path = root / relative(name)
     info = _checked(path, file=True)
-    _require(path.is_relative_to(root) and info.st_nlink == 1 and info.st_size <= MAX_FILE_BYTES)
+    _require(
+        path.is_relative_to(root) and _allowed_link_count(path, info) and info.st_size <= MAX_FILE_BYTES
+    )
     with path.open("rb", buffering=0) as stream:
         # Match the opened handle to the checked object before reading any bytes.
         before = os.fstat(stream.fileno())
-        _require(os.path.samestat(before, info) and before.st_nlink == 1)
+        _require(os.path.samestat(before, info) and _allowed_link_count(path, before))
         _require(os.path.samestat(before, _checked(path, file=True)))
         _check_active(stop, deadline)
         _require(before.st_size <= MAX_FILE_BYTES)
@@ -201,7 +219,7 @@ def _file(root, name, *, limits=None, stop=None, deadline=None):
         _require(
             len(data) == before.st_size == after.st_size <= MAX_FILE_BYTES
             and after.st_mtime_ns == before.st_mtime_ns
-            and after.st_nlink == 1
+            and _allowed_link_count(path, after)
         )
     _check_active(stop, deadline)
     _require(b"\0" not in data)
@@ -256,7 +274,11 @@ def _tree(root, limits, *, stop=None, deadline=None):
                     continue
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(path)
-                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= MAX_FILE_BYTES:
+                elif (
+                    stat.S_ISREG(info.st_mode)
+                    and _allowed_link_count(path, info)
+                    and info.st_size <= MAX_FILE_BYTES
+                ):
                     name = relative(path.relative_to(root).as_posix())
                     if limits["files"] < 1:
                         limits["limited"] = True
@@ -427,7 +449,7 @@ def _segment(lines, first, last, available, stop=None, deadline=None):
 
 def _file_version(path):
     info = _checked(path, file=True)
-    _require(info.st_nlink == 1 and info.st_size <= MAX_FILE_BYTES)
+    _require(_allowed_link_count(path, info) and info.st_size <= MAX_FILE_BYTES)
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 

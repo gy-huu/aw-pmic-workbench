@@ -311,7 +311,7 @@ def _limit_search_refs(output, pins):
 
 
 class Desk:
-    def __init__(self, root, execute=default_engine, enabled=None, limit=3, resume_report="", core_guard=None):
+    def __init__(self, root, execute=default_engine, enabled=None, limit=6, resume_report="", core_guard=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = self.root / "team.sqlite3"
@@ -1518,16 +1518,25 @@ class Desk:
             self.log(card, "feedback", note, "独立复核", "waiting" if upstream else "queued",
                      from_id=review["id"])
 
+    @staticmethod
+    def _worker_slot(t):
+        if t.get("coreRun") and t.get("coreSubtask"):
+            return (t["coreRun"], t["id"])
+        return t["worker"]
+
     def select(self):
-        busy = {a[1] for a in self.active.values()}
-        busy.update(self.rows[k]["worker"] for k in self._pending)
+        busy = {
+            self._worker_slot(self.rows[k]) if k in self.rows else a[1]
+            for k, a in self.active.items()
+        }
+        busy.update(self._worker_slot(self.rows[k]) for k in self._pending if k in self.rows)
         for k in self._queued:
             t = self.rows[k]
             if (
                 t["state"] == "queued"
                 and (self.enabled or (self.core_enabled and t.get("coreRun")))
                 and not t.get("supersededBy")
-                and t["worker"] not in busy
+                and self._worker_slot(t) not in busy
                 and k not in self.active
             ):
                 return t

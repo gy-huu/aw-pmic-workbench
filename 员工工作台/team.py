@@ -156,6 +156,8 @@ kind 仅取 lesson|decision|counterexample|rule|evidence|note。按以下字段�
 ```"""
 
 
+_CALC_EXPRESSION = "expression 支持十进制数字、基础算术、常量 pi 和初等函数 sqrt/ln/log10/exp/atan/sin/cos。"
+
 _TIER_DIRECTIVES = {
     "system": {
         "frame": (
@@ -172,6 +174,13 @@ _TIER_DIRECTIVES = {
             "在 report 中核验跨模块行为契约。对照第 1 步的行为级契约表和 Verilog-A 闭环模型，"
             "逐模块核对接口两端电平、阻抗、增益、带宽 BW、极点、延迟、阈值和迟滞，汇总静态电流 Iq 预算。"
             "逐项复算各岗 aw-calc，列明偏差、闭环影响、裕量和待验证边界。"
+        ),
+        "summary": (
+            "对照独立复核意见校正并保留第 1 步的《系统行为级模型与模块边界契约》。"
+            "第 2 章用 ```veriloga 围栏完整保留可在 Spectre 运行的 Verilog-A 行为级模型骨架。"
+            "第 3 章完整保留按模块列出的 GFM 定量端口与行为传递契约表，逐项核对模型与表中的端口、传递关系和参数。"
+            "缺失依据和未决分歧列入第 6 章，标为待核。"
+            + _ARCHITECTURE["summary"]
         ),
     },
     "module": {
@@ -206,6 +215,14 @@ _TIER_DIRECTIVES = {
             "（1）覆盖全部方案的 GFM 横向对比矩阵，按相同工况列出基线、指标、单位、裕量、代价与硬边界判定。"
             "（2）首选推荐方案与备选保底方案、推荐理由及各淘汰方案依据。合格方案不足时明确空缺。"
             "（3）提请工程师审查拍板的关键取舍与最小 Spectre/Virtuoso 验证步骤，列明激励、观测点与通过判据。"
+            "\n在 report 最末尾只附一个 aw-verdict 围栏，块内按下列结构填写与正文一致的严格 JSON 对象。"
+            "首选或备选空缺时对应字段填空字符串，无条目时填空数组。\n"
+            "```aw-verdict\n"
+            '{"winner":"方案B：...","runnerUp":"方案A：...","summary":"首选推荐理由（≤160字）",\n'
+            '"parameters":[{"name":"关键参数","before":"原值","after":"推荐值","unit":"单位"}],\n'
+            '"checks":[{"name":"验证项","target":"通过判据","method":"Spectre激励与观测点"}],\n'
+            '"eliminated":[{"scheme":"方案C：...","reason":"违反硬边界或淘汰死因","scope":"适用模块与极限工况"}]}\n'
+            "```"
         ),
     },
 }
@@ -390,7 +407,7 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
             "\n工程详表。正文可按需展开至约 8000 字，优先覆盖指定输入、单位、数值、证据定位和例外。"
             "缺少依据请直接写明。若涉及可复算的算术，正文末附至多一个以三个反引号和 aw-calc 开头、三个反引号结束的代码块。"
             "块内只写 JSON 数组，最多 32 行。每行键 label、expression、claimed、unit、tolerance 均用字符串。"
-            "expression 只含十进制数字和基础算术。claimed 为结论数值，tolerance 为有依据的非负绝对容差。"
+            f"{_CALC_EXPRESSION}claimed 为结论数值，tolerance 为有依据的非负绝对容差。"
             "先统一单位，禁止调用工具。仅在有依据时写计算行，无计算无需附块。"
         )
     if t.get("reportMode")=="engineering" and t["phase"]=="check":
@@ -418,16 +435,22 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
             "引用请标出条目版本和前置工作卡号。不要复制原始资料包、个人信息或受控引用。"
         )
         stage = "frame" if t["phase"] == "work" and not t.get("deps") else t["phase"]
-        directive = _TIER_DIRECTIVES.get(tier, {}).get(stage) if mode != "ask" else None
+        directive = None
+        if mode != "ask":
+            if stage in ("summary", "manual"):
+                if tier == "system" and t["worker"] == "knowledge" and t.get("coreTarget") == "architecture":
+                    directive = _TIER_DIRECTIVES["system"]["summary"]
+            else:
+                directive = _TIER_DIRECTIVES.get(tier, {}).get(stage)
         if directive:
-            prompt = prompt.replace("通常不超过1100字。", "").replace("，不超过600字", "")
+            prompt = prompt.replace("通常不超过1100字。", "").replace("，不超过600字", "").replace("1500字以内，", "")
             prompt += "\n" + directive
             if stage == "work":
                 prompt += (
                     "分派范围以工作包中的「本岗分派子任务」为准，未列明时依本岗 goal。"
                     "有依据的计算在文末合并为一个 ```aw-calc 围栏，内含 1～32 行的 JSON 数组。"
                     "每行仅用 label、expression、claimed、unit、tolerance 五个字符串字段，"
-                    "统一单位后代入数值，注明非负绝对容差。缺失数据标为待核。"
+                    f"统一单位后代入数值，注明非负绝对容差。{_CALC_EXPRESSION}缺失数据标为待核。"
                 )
             elif stage == "check" and t.get("coreTarget") == "architecture":
                 prompt += _ARCHITECTURE["check"]

@@ -23,8 +23,11 @@ _LIMITS = {"label": 80, "expression": MAX_EXPRESSION, "claimed": MAX_LITERAL,
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 _DECIMAL = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
 _SCALAR = re.compile(r"[+-]?" + _DECIMAL)
-_TOKEN = re.compile(_DECIMAL + r"|\*\*|[()+*/^-]")
+_FUNCTIONS = ("sqrt", "ln", "log10", "exp", "atan", "sin", "cos")
+_TOKEN = re.compile(_DECIMAL + r"|(?:pi|" + "|".join(_FUNCTIONS) + r")(?!\w)|\*\*|[()+*/^-]")
 _SYMBOLS = str.maketrans({"×": "*", "÷": "/", "−": "-"})
+_PI = Decimal("3.14159265358979323846264338327950288419716939937510"
+              "58209749445923078164062862089986280348253421170679")
 
 
 class _Invalid(ValueError):
@@ -66,6 +69,97 @@ def _number(s):
     if exponent and abs(int(exponent)) > MAX_EXPONENT:
         raise _Invalid("科学计数的指数绝对值不能超过 100")
     return _bounded(Fraction(Decimal(s)))
+
+
+def _context(prec):
+    # Fresh flags and explicit settings keep both evaluation and display thread-independent.
+    return Context(prec=prec, rounding=ROUND_HALF_EVEN, Emin=-9999, Emax=9999,
+                   capitals=1, clamp=0, flags=[], traps=[InvalidOperation, Overflow, DivisionByZero])
+
+
+def _decimal(ctx, value):
+    return ctx.divide(Decimal(value.numerator), Decimal(value.denominator))
+
+
+def _trig(ctx, x, cosine):
+    # Reduce to [-pi, pi], then use symmetry so the series only sees [0, pi/4].
+    angle = ctx.remainder_near(x, ctx.multiply(2, _PI))
+    negative = not cosine and angle < 0
+    angle = angle.copy_abs()
+    half_pi = ctx.divide(_PI, 2)
+    if angle > half_pi:
+        angle = ctx.subtract(ctx.plus(_PI), angle)
+        if cosine:
+            negative = True
+    if angle > ctx.divide(_PI, 4):
+        angle = ctx.subtract(half_pi, angle)
+        cosine = not cosine
+
+    # Successive sine/cosine terms differ by -x² / (k * (k-1)).
+    multiplier = ctx.minus(ctx.multiply(angle, angle))
+    total = term = Decimal(1) if cosine else angle
+    for k in range(2 if cosine else 3, 2 * ctx.prec, 2):
+        term = ctx.divide(ctx.multiply(term, multiplier), k * (k - 1))
+        updated = ctx.add(total, term)
+        if updated == total:
+            break
+        total = updated
+    return total.copy_negate() if negative else total
+
+
+def _atan(ctx, x):
+    u = x.copy_abs()
+    reciprocal = u > 1
+    if reciprocal:
+        u = ctx.divide(1, u)
+    # Four half-angle steps bound u by tan(pi/64) before the odd Taylor series.
+    for _ in range(4):
+        root = ctx.sqrt(ctx.add(1, ctx.multiply(u, u)))
+        u = ctx.divide(u, ctx.add(1, root))
+    multiplier = ctx.minus(ctx.multiply(u, u))
+    total = power = u
+    for k in range(3, 2 * ctx.prec, 2):
+        power = ctx.multiply(power, multiplier)
+        updated = ctx.add(total, ctx.divide(power, k))
+        if updated == total:
+            break
+        total = updated
+    angle = ctx.multiply(16, total)
+    if reciprocal:
+        angle = ctx.subtract(ctx.divide(_PI, 2), angle)
+    return angle.copy_negate() if x < 0 else angle
+
+
+def _function(name, x):
+    ctx = _context(84)
+    try:
+        dx = _decimal(ctx, x)
+        # Test the exact fraction, including differences smaller than one Decimal ulp.
+        if name == "sqrt":
+            if x < 0:
+                raise _Invalid("sqrt 参数不能为负数")
+            if not x:
+                return Fraction(0)
+            dec = ctx.sqrt(dx)
+        elif name in ("ln", "log10"):
+            if x <= 0:
+                raise _Invalid(f"{name} 参数必须大于零")
+            dec = ctx.ln(dx) if name == "ln" else ctx.log10(dx)
+        elif name == "exp":
+            if abs(x) > 235:
+                raise _Invalid("exp 参数超出可计算范围")
+            dec = ctx.exp(dx)
+        elif name in ("sin", "cos"):
+            if abs(x) > 10**12:
+                raise _Invalid("三角函数参数超出范围")
+            dec = _trig(ctx, dx, cosine=name == "cos")
+        elif name == "atan":
+            dec = _atan(ctx, dx)
+        else:
+            raise _Invalid("不支持的函数")
+        return _bounded(Fraction(dec))
+    except (InvalidOperation, Overflow, DivisionByZero):
+        raise _Invalid("函数参数超出可计算范围") from None
 
 
 def _tokens(expression):
@@ -134,12 +228,20 @@ class _Parser:
             sign = self.take()
             n = self.factor(depth + 1)
             return -n if sign == "-" else n
+        function = self.take() if self.peek() in _FUNCTIONS else None
+        if function and self.peek() != "(":
+            raise _Invalid("函数参数须用括号括起")
         if self.peek() == "(":
             self.take()
             n = self.sum(depth + 1)
             if self.peek() != ")":
                 raise _Invalid("缺少右括号")
             self.take()
+            if function:
+                n = _function(function, n)
+        elif self.peek() == "pi":
+            self.take()
+            n = _bounded(Fraction(_PI))
         elif self.peek() and self.peek()[0] in "0123456789.":
             n = _number(self.take())
         else:
@@ -180,10 +282,9 @@ class _Parser:
 
 
 def _display(value):
-    # Only rendering rounds. Neither precision nor rounding depends on the hosting thread.
-    ctx = Context(prec=50, rounding=ROUND_HALF_EVEN, Emin=-9999, Emax=9999,
-                  capitals=1, clamp=0, flags=[], traps=[InvalidOperation, Overflow, DivisionByZero])
-    number = ctx.normalize(ctx.divide(Decimal(value.numerator), Decimal(value.denominator)))
+    # Rendering rounds separately, after comparing the exact fractions.
+    ctx = _context(50)
+    number = ctx.normalize(_decimal(ctx, value))
     return format(number, "f" if -12 <= number.adjusted() <= 20 else "E")
 
 
