@@ -1548,7 +1548,7 @@
         <div class="pa-head">
           <div class="pa-brand">${chip}<strong>芯助</strong><span class="pa-status" role="status"></span></div>
           <div class="pa-actions">
-            <button type="button" data-pa="openCutIn" aria-label="已有项目局部切入 / Cadence 工程库绑定" title="已有项目局部切入 / Cadence 工程库绑定">${icon('folder')}</button>
+            <button type="button" data-pa="openCutIn" aria-label="已有项目切入与接手 / Cadence 工程库绑定" title="已有项目切入与接手 / Cadence 工程库绑定">${icon('folder')}</button>
             <button type="button" data-pa="togglePin" aria-pressed="false" aria-label="钉住常驻（切换工作区不自动收起）" title="钉住常驻（切换工作区不自动收起）">${icon('pin')}</button>
             <button type="button" data-pa="goFlow" aria-label="在 AI 作业全宽画布打开" title="在 AI 作业全宽画布打开">${icon('open')}</button>
             <button type="button" data-pa="close" aria-label="收起芯助悬浮窗">${icon('close')}</button>
@@ -1594,6 +1594,7 @@
       </section>`;
     document.body.append(root);
     const fab = $('pmicAssistFab'), panel = $('pmicAssistPanel'), input = $('pmicAssistInput');
+    const fabTitle = fab.title, fabLabel = fab.getAttribute('aria-label');
     const defaultPrompt = input.placeholder;
     const picker = $('pmicAssistRefs'), scope = $('pmicAssistScope'), mode = $('pmicAssistMode'), preset = $('pmicAssistPreset');
     const chatScope = $('pmicAssistChatScope'), sendButton = $('pmicAssistSend'), confirmBar = $('pmicAssistConfirm');
@@ -1646,13 +1647,25 @@
       if (!chat.hidden) chat.scrollTop = chat.scrollHeight;
     }
     const events = new AbortController();
+    const narrow = matchMedia('(max-width: 970px)');
+    function syncFabPlacement() {
+      if (window.innerWidth <= 970 || document.body.classList.contains('pmic-review-wide')) {
+        const routing = document.querySelector('.core-bar .links #routing');
+        if (routing && fab.nextElementSibling !== routing) routing.before(fab);
+      } else if (fab.parentElement !== root) root.prepend(fab);
+    }
+    syncFabPlacement();
+    narrow.addEventListener('change', syncFabPlacement, { signal: events.signal });
+    window.addEventListener('resize', syncFabPlacement, { signal: events.signal });
+    const placementObserver = new MutationObserver(syncFabPlacement);
+    placementObserver.observe(document.body, { attributeFilter: ['class'] });
     document.addEventListener('click', (event) => {
-      if (!pinned && !panel.hidden && !root.contains(event.target) && !$('panel').open) toggle(false);
+      if (!pinned && !panel.hidden && !root.contains(event.target) && !fab.contains(event.target) && !$('panel').open) toggle(false);
     }, { capture: true, signal: events.signal });
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && !event.isComposing && !pinned && !panel.hidden && !root.inert &&
           !$('panel')?.open && !document.body.classList.contains('drawer-open') &&
-          !(matchMedia('(max-width: 970px)').matches && document.body.classList.contains('sideOpen'))) {
+          !(narrow.matches && document.body.classList.contains('sideOpen'))) {
         event.preventDefault();
         toggle(false);
         fab.focus({ preventScroll: true });
@@ -1729,13 +1742,18 @@
       }
       return [...all.values()].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     }
+    function pmicModelText(text) {
+      const parts = String(text || '').split(/\s*·\s*/);
+      const labels = { low: '低', medium: '中', high: '高', xhigh: '极高', priority: '优先响应', default: '标准队列' };
+      return parts.map((part, i) => i >= 2 && Object.hasOwn(labels, part) ? labels[part] : part).join(' · ');
+    }
     function runCard(r, recent = false) {
       const index = rows.indexOf(r);
       const label = r.hasAsking ? '待拍板' : ({
         running: '运行中', queued: '排队中', waiting: '等待中', stopped: '已停止', failed: '未完成',
         blocked: '受阻', stale: '依据已更新', approved: '已接收', review: recent ? '待判断' : '已回复',
       })[r.state] || (finished(r) ? '已回复' : r.state);
-      const meta = [r.activeWorkerName || r.activeWorker, r.activeModel, label, recent && ctx.smallDate(r.updatedAt)]
+      const meta = [r.activeWorkerName || r.activeWorker, pmicModelText(r.activeModel), label, recent && ctx.smallDate(r.updatedAt)]
         .filter(Boolean).map((text) => `<span>${h(text)}</span>`).join(' · ');
       const brief = r.pendingQuestion || r.conclusionBrief || r.nextStep;
       return `<article class="pa-item"><button type="button" class="pa-run" data-pa="openRun" data-row="${index}" data-run-id="${h(r.runId)}">
@@ -1775,11 +1793,20 @@
       rows = scope.value === 'all' ? all : all.filter((r) => r.projectId === project());
       const team = teamItems(s.collab);
       const decisions = rows.filter((r) => r.hasAsking), deliveries = rows.filter((r) => !r.hasAsking && unread(r));
-      const active = rows.filter((r) => live(r) && !r.hasAsking), outstanding = team.length + decisions.length + deliveries.length;
+      const active = rows.filter((r) => live(r) && !r.hasAsking);
+      const counts = [
+        decisions.length && `待拍板 ${decisions.length} 项`,
+        deliveries.length && `未读交付 ${deliveries.length} 份`,
+        team.length && `协同 ${team.length} 项`,
+      ].filter(Boolean).join(' · ');
       const n = rows.filter(unread).length, status = find('.pa-status');
       fab.dataset.running = all.some((r) => r.state === 'running') ? '1' : '0';
       status.dataset.running = active.length ? '1' : '0';
-      setText(status, outstanding ? `${outstanding} 项待处理` : active.length ? `${active.length} 项进行中` : '空闲就绪');
+      setText(status, counts || (active.length ? `${active.length} 轮作业执行中` : '空闲就绪'));
+      const badgeHint = n + team.length > 0
+        ? ` · 未读交付与待拍板 ${n} 项${team.length ? ` · 协同 ${team.length} 项` : ''}` : '';
+      fab.title = fabTitle + badgeHint;
+      fab.setAttribute('aria-label', fabLabel + badgeHint);
       count($('pmicAssistBadge'), n + team.length);
       count(find('.pa-tabs .pa-count'), n + team.length);
       if (panel.hidden || progress.hidden) return;
@@ -1798,7 +1825,7 @@
           <span class="pa-project">${label}</span><strong class="pa-brief">${h(title)}</strong>${icon('open')}</button>`).join('')}
         </section>` + html;
       update(progress, html || `<div class="pa-empty"><strong>暂无作业记录</strong><p>可以从已有电路或版图开始，随时在这里查看交付进度。</p>
-        <button type="button" data-pa="openCutIn">${icon('folder')} 已有项目局部切入（直连 Cadence 库）</button></div>`);
+        <button type="button" data-pa="openCutIn">${icon('folder')} 已有项目切入与接手（直连 Cadence 库）</button></div>`);
       const recentList = progress.querySelector('details');
       if (recentList) {
         recentList.open = recentOpen;
@@ -1881,7 +1908,7 @@
         const actions = project()
           ? `<button type="button" data-pa="prompt">${statusPrompt}</button>
             ${readOnlyTeam() || state().architectures?.length ? '' : '<button type="button" data-pa="openSignalFlow">🔀 快速生成模块信号流图</button>'}`
-          : '<button type="button" data-pa="openCutIn">⚡ 已有项目局部切入</button>';
+          : '<button type="button" data-pa="openCutIn">⚡ 已有项目切入与接手</button>';
         return update(chat, `<div class="pa-empty"><strong>想先核对哪项设计？</strong>
           <p>${readOnlyTeam() ? '可在本机查询项目进度、待办与现行规格。' : '可以查项目依据，也可以带上图纸和工况讨论局部优化。'}</p>
           ${actions}<button type="button" data-pa="openExternalLib">📁 外部资料 AI 归纳知识与 Skill</button></div>`);
@@ -2007,7 +2034,8 @@
       }
       pick.hidden = model.disabled = restricted;
       pick.disabled = sending || restricted;
-      const advisor = mode.value === 'chat' && s.assistantModel;
+      const advisor = mode.value === 'chat' && pmicModelText(s.assistantModel);
+      const route = advisor || pmicModelText(s.model);
       const local = restricted ? '仅本机直查' : mode.value === 'note' && '本机草稿 · 不调模型';
       preset.hidden = mode.value !== 'dispatch';
       chatScope.parentElement.hidden = chat.hidden || mode.value !== 'chat' || restricted;
@@ -2018,8 +2046,8 @@
         sendButton.setAttribute('aria-label', label);
         sendButton.innerHTML = `${icon(mode.value)} ${label}`;
       }
-      model.title = local || (advisor ? '顾问对话路由：' + advisor : s.model || '设置模型路由');
-      setText(model, local || advisor || s.model || '配置模型');
+      model.title = local || (advisor ? '顾问对话路由：' + advisor : route || '设置模型路由');
+      setText(model, local || route || '配置模型');
     }
     input.oninput = () => {
       bindingChange.hidden = true;
@@ -2569,13 +2597,16 @@
           <div class="pa-row">${field('workspacePath', '项目库路径（cds.lib 或工程目录）', data.workspacePath ?? (env?.mode === 'local' ? env.localRoot : ''), '例如 ~/proj/pmic_buck/cds.lib 或工程根目录')}
             <button type="button" class="secondary" id="scanCadenceProject" data-do="scanCadenceProject">读取库与单元（只读）</button></div>
           <div class="pa-check" id="paScanStatus" role="status" hidden></div>
-          <div class="pa-row" id="paLibraryChoices" hidden>
-            <label>Design Library<select name="libSelect" aria-label="Design Library"></select></label>
-            <label>Cell<select name="cellSelect" aria-label="Cell"></select></label></div>
           <div id="paScanTarget" class="pa-target" hidden>
             <div class="pa-row"><strong>✓ 已读取工程库</strong>
-              <button type="button" class="secondary" aria-controls="paManualFields" aria-expanded="false">手动修改单元</button></div>
-            <dl><div><dt>Library</dt><dd></dd></div><div><dt>Cell</dt><dd></dd></div><div><dt>Views</dt><dd></dd></div></dl>
+              <button type="button" class="secondary mini" data-pa-manual-toggle aria-controls="paManualFields" aria-expanded="false">手动修改单元</button></div>
+            <div class="pa-row" id="paLibraryChoices">
+              <label>设计库<select name="libSelect" aria-label="设计库"></select></label>
+              <label>模块单元<select name="cellSelect" aria-label="模块单元"></select></label></div>
+            <dl class="pa-target-meta">
+              <div><dt>当前目标</dt><dd data-pa-meta="target"></dd></div>
+              <div><dt>可用视图</dt><dd data-pa-meta="views"></dd></div>
+            </dl>
           </div>
           <div class="pa-row" id="paManualFields">${field('lib', '设计库名（lib）', data.lib, '支持手动填写', 255)}
             ${field('cell', '单元名（cell）', data.cell, '支持手动填写', 255)}</div>
@@ -2622,17 +2653,20 @@
           ${field('name', '项目名称', data.name, '留空则按 库名_单元名_专项 自动命名', 80)}</div>
         ${openExternalLibrary ? '<div class="pa-row"><button type="button" class="secondary mini" id="paImportLibrary">📁 顺带导入外部知识库 / Skill 文件夹</button></div>' : ''}
         <small>切入后可从顶栏邀请同事。已加入团队的项目可从芯助的「团队」入口查看协同待办。</small>
+        <div class="pa-submit-summary" id="paSubmitSummary" role="status"></div>
       </div>`;
       const form = modal('⚡ 已有项目切入与接手', body, '前往专项派工', submit, true);
       if (unsaved || environment || initialNote) form.dataset.unsaved = '1';
-      const fields = form.elements, choices = $('paLibraryChoices'), status = $('paScanStatus'), scan = $('scanCadenceProject');
+      const fields = form.elements, status = $('paScanStatus'), scan = $('scanCadenceProject');
       const importer = $('paImportLibrary');
       fields.initSignalFlow.checked = !!draft?.initSignalFlow;
       fields.targetPdkId.value = draft?.targetPdkId || '';
       fields.referencePdkId.value = draft?.referencePdkId || '';
       const inventory = $('paInventory'), parse = $('paParseNetlist'), hierarchy = $('paHierarchy'), upload = $('paUpload');
       const confirm = $('confirmAction'), onlyBind = document.createElement('button');
-      const summary = $('paScanTarget'), manual = $('paManualFields'), edit = summary.querySelector('button');
+      const summary = $('paScanTarget'), manual = $('paManualFields'), edit = summary.querySelector('[data-pa-manual-toggle]');
+      const targetMeta = summary.querySelector('[data-pa-meta="target"]'), viewsMeta = summary.querySelector('[data-pa-meta="views"]');
+      const submitSummary = $('paSubmitSummary');
       onlyBind.className = 'secondary';
       onlyBind.id = 'pmicCutInOnly';
       confirm.before(onlyBind);
@@ -2659,13 +2693,25 @@
           form.querySelector('[name=target][value=new] + span').textContent = partial ? '新建局部切入项目' : '新建项目';
         }
         fields.cell.closest('label').hidden = fields.cellSelect.closest('label').hidden = !partial;
-        for (const el of summary.querySelectorAll('dl > div:not(:first-child)')) el.hidden = !partial;
+        viewsMeta.parentElement.hidden = !partial;
         $('paWholeTitle').textContent = ref ? '3　登记参考库并挂载' : '3　接手顶层与架构';
         fields.name.placeholder = partial ? '留空则按 库名_单元名_专项 自动命名' : '留空则自动命名';
         scan.textContent = partial ? '读取库与单元（只读）' : '读取整库清单（只读）';
         showManual(!manual.hidden);
-        renderInventory();
+        renderTarget();
         updateActions();
+      }
+      function renderSubmitSummary() {
+        const kind = mode(), partial = kind === 'partial';
+        const label = { partial: '局部切入', takeover: '整库接手', reference: '挂载参考库' }[kind];
+        const lib = fields.lib.value.trim() || '待选设计库';
+        const cell = partial ? fields.cell.value.trim() || '待选单元' : fields.topCell.value.trim() || '待指定顶层';
+        const pdk = !partial && fields.targetPdkId.value ? fields.targetPdkId.selectedOptions[0].textContent
+          : (isBinding() && state().projectProfile?.targetPdk?.code) || '暂不绑定';
+        const parts = [label, isBinding() ? '当前项目' : '新建项目', `${lib} / ${cell}`, `工艺 ${pdk}`];
+        if (kind === 'takeover') parts.push(localNetlist || fields.netlistPath.value.trim()
+          ? '已选网表 → 解析实例层次' : '未选网表 → 按单元生成待核框图');
+        setText(submitSummary, parts.join(' · '));
       }
       function updateActions() {
         const [key, label] = presets.find(([id]) => id === fields.preset.value);
@@ -2681,6 +2727,7 @@
         confirm.textContent = onlyBind.hidden ? onlyBind.textContent : `${isBinding() ? '绑定' : '创建'}并前往${label}派工`;
         if (mode() === 'takeover') confirm.textContent = isBinding() ? '接手整库' : '创建并接手整库';
         if (mode() === 'reference') confirm.textContent = fields.planArchitecture.checked ? '挂载并前往 L1 规划' : '登记并挂载参考库';
+        renderSubmitSummary();
       }
       for (const radio of fields.cutInKind) radio.onchange = updateMode;
       for (const radio of form.querySelectorAll('[name="target"], [name="preset"], [name="planArchitecture"]')) radio.onchange = updateActions;
@@ -2738,13 +2785,16 @@
       function renderTarget() {
         hierarchy.hidden = true;
         renderInventory();
+        renderSubmitSummary();
         if (summary.hidden) return;
-        const lib = fields.lib.value.trim(), cell = fields.cell.value.trim();
-        const match = libraries.find((l) => l.name === lib)?.cells?.find((c) => c.name === cell);
-        const [libraryName, cellName, views] = summary.querySelectorAll('dd');
-        setText(libraryName, lib || '未选择');
-        setText(cellName, cell || '未选择');
-        setText(views, match ? match.views?.join(' · ') || '未列出' : '未匹配扫描结果');
+        const lib = fields.lib.value.trim() || '未选择', cells = library()?.cells;
+        if (mode() !== 'partial') {
+          setText(targetMeta, cells ? `${lib} · 共 ${cells.length} 个单元` : `${lib} · 未匹配扫描结果`);
+          return;
+        }
+        const cell = fields.cell.value.trim(), match = cells?.find((c) => c.name === cell);
+        setText(targetMeta, `${lib} / ${cell || '未选择'}`);
+        setText(viewsMeta, match?.views?.join(' · ') || '未匹配扫描结果');
       }
       for (const field of [fields.lib, fields.cell]) {
         const origin = draft?.[field.name + 'Origin'] || (field.value && (cdsLibPath ? 'scan' : 'manual'));
@@ -2771,7 +2821,7 @@
       function showLibraries(message, restoring = false) {
         status.dataset.tone = partialInventory ? 'warn' : 'good';
         status.textContent = message || `已读取 ${libraries.length} 个设计库`;
-        status.hidden = choices.hidden = summary.hidden = false;
+        status.hidden = summary.hidden = false;
         fields.libSelect.replaceChildren(...libraries.map((lib) => new Option(lib.name, lib.name)));
         $('paNetlistChoices').replaceChildren(...netlists.filter((path) => !/\.(vcsv|psf)$/i.test(path)).map((path) => new Option(path, path)));
         const reconcile = (field, select) => {
@@ -2806,7 +2856,7 @@
       };
       function clearScan() {
         scanEpoch++;
-        choices.hidden = status.hidden = summary.hidden = true;
+        status.hidden = summary.hidden = true;
         showManual(true);
         libraries = [];
         fullInventory = false;
@@ -2815,8 +2865,6 @@
         if (netlists.includes(fields.netlistPath.value)) fields.netlistPath.value = '';
         netlists = [];
         $('paNetlistChoices').replaceChildren();
-        renderInventory();
-        hierarchy.hidden = true;
         fields.libSelect.replaceChildren();
         fields.cellSelect.replaceChildren();
         cdsLibPath = '';
@@ -2826,6 +2874,7 @@
           field.value = '';
           delete field.dataset.scanOrigin;
         }
+        renderTarget();
       }
       function scanWarning(message, result) {
         clearScan();
@@ -2849,11 +2898,13 @@
         if (file) fields.netlistPath.value = '';
         else fields.netlistFile.value = '';
         hierarchy.hidden = true;
+        renderSubmitSummary();
       }
       fields.netlistFile.onchange = () => chooseNetlist(fields.netlistFile.files[0]);
       upload.querySelector('button').onclick = () => chooseNetlist(null);
       fields.netlistPath.oninput = () => chooseNetlist(null);
-      fields.topCell.oninput = () => { hierarchy.hidden = true; };
+      fields.topCell.oninput = () => { hierarchy.hidden = true; renderSubmitSummary(); };
+      fields.targetPdkId.onchange = renderSubmitSummary;
       chooseNetlist(localNetlist);
       async function netlistArgs() {
         if (!localNetlist) {
@@ -2918,7 +2969,7 @@
         if (!workspacePath) return tell('请填写项目库路径，也可以直接手填库名和单元名。');
         const epoch = ++scanEpoch, current = () => stillOpen() && epoch === scanEpoch;
         const whole = mode() !== 'partial';
-        scanning = choices.hidden = summary.hidden = true;
+        scanning = summary.hidden = true;
         hierarchy.hidden = inventory.hidden = true;
         showManual(true);
         updateActions();
@@ -2954,6 +3005,14 @@
           cdsLibPath = res.cdsLibPath || '';
           scanEnvGen = res.envGeneration ?? null;
           showLibraries(res.summary);
+          if (whole) {
+            // Include the next inputs and the sticky action bar in the visible area.
+            const title = $('paWholeTitle'), last = mode() === 'takeover' ? parse : fields.targetPdkId;
+            const below = last.getBoundingClientRect().bottom - title.getBoundingClientRect().bottom;
+            title.style.scrollMarginBottom = `${below + (confirm.closest('.actions')?.offsetHeight || 0) + 8}px`;
+            const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+            title.scrollIntoView({ block: 'nearest', behavior });
+          }
         } catch (e) {
           if (current()) scanWarning(e.message);
         } finally {
@@ -3051,6 +3110,8 @@
     function lock() {
       locked = true;
       events.abort();
+      placementObserver.disconnect();
+      fab.remove();
       input.value = '';
       pending = null;
       rows = messages = [];

@@ -1435,7 +1435,7 @@
       refresh();
       try {
         const result = await fn();
-        if (disposed || (result === false && !completion)) return;
+        if (disposed || result?.cancelled || (result === false && !completion)) return;
         if (result === false || result?.ok === false)
           throw Error(result?.error || '操作未完成，请核对当前材料。');
         if (!preserveSource) sourcePanel?.discard();
@@ -1495,8 +1495,13 @@
       };
       tools.append(wide);
     }
+    let promotionNotice;
     if (canPromote) {
-      const promote = btn('⚡ 一键晋升为模块基线', 'promoteBaseline');
+      const allChecksPassed = Array.isArray(d.checks) && d.checks.length >= 1 && d.checks.every((c) => c.status === 'passed');
+      promotionNotice = allChecksPassed
+        ? '沙盒稿仅保存在本机。当前独立验证记录已全部通过，可一键晋升为模块基线。'
+        : '沙盒稿仅保存在本机。当前尚无验证记录或含待补验项，晋升基线前须确认未验证范围，也可先起草工程候选版。';
+      const promote = btn(allChecksPassed ? '⚡ 一键晋升为模块基线' : '⚡ 确认并晋升为模块基线（含待补验）', 'promoteBaseline');
       promoteBtn = promote;
       promote.onclick = () => {
         if (!promote.disabled && unchanged()) perform(actions.promoteBaseline, { completion: true });
@@ -1525,7 +1530,7 @@
       make(
         'span',
         '',
-        canPromote ? '沙盒稿仅保存在本机。晋升后，此稿将成为模块基线，请先核对版本和验证结果。'
+        canPromote ? promotionNotice
           : sandbox ? '仅保存在本机，不影响正式留版。同步时会随需求附上所选推演稿的示意副本。'
           : sketch ? '随单示意仅供参考，请由负责人独立核实后再提交候选。'
           : offline ? '离线副本只反映导出时的版本与意见，不具备工程签核效力。'

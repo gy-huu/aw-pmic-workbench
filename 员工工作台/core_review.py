@@ -1076,6 +1076,10 @@ class Reviews:
                     )
                     if not data.get("checks") or any(c["status"] != "passed" for c in data["checks"]):
                         require(d.get("ackUnknown") is True, "请明确知悉未验证范围。")
+                        require(
+                            "沙盒验证通过" not in str(d.get("note", "")),
+                            "存在未验证项或尚无验证记录，禁止写入“沙盒验证通过”结论。",
+                        )
 
             with self.core.desk.lock:
                 self.project(pid, write=True)
