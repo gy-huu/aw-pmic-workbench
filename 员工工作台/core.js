@@ -88,16 +88,34 @@
     stale: '需复查',
   };
   const flows = { design: '技术与研发', technical: '技术预研', distill: '整理意见' };
-  const roleIds = pmic
-    ? ['architect', 'design', 'rd_power', 'rd_loop', 'rd_analog', 'rd_protect', 'rd_budget', 'rd_interface',
-      'layout', 'rd_floorplan', 'rd_interconnect', 'rd_parasitic', 'rd_pvt']
-    : ['architect', 'design', 'layout', 'rd_budget', 'rd_interface', 'rd_floorplan', 'rd_interconnect'];
-  const squadPresets = [
-    ['power_drive', '⚡ 功率与驱动 4岗', ['design', 'rd_power', 'rd_protect', 'rd_budget']],
-    ['loop_analog', '📈 环路与基准 4岗', ['design', 'rd_loop', 'rd_analog', 'rd_budget']],
-    ['layout_pex', '🧱 版图与寄生 4岗', ['layout', 'rd_floorplan', 'rd_interconnect', 'rd_parasitic']],
-    ['wave_pvt', '🔬 波形与角落 4岗', ['design', 'rd_loop', 'rd_parasitic', 'rd_pvt']],
-    ['full_clinic', '🚀 全链路会诊 6岗', ['design', 'rd_power', 'rd_loop', 'layout', 'rd_parasitic', 'rd_pvt']],
+  const roleIds = ['architect', 'design', 'layout', 'rd_budget', 'rd_interface', 'rd_floorplan', 'rd_interconnect'];
+  const tierLabels = {
+    system: 'L1 系统级 · 行为级模型锁框 → 模块并行',
+    module: 'L2 模块级 · 内部信号锁框 → 子支路并行',
+    subblock_opt: 'L3 小模块优化 · 多方案并行竞标 → 优中选优',
+  };
+  const tierPresets = [
+    ['system_4mod', '🏛 L1 系统级：行为级锁框 + 4 模块并行', 'system', 'feasibility', [
+      ['design', '模块1：功率级与栅极死区驱动', '依系统行为级契约核算功率管尺寸、导通/开关损耗与防直通死区裕量。'],
+      ['design', '模块2：误差放大与环路补偿', '依系统行为级契约设计调制补偿网络，核算零极点、相位裕度与阶跃恢复。'],
+      ['design', '模块3：带隙基准与低功耗偏置', '依系统行为级契约核算基准温漂、失调、PSRR 与各支路静态电流配额。'],
+      ['design', '模块4：保护阈值与上下电时序', '依系统行为级契约核算 UVLO/OCP/OVP/OTP 阈值迟滞、软启动与多轨状态机。'],
+    ]],
+    ['module_3sub', '🧩 L2 模块级：拆 3 个子支路并行', 'module', 'feasibility', [
+      ['design', '子支路1：核心输入与主放大通路', '按内部节点契约设计主信号放大级，核算增益、失调、摆幅与输入共模边界。'],
+      ['design', '子支路2：输出缓冲驱动与钳位级', '按内部节点契约设计驱动缓冲与限流钳位，核算带载摆率、极点与过载恢复。'],
+      ['design', '子支路3：偏置电流镜与频率补偿', '按内部节点契约设计偏置分配与零极点补偿支路，核算总静态电流与相位裕度。'],
+    ]],
+    ['opt_3circuit', '🏆 L3 小模块电路：3 方案竞标 → 优中选优', 'subblock_opt', 'feasibility', [
+      ['design', '方案A：拓扑支路微调与动态增强', '评估增加辅助动态加速/校零支路方案，量化性能提升幅度与额外功耗/稳定性代价。'],
+      ['design', '方案B：Gm/Id 尺寸与工作点重分配', '不改主拓扑，重分配关键管宽长比与偏置电流，量化最坏 PVT 下的裕量改善与面积代价。'],
+      ['design', '方案C：寄生/失配鲁棒与最小改动折中', '聚焦抑制关键节点寄生与器件失配敏感度，给出风险最低的最小参数微调方案。'],
+    ]],
+    ['opt_3layout', '🧱 L3 小模块版图：3 方案竞标 → 优中选优', 'subblock_opt', 'research', [
+      ['layout', '方案A：主功率低感宽铜与多排孔阵列', '优先极致压缩大电流/SW 回路寄生电阻电感与压降，量化面积与金属层占用代价。'],
+      ['layout', '方案B：共心对称匹配与双层护环隔离', '优先敏感差分/镜像管共心匹配、屏蔽走线与衬底噪声/闩锁隔离，量化寄生电容变化。'],
+      ['layout', '方案C：紧凑面积与热电迁移均衡折中', '在现有面积框内均衡热源间距、电迁移电流密度余量与改版绕线工作量。'],
+    ]],
   ];
   const names = pmic
     ? { home: '主控台', specs: '目标与规格', arch: '项目架构', review: '图纸与验证', flow: 'AI 作业', memory: '知识库', team: '团队协同' }
@@ -1518,10 +1536,6 @@
       ]],
       ['pmic-circuit', '电路设计与参数预算', [
         ['design', '昭明 · 电路实现', '子模块电路拓扑、器件参数推导与待验工况'],
-        ['rd_power', '钧雷 · 功率级与栅极驱动', '功率管尺寸/损耗折中、驱动强度与死区防直通'],
-        ['rd_loop', '澄波 · 环路补偿与瞬态', '小信号建模、零极点相位裕度与负载/输入阶跃恢复'],
-        ['rd_analog', '微澜 · 基准偏置与低功耗', '带隙基准、温漂失调、PSRR 与静态电流预算'],
-        ['rd_protect', '镇岳 · 保护阈值与时序', 'UVLO/OCP/OVP/OTP、软启动与多轨上下电状态机'],
         ['rd_budget', '衡岳 · 误差与功耗预算', '数量级、单位、精度/效率预算与补测判据'],
         ['rd_interface', '端宁 · 跨模块接口核查', '模块引脚信号、时序电平与上下游版本依赖'],
       ]],
@@ -1529,25 +1543,19 @@
         ['layout', '扶摇 · 版图物理实现', '功率大电流回路、对称匹配、面积与可制造性'],
         ['rd_floorplan', '疏影 · 布局与隔离规划', '模块摆位、开关噪声/热隔离与功率地回流路径'],
         ['rd_interconnect', '循迹 · 关键互连与寄生审查', 'SW/敏感走线寄生、过孔电流密度与可靠性检查'],
-        ['rd_parasitic', '析微 · 后仿寄生与热电', 'PEX 阻容感、IR-Drop/电迁移、热耦合与闩锁风险'],
-        ['rd_pvt', '观澜 · 极限工况与角落矩阵', 'PVT 工艺角组合、Monte Carlo 失配与必跑回归矩阵'],
       ]],
       ['pmic-verify', '独立复核与经验沉淀', [
         ['tech_challenge', '砚衡 · 独立复核与验算', '挑战设计假设、核验 aw-calc 公式与硬边界冲突'],
         ['knowledge', '逐光 · 模块经验提炼', '汇总可接续结论并提炼待核模块经验草稿卡'],
       ]],
     ];
-    const remaining = new Map(state.roles.map((r) => [r.id, r]));
+    const byId = new Map(state.roles.map((r) => [r.id, r]));
     const render = (r, title, brief) => routeRow('workers', r.id, title, pmicWorkerRoute(snapshot, r), brief);
-    return groups.map(([id, title, members], index) => {
+    return groups.map(([id, title, members]) => {
       const rows = [];
       for (const [key, name, brief] of members) {
-        const r = remaining.get(key);
+        const r = byId.get(key);
         if (r) rows.push(render(r, name, brief));
-        remaining.delete(key);
-      }
-      if (index === groups.length - 1) {
-        for (const r of remaining.values()) rows.push(render(r, [r.name, r.role].filter(Boolean).join(' · ') || r.id, r.brief));
       }
       return `<details class="route-group pmic-route-group" data-group="${id}">
         <summary><span>${title} <small>${rows.length} 岗</small></span>
@@ -1880,7 +1888,9 @@
             rows
               .map((t) => {
                 const on = t.state === 'running' && !standby;
-                return `<div ${workerLink(t)} class="stage ${on ? 'working' : ['done', 'approved'].includes(t.state) ? 'done' : t.state === 'asking' ? 'asking' : t.state === 'review' ? 'paused' : ''}" title="${h(t.live || t.goal || role(t.worker).brief)}">${sprite(t.worker, on)}<b>${h(role(t.worker).name)} · ${h(role(t.worker).role)}</b><small>${h(standby ? '待派工' : labels[t.state] || '未启动')}</small></div>`;
+                const subtask = pmic && (t.subtask || t.coreSubtask);
+                const label = role(t.worker).role + (subtask ? ' · ' + short(subtask, 12) : '');
+                return `<div ${workerLink(t)} class="stage ${on ? 'working' : ['done', 'approved'].includes(t.state) ? 'done' : t.state === 'asking' ? 'asking' : t.state === 'review' ? 'paused' : ''}" title="${h(t.live || t.goal || role(t.worker).brief)}">${sprite(t.worker, on)}<b>${h(role(t.worker).name)} · ${h(label)}</b><small>${h(standby ? '待派工' : labels[t.state] || '未启动')}</small></div>`;
               })
               .join('') +
             '</div>',
@@ -6376,6 +6386,10 @@
     const { flow, task, roughIdea } = f.elements;
     if (flow.value === 'distill') return 'cards';
     if (preferred === 'architecture' || preferred === 'cards' || (pmic && preferred === 'analysis')) return preferred;
+    if (pmic && flow.value === 'design') {
+      if (f.elements.taskTier?.value === 'system') return 'architecture';
+      if (f.elements.taskTier?.value === 'subblock_opt') return 'analysis';
+    }
     const workers = flow.value === 'design' ?
       [...f.querySelectorAll('[name=workers]:checked')].map((box) => box.value) : [];
     return inferDeliveryTarget({ flow: flow.value, task: task.value, workers }, roughIdea.value);
@@ -6404,13 +6418,20 @@
     const personal = pmic ? policies.filter((el) => !el.disabled && el.value === 'include' && el.dataset.personalRev) : [];
     const keepHidden = pmic && draft;
     const withMaterials = keepHidden || flow !== 'distill';
+    const subtaskRows = pmic && (keepHidden || flow === 'design') ? [...f.querySelectorAll('[data-subtask-row]')] : [];
+    const subtasks = subtaskRows.map((row) => ({
+      worker: row.querySelector('[data-subtask-worker]').value,
+      title: row.querySelector('[data-subtask-title]').value.trim(),
+      goal: row.querySelector('[data-subtask-goal]').value.trim(),
+    }));
     return {
       flow,
       task: val('task'),
       accept: val('accept'),
       budget: Number(val('budget')),
       ...(!pmic || withMaterials ? { researcher: val('researcher') } : {}),
-      workers: keepHidden || flow === 'design' ? picks('workers') : [],
+      workers: subtasks.length ? subtasks.map((s) => s.worker) : keepHidden || flow === 'design' ? picks('workers') : [],
+      ...(subtasks.length ? { subtasks, ...(f.elements.taskTier?.value ? { taskTier: f.elements.taskTier.value } : {}) } : {}),
       tags: listText(val('tags')),
       include: rule('include'),
       exclude: rule('exclude'),
@@ -6570,6 +6591,76 @@
     technical: ['架构与课题预研', '比较拓扑、指标分配与可行性风险'],
     distill: ['评审纪要与规格提炼', '归纳评审记录，提取待核条件与结论'],
   };
+  function tierPresetButtons(d) {
+    return tierPresets.map(([key, label]) => btn('applyTierPreset', label, key, 'mini secondary',
+      'style="max-width:100%;white-space:normal"')).join('') +
+      (d.subtasks?.length ? btn('clearSubtasks', '⚙ 切回按岗位勾选', '', 'mini ghost') : '');
+  }
+  function renderRdAssignment(d) {
+    if (!pmic || !d.subtasks?.length)
+      return `<div class="cols">${roleIds.map((id) => flowChoice('workers', id, d.workers.includes(id), role(id).name + ' · ' + role(id).role)).join('')}</div>`;
+    return `<input type="hidden" name="taskTier" value="${h(d.taskTier || 'subblock_opt')}">
+      <div class="row">${tag(tierLabels[d.taskTier] || tierLabels.subblock_opt, 'info')}</div>
+      <div id="pmicSubtaskList" class="stack compact">${d.subtasks.map((item, i) => `
+        <div class="lineage"><div class="row" data-subtask-row="${i}">
+          <select aria-label="并行 Agent ${i + 1} 执行座次" data-subtask-worker style="flex:1 1 14em">${roleIds.map((id) => option(id, role(id).name + ' · ' + role(id).role, item.worker)).join('')}</select>
+          <input type="text" aria-label="并行 Agent ${i + 1} 子任务或方案名" data-subtask-title maxlength="80" value="${h(item.title)}" placeholder="模块 / 子支路 / 竞标方案名称" required style="flex:2 1 18em">
+          <button type="button" class="mini ghost" data-do="removeSubtask" data-key="${i}" ${d.subtasks.length <= 1 ? 'disabled' : ''}>移除</button>
+          <input type="text" aria-label="并行 Agent ${i + 1} 具体聚焦目标" data-subtask-goal maxlength="600" value="${h(item.goal)}" placeholder="本 Agent 具体执行范围与定量核算目标" required>
+        </div></div>`).join('')}</div>
+      <div class="row"><button type="button" class="mini secondary" data-do="addSubtask" ${d.subtasks.length >= 6 ? 'disabled' : ''}
+        style="max-width:100%;white-space:normal">＋ 增加 1 名并行执行 Agent（${d.subtasks.length} / 6）</button></div>`;
+  }
+  function replaceRdAssignment(f, nextDraft) {
+    f.querySelector('#rdAssignmentBody').innerHTML = renderRdAssignment(nextDraft);
+    f.querySelector('#pmicTierPresets').innerHTML = tierPresetButtons(nextDraft);
+  }
+  function editRdAssignment(f, action, key) {
+    if (!pmic || !boundToProject(f)) return;
+    if (action === 'applyTierPreset') {
+      const preset = tierPresets.find(([id]) => id === key);
+      if (!preset) return;
+      f.elements.flow.value = 'design';
+      f.elements.researcher.value = preset[3];
+      replaceRdAssignment(f, {
+        taskTier: preset[2],
+        subtasks: preset[4].map(([worker, title, goal]) => ({ worker, title, goal })),
+      });
+      delete planDraft.aiSuggestedTarget;
+      updateDeliveryTarget(f);
+    } else {
+      const { taskTier, subtasks: list } = getSpec();
+      if (!list?.length) return;
+      if (action === 'clearSubtasks') {
+        const workers = [...new Set(list.map((s) => s.worker))].slice(0, 6);
+        replaceRdAssignment(f, { workers: workers.length ? workers : ['design'] });
+        updateDeliveryTarget(f);
+      } else {
+        if (action === 'addSubtask') {
+          if (list.length >= 6) return;
+          const competing = taskTier === 'subblock_opt';
+          let n = list.length, title;
+          do {
+            title = competing ? `方案${String.fromCharCode(65 + n)}：补充候选路线` : `并行子任务 ${n + 1}`;
+            n++;
+          } while (list.some((s) => s.title === title));
+          list.push({ worker: list.at(-1).worker, title, goal: competing ?
+            '按统一工况与基线比较候选路线，量化性能收益、功耗和面积代价，列出最小验证条件。' :
+            '依上游契约核对接口边界，量化关键指标与最坏工况裕量，列出回验条件。' });
+        } else {
+          const index = Number(key);
+          if (list.length <= 1 || !Number.isInteger(index) || !list[index]) return;
+          list.splice(index, 1);
+        }
+        replaceRdAssignment(f, { taskTier, subtasks: list });
+      }
+    }
+    // Notify an outstanding plan request that the engineer changed the assignment.
+    f.dispatchEvent(new Event('input'));
+    flowDirty = true;
+    f.autoFitFormBudget();
+    rememberTask();
+  }
   function flowPage() {
     if (projectReadOnly()) return heading('新一轮工作', readOnlyHint);
     const d = taskDraft || defaultTask();
@@ -6593,10 +6684,9 @@
  ${pmic ? '<div class="row flow-step-title"><h2>② 分工与产出</h2><small id="sequenceInfo"></small></div>' + deliveryTargetPicker(d)
     : drawingPicker(d) + '</section><section class="panel"><div class="panel-head"><h2>分工与顺序</h2><small id="sequenceInfo"></small></div>'}
  <div class="stack compact"><label id="researchRow" class="form-group"><span>${pmic ? '预研岗 · 核对设计依据' : '技术中心 · 先形成依据'}</span><select name="researcher">${['research', 'feasibility'].map((id) => option(id, role(id).name + ' · ' + role(id).role + '　' + short(role(id).brief, 43), d.researcher)).join('')}</select></label>
- <div id="rdRow"><h3>${pmic ? '设计岗 · 多专员并行分工，选 1–6 岗（每岗自动按职责瘦身上下文）' : '研发中心 · 同一版研究结果并行，选 1–3 岗'}</h3>
- ${pmic ? `<div class="row buttonbar" id="pmicSquadPresets" role="group" aria-label="一键多专员编组">
-   ${squadPresets.map(([key, label]) => btn('applySquadPreset', label, key, 'mini secondary')).join('')}</div>` : ''}
- <div class="cols">${roleIds.map((id) => flowChoice('workers', id, d.workers.includes(id), role(id).name + ' · ' + role(id).role)).join('')}</div></div>
+ <div id="rdRow"><h3>${pmic ? '设计执行池 · 1 个分派专员框定 + 1–6 个通用 Agent 并行（共享同套设计经验库）' : '研发中心 · 同一版研究结果并行，选 1–3 岗'}</h3>
+ ${pmic ? `<div class="row buttonbar" id="pmicTierPresets" role="group" aria-label="三层拆解与多方案优中选优">${tierPresetButtons(d)}</div>
+ <div id="rdAssignmentBody">${renderRdAssignment(d)}</div>` : renderRdAssignment(d)}</div>
  <div id="graphPreview"></div></div></section>
  <section class="panel stack compact"><div class="panel-head"><h2>${pmic ? '③ 工作包与授权' : '哪些内容可以交给 AI'}</h2><small>${pmic ? '项目与本人知识' : '限当前项目'}</small></div>
  ${pmic ? drawingPicker(d) : ''}
@@ -6648,7 +6738,7 @@
     if (!boundToProject(f)) return tell(projectHint);
     if ($('preview').disabled) return toast('请等工作包预览结束后再整理方案。');
     const epoch = projectEpoch, button = $('draftPlanBtn'), ideaBox = $('roughIdea'), tweakBox = $('planTweak');
-    const { flow, task, accept, researcher, workers, basis, include, includeRevs, exclude } = getSpec();
+    const { flow, task, accept, researcher, workers, taskTier, subtasks, basis, include, includeRevs, exclude } = getSpec();
     const planInclude = pmic ? include.slice(0, 64) : include;
     const idea = ideaBox.value.trim() || short(task.trim(), 4000, 4000, ''), tweak = tweakBox.value.trim();
     if (!idea) {
@@ -6670,13 +6760,18 @@
         ...(includeRevs ? { includeRevs: Object.fromEntries(
           Object.entries(includeRevs).filter(([id]) => planInclude.includes(id))) } : {}),
         ...(exclude.length ? { exclude: pmic ? exclude.slice(0, 64) : exclude } : {}),
-        ...(task.trim() ? { current: { flow, task, accept, researcher, workers } } : {}),
+        ...(task.trim() || subtasks?.length ? { current: { flow, task, accept, researcher, workers,
+          ...(subtasks?.length ? { taskTier, subtasks } : {}) } } : {}),
       });
       if (!current()) return;
       if (edited) return toast('整理期间已修改输入，已保留你的修改。请按新内容重新整理。');
       if (typeof plan?.task !== 'string' || !plan.task.trim() || !Object.hasOwn(flows, plan.flow) ||
           ![plan.tags, plan.workers, plan.include].every((v) => v == null || Array.isArray(v)))
         throw Error('方案信息不完整，请重新整理或直接填写。');
+      if (pmic && plan.flow === 'design' && plan.subtasks != null &&
+          (!Array.isArray(plan.subtasks) || plan.subtasks.length > 6 || plan.subtasks.some((s) =>
+            !roleIds.includes(s?.worker) || typeof s.title !== 'string' || typeof s.goal !== 'string')))
+        throw Error('并行方案信息不完整或超过 6 项，请重新整理或直接填写。');
       const fields = f.elements;
       if (plan.basis && ![...fields.basis.options].some((o) => o.value === plan.basis))
         throw Error('方案引用的工程材料已变化，请刷新后重新选择依据。');
@@ -6684,7 +6779,11 @@
       fields.task.value = plan.task;
       fields.accept.value = plan.accept || '';
       if (plan.researcher || researcher) fields.researcher.value = plan.researcher || researcher;
-      if (!pmic || plan.flow === 'design') {
+      if (pmic && plan.flow === 'design' && Array.isArray(plan.subtasks) && plan.subtasks.length) {
+        replaceRdAssignment(f, plan);
+      } else if (pmic && $('pmicSubtaskList') && Array.isArray(plan.workers)) {
+        replaceRdAssignment(f, { workers: plan.workers });
+      } else if (!pmic || plan.flow === 'design') {
         for (const box of f.querySelectorAll('[name=workers]')) box.checked = (plan.workers || []).includes(box.value);
       }
       fields.tags.value = (plan.tags || []).join('，');
@@ -6761,11 +6860,12 @@
       f.elements.systemRoots.disabled = $('directoryFields').hidden;
       f.elements.systemRoots.required = !$('directoryFields').hidden;
       $('rdRow').hidden = !design;
+      if (pmic) for (const input of f.querySelectorAll('#pmicSubtaskList input')) input.disabled = !design;
       const analysis = pmic && d.deliveryTarget === 'analysis' && !dis;
       const rows = packageWorkers(d);
       if (pmic) updatePackageSummary(d);
       $('graphPreview').innerHTML = graph(
-        rows.map((worker) => ({ worker })),
+        rows.map((worker, i) => pmic && d.subtasks?.[i - 1] ? { worker, subtask: d.subtasks[i - 1].title } : { worker }),
         true,
       );
       $('sequenceInfo').textContent = rows.length + (analysis ? ' 岗 · 省去自动建卡汇总' : ' 岗 · 每岗每轮至多 6 步');
@@ -6813,6 +6913,7 @@
     };
     f.oninput = (e) => {
       if (!boundToProject(f)) return;
+      if (pmic && e.target.hasAttribute('data-subtask-title')) draw(getSpec());
       if (e.target === task || e.target.id === 'roughIdea') updateDeliveryTarget(f);
       if (pmic && (e.target === task || e.target.id === 'roughIdea' || e.target.name === 'systemRoots'))
         updatePackageSummary();
@@ -6825,6 +6926,11 @@
       if (e.target === task && !planButton.disabled) planButton.textContent = planButtonLabel(task.value);
       flowDirty = true;
     };
+    // Native required validation fires before submit, while whitespace-only fields reach onsubmit.
+    if (pmic) f.addEventListener('invalid', (e) => {
+      if (e.target.matches('[data-subtask-title], [data-subtask-goal]') && e.target.validity.valueMissing)
+        toast('请填写每名并行 Agent 的子任务名称和具体目标。');
+    }, true);
     f.onsubmit = async (e) => {
       e.preventDefault();
       if (!boundToProject(f)) return tell(projectHint);
@@ -6842,6 +6948,20 @@
       if (spec.systemRoots && (!spec.systemRoots.length || spec.systemRoots.length > 4))
         return toast('请填写 1～4 个本机工程目录，每行一个。');
       if (spec.flow === 'design' && !spec.workers.length) return toast('请选择至少一个研发岗位。');
+      if (spec.subtasks?.length) {
+        const seen = new Set();
+        for (const [i, { worker, title, goal }] of spec.subtasks.entries()) {
+          const pair = worker + '|' + title;
+          const badTitle = !title || title.length > 80 || seen.has(pair);
+          if (badTitle || !goal || goal.length > 600) {
+            const row = f.querySelector(`[data-subtask-row="${i}"]`);
+            row.querySelector(badTitle ? '[data-subtask-title]' : '[data-subtask-goal]').focus();
+            return toast(`并行 Agent ${i + 1}：` + (seen.has(pair) ? '同一岗位的子任务或方案名不能重复。' :
+              badTitle ? '请填写 1～80 字的子任务或方案名。' : '请填写 1～600 字的具体目标。'));
+          }
+          seen.add(pair);
+        }
+      }
       if (spec.preloadSkills?.length > 8 || spec.excludeSkills?.length > 64)
         return toast('请调整本轮技能策略，最多预载 8 项、排除 64 项。');
       $('preview').disabled = true;
@@ -6871,7 +6991,7 @@
     const sections = data.steps
       .map((s, i) => {
         const w = role(s.worker);
-        return `<details ${i === 0 ? 'open' : ''} class="task-block" data-preview-worker="${h(s.worker)}"><summary>${i + 1}. ${h(w.name + ' · ' + w.role)}　${s.used} / ${s.budget} 字　·　带入 ${s.selected.length} 条　·　略过 ${s.omitted.length} 条
+        return `<details ${i === 0 ? 'open' : ''} class="task-block" data-preview-worker="${h(s.worker)}"><summary>${i + 1}. ${h(w.name + ' · ' + w.role)}${pmic && s.subtask ? ' · ' + h(s.subtask) : ''}　${s.used} / ${s.budget} 字　·　带入 ${s.selected.length} 条　·　略过 ${s.omitted.length} 条
    <span class="model-label" data-channel="${h(s.resolvedModel.provider)}">${h(s.modelLabel)}</span></summary>
    ${pmic ? badges(s.preloadedSkills, '已预载', 'ok') + badges(s.availableSkills, '可调用', 'info') : ''}
    <div class="meter"><i style="width:${Math.min(100, (s.used * 100) / s.budget)}%"></i></div>${clamp(s.goal, 'preview:' + data.digest + ':' + i, 4, 'p')}
@@ -6893,7 +7013,7 @@
     const targetTag = pmic ? tag(analysis ? '产出归宿：专项分析 · 不自动建卡' : architecture ?
       '产出归宿：项目架构（大文字量 + 原理图拓扑）' : '产出归宿：小型知识卡片 → 知识库', 'ok') : '';
     const deliveryNote = analysis ? '仅交付报告，不自动建卡。' : architecture ? '交付存入「项目架构」，请核对待验证项。' : '交付只收录为待核稿。';
-    const body = `<div class="row"><strong>${h(data.project)} · 目标 R${data.goalRev}</strong>${tag('知识快照 R' + data.version, 'info')}${targetTag}</div>
+    const body = `<div class="row"><strong>${h(data.project)} · 目标 R${data.goalRev}</strong>${tag('知识快照 R' + data.version, 'info')}${targetTag}${pmic && data.taskTier ? tag(tierLabels[data.taskTier] || data.taskTier, 'info') : ''}</div>
  ${clamp(data.task, 'preview:' + data.digest, 5, 'p')}
  ${note('使用 ' + data.model + '。共 ' + data.count + ' 岗，每岗每轮至多 6 步，查库与读文件合计至多 4 次，提问至多 2 次。含一次自动返工及复核，上限 ' + data.maxCalls + ' 次模型调用。主动追问、退回和重试另计。')}
  ${data.systemRoots.length ? `<section class="grant-preview"><b>本轮只读授权 · ${data.systemRoots.length} 个目录</b>
@@ -6992,6 +7112,13 @@
     input.accept = r.accept;
     input.researcher = r.flow === 'distill' ? 'research' : r.steps[0].worker;
     input.workers = r.steps.filter((t) => roleIds.includes(t.worker)).map((v) => v.worker);
+    if (pmic && r.flow === 'design') {
+      const designSteps = r.steps.slice(1, r.steps.length - (r.deliveryTarget === 'analysis' ? 1 : 2));
+      if (designSteps.length && designSteps.every((t) => t.coreSubtask)) {
+        input.taskTier = r.taskTier || 'subblock_opt';
+        input.subtasks = designSteps.map((t) => ({ worker: t.worker, title: t.coreSubtask, goal: t.goal }));
+      }
+    }
     if (pmic) input.deliveryTarget = r.deliveryTarget || inferDeliveryTarget(input, '');
     const reusable = runBasisIds(r);
     input.include = reusableBasis(reusable);
@@ -7025,7 +7152,7 @@
         acts.push(['approve', '接收材料']);
     }
     return `<details class="task-block" data-step="${h(s.id)}" ${['review', 'running', 'asking', 'failed'].includes(s.state) || finalStep ? 'open' : ''}>
- <summary>${h(s.id)}　${h(w.name + ' · ' + w.role)}　${h(labels[s.state])} ${result ? '· V' + result.version : ''}</summary>
+ <summary>${h(s.id)}　${h(w.name + ' · ' + w.role + (pmic && s.coreSubtask ? ' · ' + s.coreSubtask : ''))}　${h(labels[s.state])} ${result ? '· V' + result.version : ''}</summary>
  ${choiceCard(s, r)}
  ${s.resolvedModel ? `<div class="step-model"><span class="model-label" data-channel="${h(s.resolvedModel.provider)}">${h(modelLabel(s.resolvedModel))}</span>
    ${s.engine && s.engine !== modelLabel(s.resolvedModel) ? h(s.engine) : ''} ${s.proof ? `<small>${totalUsage(s)}</small>` : ''}</div>` : ''}
@@ -7064,7 +7191,7 @@
   function runContent(r) {
     const id = r.id, publishable = canPublishRunArch(r);
     return `<div class="row"><b>${h(flows[r.flow])} · 目标 R${r.goalRev}</b>${r.stale ? status('stale') : status(r.state)}
- ${pmic ? tag(targetName(r), 'info') : ''}${publishable ? btn('publishRunArch', '存入项目架构', r.id, 'mini secondary') : ''}</div>
+ ${pmic ? tag(targetName(r), 'info') : ''}${pmic && r.taskTier ? tag(tierLabels[r.taskTier] || r.taskTier, 'ok') : ''}${publishable ? btn('publishRunArch', '存入项目架构', r.id, 'mini secondary') : ''}</div>
  ${pmic && r.summaryPaused && r.pausedCheckId ? `<div class="hint attn row">汇总已暂停，待验证项将保留在风险章节。
  ${btn('operate', '直接继续汇总（保留待验证风险）', r.pausedCheckId + '|continueSummary', 'mini',
     `data-rev="${h(r.pausedCheckRev)}" data-check-id="${h(r.pausedCheckId)}" data-paused-run="${h(r.id)}"`)}</div>` : ''}
@@ -7729,8 +7856,7 @@
     };
     if (!current()) return;
     if (sandbox) {
-      const domain = { design: 'circuit', rd_power: 'circuit', rd_loop: 'circuit', rd_analog: 'circuit', rd_protect: 'circuit',
-        layout: 'layout', rd_floorplan: 'layout', rd_interconnect: 'layout', rd_parasitic: 'layout', rd_pvt: 'verification',
+      const domain = { design: 'circuit', layout: 'layout', rd_floorplan: 'layout', rd_interconnect: 'layout',
         architect: 'architecture', rd_budget: 'architecture', rd_interface: 'verification' }[step.worker];
       return sandboxEditor({ domain }, bound);
     }
@@ -9265,18 +9391,11 @@
       }
       case 'draftPlan':
         return draftPlan(b.form);
-      case 'applySquadPreset': {
-        const f = $('flowForm');
-        if (!pmic || !boundToProject(f)) return;
-        const preset = squadPresets.find(([id]) => id === key);
-        if (!preset) return;
-        for (const box of f.querySelectorAll('[name=workers]')) box.checked = preset[2].includes(box.value);
-        flowDirty = true;
-        updateDeliveryTarget(f);
-        f.autoFitFormBudget();
-        rememberTask();
-        return;
-      }
+      case 'applyTierPreset':
+      case 'addSubtask':
+      case 'removeSubtask':
+      case 'clearSubtasks':
+        return editRdAssignment(b.form, k, key);
       case 'jumpFlowDetail':
         $('flowDetailPanel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         $('flowForm')?.elements.task?.focus({ preventScroll: true });

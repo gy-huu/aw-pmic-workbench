@@ -2101,16 +2101,24 @@
         ? /版图|layout|寄生|过孔|匹配|金属|间距/i.test(text) ? 'layout'
           : /波形|瞬态|尖峰|跌落|振铃|psf|vcsv/i.test(text) ? 'waveform' : 'circuit'
         : selected;
-      const workers = choice === 'layout' ? ['layout', 'rd_floorplan', 'rd_interconnect', 'rd_parasitic']
-        : choice === 'waveform' ? ['design', 'rd_loop', 'rd_parasitic', 'rd_pvt']
-          : ['design', 'rd_power', 'rd_loop', 'rd_budget'];
-      if (choice === 'circuit') {
-        if (/保护|欠压|过流|过压|过温|时序|软启动|uvlo|ocp|ovp|otp/i.test(text)) workers.push('rd_protect');
-        if (/基准|带隙|偏置|温漂|静态电流|ldo|psrr|bgr|vref/i.test(text)) workers.push('rd_analog');
-      }
+      const worker = choice === 'layout' ? 'layout' : 'design';
+      const schemes = choice === 'layout' ? [
+        ['方案A：宽铜短回路与多排过孔', '缩短大电流回路并增加并联过孔，核算寄生电阻、电感、压降与布线面积。'],
+        ['方案B：共心匹配与护环隔离', '采用共心对称布局、屏蔽走线与护环，评估失配、噪声耦合和附加寄生电容。'],
+        ['方案C：局部绕线与热流均衡', '保持面积边界，调整热源间距与电流拥挤处的走线，核算电迁移余量与改版量。'],
+      ] : choice === 'waveform' ? [
+        ['方案A：驱动斜率与死区调整', '对齐开关边沿与尖峰时刻，评估调整驱动斜率及死区对峰值、恢复时间和开关损耗的影响。'],
+        ['方案B：寄生振铃与 RC 阻尼', '由振铃周期与衰减包络估算阻尼需求，评估 RC 吸收网络对峰值、恢复时间和额外损耗的影响。'],
+        ['方案C：环路补偿与瞬态恢复', '对齐负载阶跃与输出偏差，评估调整补偿零极点对过冲、跌落、恢复时间和相位裕度的影响。'],
+      ] : [
+        ['方案A：拓扑支路微调与动态增强', '评估增加动态加速或校零支路带来的性能改善、附加功耗与稳定性代价。'],
+        ['方案B：Gm/Id 尺寸与工作点重分配', '保持拓扑，调整关键管宽长比与偏置电流，核算最坏 PVT 下的裕量与面积变化。'],
+        ['方案C：寄生与失配敏感度优化', '以最少参数改动降低关键节点寄生与器件失配敏感度，量化最坏偏差和剩余风险。'],
+      ];
+      const subtasks = schemes.map(([title, goal]) => ({ worker, title, goal }));
       return {
         projectId: project(), flow: 'design', deliveryTarget: 'analysis', task: text, accept: '',
-        researcher: choice === 'waveform' ? 'feasibility' : 'research', workers: workers.slice(0, 5),
+        taskTier: 'subblock_opt', researcher: 'feasibility', workers: subtasks.map((s) => s.worker), subtasks,
         include: [], exclude: [], notes: [], tags: [],
       };
     }

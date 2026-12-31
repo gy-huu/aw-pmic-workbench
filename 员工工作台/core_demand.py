@@ -958,35 +958,60 @@ def module_label(binding):
     return "/".join(names) or "目标子模块"
 
 
+def optimization_subtasks(preset):
+    if preset == "layout":
+        schemes = (
+            ("方案A：主电流/开关路径宽铜与多排孔降寄生",
+             "比较主电流路径加宽、缩短开关回路和增设多排过孔前后的压降、寄生电感与过孔电流裕量。"),
+            ("方案B：关键管共心对称匹配与敏感节点屏蔽护环",
+             "提出共心阵列、对称引线及屏蔽护环布局，核对差分路径寄生失配与开关节点耦合。"),
+            ("方案C：紧凑面积框内热耦合与电迁移均衡改版",
+             "在原面积约束内调整热源间距和并联支路分流，核对温差、峰值电流密度及电迁移裕量。"),
+        )
+    elif preset == "waveform":
+        schemes = (
+            ("方案A：环路补偿零极点与驱动边沿参数修正路线",
+             "对齐振铃频率和驱动边沿，分别扫补偿零极点与边沿斜率，比较过冲、稳定时间和相位裕量。"),
+            ("方案B：版图寄生电感/耦合回路抑制与去耦优化路线",
+             "对照前后仿波形，分离回路寄生电感与耦合影响，评估去耦位置和阻尼变化对尖峰的抑制效果。"),
+            ("方案C：偏置钳位/消隐阈值微调的最小改动验证路线",
+             "对齐偏置、钳位和消隐窗口与异常时刻，提出单参数微调试验，核查误触发与保护响应延迟。"),
+        )
+    else:
+        schemes = (
+            ("方案A：拓扑支路微调与动态驱动/补偿增强路线",
+             "提出局部支路与动态驱动或补偿网络调整，比较负载突变时的过冲、恢复时间和稳定裕量。"),
+            ("方案B：关键管 Gm/Id 尺寸与工作点裕量重分配路线",
+             "按 Gm/Id 重分配关键管尺寸与支路电流，核算饱和裕量、增益带宽与静态功耗。"),
+            ("方案C：极限 PVT/失配鲁棒优先的低风险参数折中路线",
+             "保持拓扑不变，按最坏 PVT 和失配敏感度收敛参数范围，列出性能代价及最小回验工况。"),
+        )
+    worker = "layout" if preset == "layout" else "design"
+    return [dict(worker=worker, title=name, goal=goal) for name, goal in schemes]
+
+
 def build_cutin_preset_spec(project_id, preset, binding, note=""):
     _need(isinstance(preset, str) and preset in CUTIN_PRESETS, "专项类型无效。")
     note = _text(note, 2000, "专项备注")
     _need(not core_sysread._CREDENTIAL.search(core_sysread.normalized_for_scan(note)), "专项备注含有凭据。")
     if preset == "layout":
-        workers = ["layout", "rd_floorplan", "rd_interconnect", "rd_parasitic"]
         title = "局部版图寄生与匹配专项优化"
         default = "核查大电流路径寄生阻抗/电感、敏感节点屏蔽隔离、匹配器件对称性与过孔阵列裕量，给出改版检查清单。"
         accept = "明确版图层级走线/过孔/匹配/隔离改进项、关键测距与寄生控制判据及后仿回验工况。"
     elif preset == "waveform":
-        workers = ["design", "rd_loop", "rd_parasitic", "rd_pvt"]
         title = "仿真波形专项诊断"
         default = "定位瞬态尖峰、跌落、振荡或偏置异常的根因，区分电路参数与版图寄生影响并给出最小改动验证步骤。"
         accept = "给出异常机理拆解、待补观测节点/仿真工况清单与量化判据。"
     else:
         # shell_only provides the same editable template and never dispatches work.
-        workers = ["design", "rd_power", "rd_loop", "rd_budget"]
-        if re.search(r"保护|欠压|过流|过压|过温|时序|软启动|UVLO|OCP|OVP|OTP", note, re.I):
-            workers.append("rd_protect")
-        if re.search(r"基准|带隙|偏置|温漂|静态电流|LDO|PSRR|BGR|VREF", note, re.I):
-            workers.append("rd_analog")
-        workers = list(dict.fromkeys(workers))[:5]
         title = "局部电路专项优化"
         default = "核算关键工作点、环路/驱动裕量与极限 PVT 风险，给出可验证的参数调整方案与算式依据。"
         accept = "给出定量参数调整前后对比、关键角落（PVT）风险核查项及 aw-calc 复算式；不改写原始设计文件。"
+    subtasks = optimization_subtasks(preset)
     task = f"针对已有项目模块「{module_label(binding)}」开展{title}：{public_text(note, binding) or default}"
     return dict(projectId=project_id, flow="design", deliveryTarget="analysis", task=task, accept=accept,
-                researcher="feasibility" if preset == "waveform" else "research",
-                workers=workers)
+                researcher="feasibility", taskTier="subblock_opt",
+                workers=[item["worker"] for item in subtasks], subtasks=subtasks)
 
 
 # The first matching role is an interpretation of a name, never a measured function.

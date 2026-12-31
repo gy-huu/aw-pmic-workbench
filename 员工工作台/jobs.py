@@ -822,11 +822,16 @@ class Desk:
         ids = ["W-%03d" % (self._next + i) for i in range(len(phases))]
         root = None
         target = dict(coreTarget=spec.get("deliveryTarget")) if spec.get("deliveryTarget") else {}
+        tier = dict(coreTaskTier=spec["taskTier"]) if spec.get("taskTier") else {}
         for i, (part, phase) in enumerate(zip(spec["steps"], phases,strict=True)):
             role = team.ROLES[part["worker"]]
+            sub = dict(coreSubtask=part["subtask"]) if part.get("subtask") else {}
+            title = f"第 {i+1} 步 · {role['role']}"
+            if part.get("subtask"):
+                title += f" · {part['subtask']}"
             frozen = {k: part[k] for k in ("coreSkills", "corePreloads", "coreRefDigests") if part.get(k)}
             card = self.create(
-                part["worker"], f"第 {i+1} 步 · {role['role']}", part["goal"],
+                part["worker"], title, part["goal"],
                 spec["accept"], spec["project"], parent=root, phase=phase,
                 deps=core_jobs.dependencies(ids, i, phases),
                 core=dict(coreRun=spec["runId"], coreProject=spec["projectId"],
@@ -838,7 +843,8 @@ class Desk:
                           systemRoots=spec.get("systemRoots", []),
                           coreExcluded=list(spec.get("excluded", [])),
                           coreAcceptance=spec["accept"], coreGoalRev=spec.get("goalRev"),
-                          corePreview=spec.get("previewDigest"),coreSpecHash=spec.get("specHash"), **target, **frozen),
+                          corePreview=spec.get("previewDigest"),coreSpecHash=spec.get("specHash"),
+                          **target, **frozen, **tier, **sub),
             )
             need(card["id"] == ids[i], "核心工作卡顺序异常")
             if root is None:
@@ -1634,7 +1640,8 @@ class Desk:
                         source_text+="\n只读资料摘录\n"+json.dumps(
                             dict(label=t["evidenceLabel"], version=t["evidenceVersion"],text=excerpt),ensure_ascii=False)
                     peers = [
-                        m["worker"] for m in self.members(t)
+                        dict(id=m["id"], worker=m["worker"], subtask=m.get("coreSubtask", ""))
+                        for m in self.members(t)
                         if m["phase"] == "work" and m["id"] != t["id"] and m["deps"] == t["deps"]
                     ] if t.get("coreRun") and t["phase"] == "work" else []
                     prompt, sch = team.assignment(

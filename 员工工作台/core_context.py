@@ -21,7 +21,6 @@ MAX_BUDGET = 32000
 MAX_PMIC_SPECIALIST_AUTO_CARDS = 6
 _SPECIALIST_ROLES = frozenset({
     "architect", "design", "layout", "rd_interface", "rd_budget", "rd_floorplan", "rd_interconnect",
-    "rd_power", "rd_loop", "rd_analog", "rd_protect", "rd_parasitic", "rd_pvt",
 })
 _CARD = re.compile(r"K-[a-f0-9]{32}")
 _PROJECT = re.compile(r"P-[a-f0-9]{32}")
@@ -61,34 +60,31 @@ _CLASSIC_ROLE_WORDS = {
 _ROLE_WORDS = {
     **_CLASSIC_ROLE_WORDS,
     "architect": _CLASSIC_ROLE_WORDS["architect"] + " 系统 电源树 电源轨 电源域 信号流 分区 降压 升压 buck boost pmic",
-    "design": _CLASSIC_ROLE_WORDS["design"] + " 晶体管 工作区 比较器 电流镜 反馈 负载 网表 mosfet ota spice",
+    "design": _CLASSIC_ROLE_WORDS["design"] + (
+        " 晶体管 工作区 比较器 电流镜 反馈 负载 网表 analog pmic mosfet ota spice"
+        " 功率 功率管 开关管 栅极 驱动 死区 自举 导通电阻 开关损耗 直通 负压 效率"
+        " power fet mos ron qg gate driver drv deadtime bootstrap sw"
+        " 瞬态 阶跃 相位裕度 增益裕度 零点 极点 穿越频率 纹波 小信号 误差放大 调制"
+        " loop compensation comp transient phase margin zero pole zero/pole cot pwm cot/pwm ea"
+        " 基准 低功耗 静态电流 温漂 失调 噪声 电源抑制 线性稳压 bgr bandgap vref bias ldo psrr iq"
+        " 保护 时序 欠压 过流 过压 过温 短路 软启动 打嗝 折返 上电 掉电 状态机 迟滞"
+        " uvlo ocp ovp otp scp pgood soft-start softstart sequencing"
+        " 工艺角 角落 温度 电压 极限 蒙特卡洛 失配 回归 矩阵 边界 工况 pvt corner ff ss tt mc monte carlo"
+    ),
     "rd_interface": _CLASSIC_ROLE_WORDS["rd_interface"] + " 端口 电平 极性 供电域 参考地 封装 映射 总线 pin gpio i2c spi",
     "rd_budget": _CLASSIC_ROLE_WORDS["rd_budget"] + " 精度 余量 容限 偏差 功耗 损耗 量纲 判据 tolerance margin rms",
-    "layout": _CLASSIC_ROLE_WORDS["layout"] + " 匹配 对称 屏蔽 隔离 护环 设计规则 物理验证 layout erc",
+    "layout": _CLASSIC_ROLE_WORDS["layout"] + (
+        " 分区 摆放 共心 匹配 对称 屏蔽 隔离 护环 设计规则 物理验证 layout erc"
+        " floorplan placement centroid matching guard ring shielding routing via current density"
+        " 互连 线宽 间距 回流 电流密度 压降 电迁移 热耦合 热阻 闩锁 衬底 噪声耦合 后仿 阻容 寄生电感"
+        " pex parasitic ir-drop irdrop ir em thermal coupling latch-up latchup"
+    ),
     "rd_floorplan": _CLASSIC_ROLE_WORDS["rd_floorplan"] + " 分区 摆放 朝向 对称 共心 热源 敏感节点 禁布 通道 placement centroid",
     "rd_interconnect": _CLASSIC_ROLE_WORDS["rd_interconnect"] + " 线宽 间距 金属 回流 瓶颈 电流密度 压降 routing via ir em",
-    "rd_power": "功率 功率管 开关管 栅极 驱动 死区 自举 导通电阻 开关损耗 直通 负压 效率 mos fet ron qg sw drv deadtime bootstrap",
-    "rd_loop": "环路 补偿 瞬态 阶跃 相位裕度 增益裕度 零点 极点 穿越频率 纹波 小信号 误差放大 调制 cot pwm ea comp loop transient",
-    "rd_analog": "基准 带隙 偏置 低功耗 静态电流 温漂 失调 噪声 电源抑制 线性稳压 bgr bandgap vref bias ldo psrr iq",
-    "rd_protect": "保护 时序 欠压 过流 过压 过温 短路 软启动 打嗝 折返 上电 掉电 状态机 迟滞 uvlo ocp ovp otp scp pgood",
-    "rd_parasitic": "寄生 压降 电迁移 热耦合 热阻 闩锁 衬底 噪声耦合 后仿 阻容 寄生电感 pex irdrop em latchup thermal",
-    "rd_pvt": "工艺角 角落 温度 电压 极限 蒙特卡洛 失配 回归 矩阵 边界 工况 pvt corner ff ss tt mc",
 }
 # Freeze public role labels for reproducible ranking. No names or instructions.
 _ROLES = {key: (r["role"], r["department"]) for key, r in ROLES.items()}
 _ROLES["custom"] = ("自定义", "")
-_PMIC_ROLE_DEFAULTS = {
-    "rd_power": ("功率与驱动", "电路设计部"),
-    "rd_loop": ("环路与瞬态", "电路设计部"),
-    "rd_analog": ("基准与偏置", "电路设计部"),
-    "rd_protect": ("保护与时序", "电路设计部"),
-    "rd_parasitic": ("寄生与热电", "版图设计部"),
-    "rd_pvt": ("工况与角落", "版图设计部"),
-}
-for _role, _labels in _PMIC_ROLE_DEFAULTS.items():
-    _ROLES.setdefault(_role, _labels)
-# New PMIC labels must not change which scopes Classic recognizes.
-_CLASSIC_ROLES = {key: labels for key, labels in _ROLES.items() if key not in _PMIC_ROLE_DEFAULTS}
 _GENERIC = set(
     "检查 分析 核对 处理 整理 如何 进行 需要 相关 资料 项目 当前 完成 任务 确认 要求 对应 工作 结果 情况 内容 条件 是否 根据 提供 使用 适用 适用于 测试".split()
 )
@@ -190,7 +186,7 @@ def _conditions(raw):
     return {key: next(iter(values)) for key, values in found.items() if len(values) == 1}
 
 
-def _conflict(scope, role, conditions, role_labels=_ROLES):
+def _conflict(scope, role, conditions):
     conditions_here = _conditions(scope)
     conflicts = sorted(
         k[0].upper() for k, v in conditions_here.items() if k in conditions and conditions[k] != v
@@ -205,7 +201,7 @@ def _conflict(scope, role, conditions, role_labels=_ROLES):
         )
         if match:
             target = match[1]
-            roles = {k for k, names in role_labels.items() if target in (k, *names)}
+            roles = {k for k, names in _ROLES.items() if target in (k, *names)}
             if roles and role not in roles:
                 return "该卡限定其他岗位或部门"
     return ""
@@ -222,7 +218,7 @@ def _terms(raw):
     return cjk - _GENERIC, signals, numbers
 
 
-def _rank(card, task_terms, role_terms, tags, *, specialist=False):
+def _rank(card, task_terms, role_terms, tags, *, specialist=False, subtask_terms=(set(), set(), set())):
     """Lexical hints never turn a draft into evidence or override a dependency."""
     card_tags = {_normal(t).strip() for t in card.get("tags", [])}
     hits = len(tags & card_tags)
@@ -240,12 +236,19 @@ def _rank(card, task_terms, role_terms, tags, *, specialist=False):
         + title_bonus * 4
         + (min(8, role_hits) * 9 if specialist else min(5, role_hits) * 3)
     )
-    if specialist and hits == 0 and role_hits == 0 and score < 20:
-        return 0, "与本岗位职责域相关性不足，已按专员上下文瘦身略过"
+    sub_total = 0
+    if specialist:
+        sub_hits = [len(a & b) for a, b in zip(subtask_terms, merged, strict=True)]
+        sub_total = sum(sub_hits)
+        if sub_total:
+            score += min(8, sub_hits[0]) * 14 + min(6, sub_hits[1]) * 35 + min(4, sub_hits[2]) * 20
+    if specialist and hits == 0 and role_hits == 0 and sub_total == 0 and score < 20:
+        return 0, "与本岗位及分派子任务相关性不足，已按上下文瘦身略过"
     why = [
         label
         for label, n in (
             ("指定标签", hits),
+            ("子任务高度相关", sub_total),
             ("任务关键词", links[0]),
             ("信号或术语", links[1]),
             ("数值及单位", links[2]),
@@ -467,7 +470,7 @@ def _order(card):
 class _Picker:
     """All mutable state belongs to this single build, never to the input view."""
 
-    def __init__(self, cards, role, task, notes, exclude, *, unselected_personal=(), role_labels=_ROLES):
+    def __init__(self, cards, role, task, notes, exclude, *, unselected_personal=()):
         self.cards = cards
         self.notes = set(notes)
         self.excluded = set(exclude)
@@ -485,7 +488,7 @@ class _Picker:
             try:
                 _validate(c, key in self.notes)
                 self.refs[key] = _refs(c)
-                conflict = _conflict(c.get("scope", ""), role, conditions, role_labels)
+                conflict = _conflict(c.get("scope", ""), role, conditions)
                 if conflict:
                     self.conflicts[key] = conflict
                     self.alerts[key].append(_name(c) + " " + conflict + "，仅用于核对边界，不得直接套用。")
@@ -496,7 +499,7 @@ class _Picker:
                 # A stale/invalid boundary is never included, but its scope still
                 # distinguishes it from a required same-condition counterexample.
                 if c.get("kind") == "counterexample" and _string(c.get("scope"), 2000):
-                    if conflict := _conflict(c["scope"], role, conditions, role_labels):
+                    if conflict := _conflict(c["scope"], role, conditions):
                         self.conflicts[key] = conflict
         for other in sorted(cards, key=lambda k: _name(cards[k])):
             if other in self.unselected_personal:
@@ -658,7 +661,7 @@ def _envelope(project, version, task, role):
 
 def build_context(
     view, *, task, role, budget=3200, tags=None, include=None, include_revs=None, exclude=None, notes=None,
-    auto=True, pmic_only=False
+    auto=True, pmic_only=False, subtask=""
 ):
     """Build a bounded, auditable context. A blocked result never contains a partial prompt."""
     result = dict(
@@ -679,6 +682,7 @@ def build_context(
             type(budget) is int and MIN_BUDGET <= budget <= MAX_BUDGET,
             f"请设置 {MIN_BUDGET} 至 {MAX_BUDGET} 个 Unicode 字符的预算。",
         )
+        _need(_string(subtask, 800), "子任务须为不超过 800 字的有效文本。")
         prefix, suffix = _envelope(project, view.get("version"), task, role)
         include = _list(include, "手动选择")
         exclude = _list(exclude, "排除项")
@@ -704,10 +708,7 @@ def build_context(
     unselected_personal = {
         key for key, c in cards.items() if pmic_only and _source_tier(c)[0] == "personal_knowledge"
     } - set(include)
-    picker = _Picker(
-        cards, role, task, notes, exclude, unselected_personal=unselected_personal,
-        role_labels=_ROLES if pmic_only or role in _PMIC_ROLE_DEFAULTS else _CLASSIC_ROLES,
-    )
+    picker = _Picker(cards, role, task, notes, exclude, unselected_personal=unselected_personal)
     mandatory = {}
     ordered = sorted(cards, key=lambda k: _name(cards[k]))
     for key in ordered:
@@ -744,6 +745,8 @@ def build_context(
     if not blockers:
         query = _terms(task)
         specialist = pmic_only and role in _SPECIALIST_ROLES
+        # Subtasks influence optional retrieval only, never the prompt or scope checks.
+        subtask_terms = _terms(subtask) if specialist and subtask.strip() else (set(), set(), set())
         words = _ROLE_WORDS if specialist else _CLASSIC_ROLE_WORDS
         role_terms = _terms(
             " ".join([role, *_ROLES[role], words.get(role, "")]) if role != "custom" else ""
@@ -760,7 +763,9 @@ def build_context(
             if not auto:
                 picker.omitted[key] = "本轮只整理明确选择的资料"
                 continue
-            score, reason = _rank(cards[key], query, role_terms, tags, specialist=specialist)
+            score, reason = _rank(
+                cards[key], query, role_terms, tags, specialist=specialist, subtask_terms=subtask_terms
+            )
             if score:
                 ranks.append((-score, _name(cards[key]), key, reason))
             else:

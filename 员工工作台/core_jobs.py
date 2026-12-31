@@ -26,20 +26,15 @@ DESIGN = {
     "rd_budget",
     "rd_floorplan",
     "rd_interconnect",
-    "rd_power",
-    "rd_loop",
-    "rd_analog",
-    "rd_protect",
-    "rd_parasitic",
-    "rd_pvt",
 }
+TASK_TIERS = {"system", "module", "subblock_opt"}
 UPSTREAM_LIMIT = 96000
 QUESTION_CHANGED = "追问时查阅的知识已变化。"
 BASE = {"requestId", "projectId", "project", "runId", "task", "accept", "flow", "steps"}
 STEP = {"worker", "phase", "goal", "context", "digest", "refs"}
 OPTIONAL = {
     "guardHash", "goalRev", "previewDigest", "specHash", "basis", "systemRoots", "excluded", "demandId",
-    "deliveryTarget", "preloadSkills", "excludeSkills",
+    "deliveryTarget", "preloadSkills", "excludeSkills", "taskTier",
 }
 PRIVATE = {"coreContext", "coreSeal", "coreCorrection", "coreInputs", "systemRoots", "agentState", "agentSeal",
            "coreSkills", "corePreloads", "coreRefDigests"}
@@ -98,8 +93,17 @@ def fingerprint(item):
     return sha256(raw.encode("utf8")).hexdigest()
 
 
-def order(flow, roles, delivery_target=None):
+def _design_subtasks(flow, steps, target, key):
+    if flow != "design":
+        return None
+    work_count = len(steps) - (1 if target == "analysis" else 2)
+    titles = [step.get(key, "") for step in steps[1:work_count]]
+    return titles if any(titles) else None
+
+
+def order(flow, roles, delivery_target=None, *, subtasks=None):
     """Only the server's fixed project-flow recipes can be dispatched."""
+    check(subtasks is None or flow == "design", "仅设计流程可设置子任务")
     if delivery_target is not None:
         check(
             delivery_target in ("architecture", "cards", "analysis")
@@ -121,10 +125,18 @@ def order(flow, roles, delivery_target=None):
         roles[0] in RESEARCH and roles[work_count:] == final_roles,
         "专项分析须由技术研究与独立复核构成" if analysis else "核心流程须由技术研究、独立复核与知识汇总构成",
     )
-    check(
-        len(set(roles)) == len(roles) and all(role in DESIGN for role in roles[1:work_count]),
-        "研发阶段须使用不同的本轮授权岗位",
-    )
+    workers = roles[1:work_count]
+    check(all(role in DESIGN for role in workers), "研发阶段须使用本轮授权岗位")
+    if subtasks is None:
+        check(len(set(roles)) == len(roles), "研发阶段须使用不同的本轮授权岗位")
+    else:
+        check(
+            type(subtasks) is list and len(subtasks) == work_count - 1
+            and all(type(s) is str and 1 <= len(s.strip()) <= 80 and "\0" not in s for s in subtasks),
+            "每个并行研发步骤都须设置有效的子任务",
+        )
+        pairs = [(role, s.strip()) for role, s in zip(workers, subtasks, strict=True)]
+        check(len(set(pairs)) == len(pairs), "同一研发岗位的子任务不能重复")
     return ["work"] * work_count + (["check"] if analysis else ["check", "summary"])
 
 
@@ -178,6 +190,8 @@ def validate(spec, roster):
     )
     if "deliveryTarget" in spec:
         check(spec["deliveryTarget"] is not None, "产出归宿设置无效")
+    if "taskTier" in spec:
+        check(type(spec["taskTier"]) is str and spec["taskTier"] in TASK_TIERS, "任务拆解层级设置无效")
     validate_skill_selection(spec)
     if "basis" in spec:
         core_basis.validate(spec["basis"])
@@ -213,13 +227,19 @@ def validate(spec, roster):
     steps = spec["steps"]
     check(type(steps) is list and 1 <= len(steps) <= 9, "请核对核心步骤")
     check(
-        all(type(s) is dict and STEP <= set(s) <= STEP | {"resolvedModel", "coreSkills", "corePreloads", "coreRefDigests"}
+        all(type(s) is dict
+            and STEP <= set(s) <= STEP | {"resolvedModel", "coreSkills", "corePreloads", "coreRefDigests", "subtask"}
             and type(s["worker"]) is str for s in steps),
         "核心步骤字段不完整",
     )
-    phases = order(spec["flow"], [s["worker"] for s in steps], spec.get("deliveryTarget"))
+    target = spec.get("deliveryTarget")
+    subtasks = _design_subtasks(spec["flow"], steps, target, "subtask")
+    phases = order(spec["flow"], [s["worker"] for s in steps], target, subtasks=subtasks)
     revisions = {}
     for step, phase in zip(steps, phases, strict=True):
+        if "subtask" in step:
+            check(spec["flow"] == "design", "仅设计流程可设置子任务")
+            string(step["subtask"], 80)
         _validate_step_skills(step, spec)
         if "resolvedModel" in step:
             model_router.validate_profile(step["resolvedModel"])
@@ -286,6 +306,8 @@ def seal(t):
                 "coreStep",
                 "coreFlow",
                 "coreTarget",
+                "coreTaskTier",
+                "coreSubtask",
                 "coreGoalRev",
                 "corePreview",
                 "coreSpecHash",
@@ -304,7 +326,7 @@ def seal(t):
             )
             if k not in ("coreBasis", "coreDemand", "resolvedModel", "systemRoots", "sysReadAudit", "sysReadChars",
                          "coreDynamicRefs", "coreExcluded", "coreTarget", "coreSkills", "corePreloads",
-                         "coreRefDigests") or t.get(k)
+                         "coreRefDigests", "coreTaskTier", "coreSubtask") or t.get(k)
         }
     )
 
@@ -376,6 +398,10 @@ def metadata(task, version=0):
         out["coreDemand"] = task["coreDemand"]
     if task.get("coreTarget"):
         out["coreTarget"] = task["coreTarget"]
+    if task.get("coreTaskTier"):
+        out["coreTaskTier"] = task["coreTaskTier"]
+    if task.get("coreSubtask"):
+        out["coreSubtask"] = task["coreSubtask"]
     if followup(task):
         out["followup"] = True
     out.update(
@@ -397,15 +423,22 @@ def bound(t, group, roles):
         ids = [x["id"] for x in group]
         # Empty legacy targets were omitted from both the seal and metadata.
         target = t.get("coreTarget")
-        phases = order(t["coreFlow"], [x["worker"] for x in group], None if target == "" else target)
+        subtasks = _design_subtasks(t["coreFlow"], group, target, "coreSubtask")
+        phases = order(t["coreFlow"], [x["worker"] for x in group], None if target == "" else target,
+                       subtasks=subtasks)
         if (
             t["group"] != ids[0]
             or t["id"] not in ids
+            or (t.get("coreTaskTier") and t["coreTaskTier"] not in TASK_TIERS)
             or not match(PROJECT, t["coreProject"])
             or not match(RUN, t["coreRun"])
         ):
             return False
         for i, card in enumerate(group):
+            if card.get("coreSubtask"):
+                if card["coreFlow"] != "design":
+                    return False
+                string(card["coreSubtask"], 80)
             if (
                 any(
                     card.get(k) != t.get(k)
@@ -416,6 +449,7 @@ def bound(t, group, roles):
                         "coreGuard",
                         "coreFlow",
                         "coreTarget",
+                        "coreTaskTier",
                         "project",
                         "coreGoalRev",
                         "corePreview",
