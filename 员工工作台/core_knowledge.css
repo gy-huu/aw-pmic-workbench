@@ -1179,3 +1179,33 @@ body[data-edition="pmic"] .pa-presets small { display: block; color: var(--text)
   body[data-edition="pmic"] .core-dialog:has(.pa-dialog) :is(.inside, .caption, .actions) { padding: 10px 12px; }
   body[data-edition="pmic"] .core-dialog:has(.pa-dialog) .actions button { max-width: 100%; white-space: normal; }
 }
+
+body[data-edition="pmic"] .pmic-cutin-kinds {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+}
+body[data-edition="pmic"] .pmic-cutin-kinds input { flex: none; accent-color: var(--mint); }
+body[data-edition="pmic"] .pmic-cutin-inventory {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--subtle);
+  padding: 8px 12px;
+  font-size: 13px;
+}
+body[data-edition="pmic"] .pmic-cutin-inventory summary { cursor: pointer; color: var(--mint); }
+body[data-edition="pmic"] .pmic-cutin-inventory label { margin-top: 8px; }
+body[data-edition="pmic"] .pmic-cutin-inventory ul {
+  max-height: 13rem;
+  overflow: auto;
+  padding: 0;
+  margin: 6px 0 0;
+}
+body[data-edition="pmic"] .pmic-cutin-inventory li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  border-top: 1px solid var(--line);
+  padding: 4px;
+}
+body[data-edition="pmic"] .pmic-cutin-inventory li span { color: var(--text); }
+body[data-edition="pmic"] .pmic-cutin-hierarchy { white-space: pre-line; max-height: 11rem; overflow: auto; }

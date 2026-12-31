@@ -22,7 +22,7 @@
 | Windows 主控端（10/11 x64） | **工作台主程序仅在 Windows 运行。** 安装 `AW-PMIC-Workbench-1.0-Setup-<tag>.exe` 或解压 `AW-PMIC-Workbench-1.0-Portable-<tag>.zip` 后，启动 `PMIC辅助工作台.exe`。工作台自带 `runtime\python.exe` 和 `.dll`，可常驻系统托盘，管理服务仅监听 `127.0.0.1:18746`。本机会话票据、Gemini 和团队凭据由 Windows DPAPI（`crypt32.dll`）加密保存。 |
 | Linux EDA 服务器（Python 3.9+） | 无需安装或启动工作台主程序。按需上传 `EDA导出工具/`，只读导出 Virtuoso OA 几何 JSON、网表框图和 Spectre/ViVA 瞬态波形 CSV。要给服务器上的 Codex / Claude Code 安装 `pmic-workbench`，再带上 `安装AI技能.py` 和 `ai-skills/`。Python 脚本只用标准库，无需第三方包。 |
 
-1. **免传脚本快速定位**　在 Windows 主控台点「⚡ 已有项目局部切入」，通过免密 SSH（`BatchMode=yes`，兼容 `bash` 与 `tcsh`）只读扫描 Linux 上的 `cds.lib` / `lib.defs`，选库和单元。扫描不会导入几何或波形。
+1. **免传脚本快速定位**　在 Windows 主控台点「⚡ 已有项目切入与接手」，通过免密 SSH（`BatchMode=yes`，兼容 `bash` 与 `tcsh`）只读扫描 Linux 上的 `cds.lib` / `lib.defs`，选库和单元。扫描不会导入几何或波形。
 2. **传轻量工具导出审阅件**　按第 05 章用 `scp -r` 上传到 `~/aw-pmic-tools` 等授权目录，在 Linux 生成并检查脱敏的 `.json` / `.csv`，取回 Windows 后在「图纸与验证」导入审阅。需要外部 AI 助手时，再按第 09 章安装技能。
 
 ### 6+1 工作区怎么用
@@ -47,15 +47,21 @@
 | 复用经验、查本人知识或回放结项架构 | 知识库 |
 | 邀请同事、分配职责和交接材料 | 团队协同（第七项，个人项目默认隐藏。从顶栏「个人项目 · 邀请同事」启用内网协同后显示） |
 
-### ⚡ 已有项目局部切入
+### ⚡ 已有项目切入与接手
 
-已有 Buck 工程只想复查驱动级时，在主控台选「⚡ 已有项目局部切入」，无需从整机规格书开始。
+主控台原「⚡ 已有项目局部切入」现有三种接入方式。只复查 Buck 驱动级时，选「局部单点切入」（`partial`），指定一个单元即可。
 
 1. 选择本地工程根目录或 SSH 主机。SSH 采用 `BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘。先测试连接，再保存环境。
 2. 只读扫描 `cds.lib` 或 `lib.defs`，选定库和单元，核对视图与保存版本。连接检查通过只说明环境可用。要核实器件尺寸或开关尖峰，仍需按第 05 章另行导出 OA 几何或仿真波形。
 3. 新建局部项目或绑定到当前项目。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
 
 「局部切入」和「芯助」的「直派局部专项」默认采用 **L3 小模块多方案竞标**（见第 06 章）。电路和波形专项由 3 个通用电路 Agent（`design`）执行，版图专项由 3 个通用版图 Agent（`layout`）执行。三个 Agent 分别评估方案A、方案B、方案C，独立审查后由工程师拍板。
+
+**全盘接手整库（`takeover`）**　点「读取整库清单（只读）」，按单元和视图核对就绪情况（每次最多 1000 个单元，可隐藏测试台）。选定顶层 `topCell`，用前仿网表「预览网表层次」。解析器先索引子电路，再从顶层追踪 Spectre `I*` 或 CDL `X* / Master` 调用。新项目架构 V1 最多展示 24 个模块，共网的信号方向须复核。只有清单时生成待核框图，不推断连线。
+
+**登记并挂载为参考设计库（`reference`）**　读取整库清单，标明来源工艺与目标工艺。可勾选「挂载后前往 L1 跨代架构规划」。预览时确认工作包有「参考设计清单」，再派工。用「参考设计模块复用与改造矩阵」逐项核对直接复用、跨工艺器件映射重算、拓扑重构或全新设计的依据与风险。
+
+**Cadence 变更检测**　在「项目档案」点「检测库变更」（`checkCadenceUpdates`）。工作台不加 OA 锁，按视图文件元数据比较单元变化，忽略 `.cdslck`。仅对受控本机目录内已标注的 `designPath`、`wavePath` 文件检查更新时间。切换 SSH 主机或本地根目录后若提示 `env_mismatch`，先核对环境并重新绑定。核实变化后再点「确认同步快照」（`acceptObservedScan`），只更新工作台基线。原件变化仍须重新导出、导入并验证。
 
 环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
 
@@ -98,6 +104,13 @@
 从侧栏进入「知识库」，顶部可切换「本项目模块经验」「本人跨项目知识」「历史结项存档」。项目经验和本人知识与「目标与规格」一样，采用全宽双列可折叠卡片。点卡头展开或收起详情，也可用「展开全部」或「叠放收起」切换整页。复查时核对结论引用的版次，以及上游修订影响的下游结论。
 
 点「新建项目经验」，记录设计经验、失效反例、电路 / 版图设计准则、架构与设计决定、仿真与实测证据或设计随手记。例如，可记录如何在负载跳变波形中测量 VOUT 最低值和恢复时间。要跨项目复用这套方法，可点「新建本人知识」。
+
+### 🧬 工艺库（PDK）与参考设计库
+
+1. **登记**　在「知识库」点「🧬 工艺库与参考设计库」。全局台账 `pdk_registry.json` 仅存本机，跨项目可用。为工艺代号填写规则 `rules[]`（最多 8 条）和器件表 `devices[]`（最多 40 项）。参考库另记原工艺、顶层及单元视图。
+2. **核对保密范围**　新建界面的 `visibility` 默认「仅本机」（`local_only`），相关卡片不发给模型。按 NDA 核实外发授权后才选「允许模型使用」（`model_allowed`）。「导出脱敏 JSON」只带未归档且允许模型使用的工艺，排除原件路径和参考库。导入同代号档案保留已有的仅本机限制，交换前仍须检查自由文本。
+3. **分步补齐项目档案**　可先立项，稍后点顶栏「🧬 工艺/档案」或工艺代号（`#profileChip`），选择目标工艺和最多 4 个参考库。点「预览变更」（`previewProjectProfile`），核对卡片差异与派工预算，再由工程师「确认应用」（`applyProjectProfile`）。项目档案 `projectProfile` 按槽位更新现行项目卡，重复应用相同内容不增卡。工艺升版后须重新预览、确认。
+4. **复核结果**　在「目标与规格」查规则卡，在「知识库」查器件选型表和「参考设计清单」。清单不计入模块设计进度，也不能转为本人知识。用「适用工艺」（`#memPdkFilters`）按 `PDK:<code>` 标签筛选。见「跨工艺参考」警示时，按目标工艺重算尺寸和耐压裕量。
 
 ### 项目经验 K001 ↔ 本人知识 M001
 | 操作 | 入口与结果 | 保存前核对 |
@@ -302,7 +315,9 @@ scp eda_server:/work/export/review.json eda_server:/work/export/tran.csv .
 
 **用自然语言导入资料**　在「芯助 → 对话」输入“请归纳 D:/PMIC_Docs”或“请导入 D:/SOP/buck.md”。芯助会自动识别文件夹或单个文件的路径，打开本机预览。先核对脱敏摘录和外发授权，再点「用 AI 自动识别并归纳（知识 + Skill）」。所选模型会把设计约束与经验整理成待核知识卡，把操作流程归纳成 `SKILL.md`。未配置模型时仅用本机规则。核对正文和知识导入位置，勾选所需条目后点「一键导入所选内容」。
 
-仅 PMIC 版提供这些接口。`GET /api/core?read=state` 返回环境 `cadenceEnv`、当前项目绑定 `projectCadence`、对话记录 `assistantHistory`、咨询模型标签 `assistantModel` 和跨项目作业摘要 `crossProjectRuns`。`POST /api/core` 支持保存环境 `saveCadenceEnv`、测试连接 `testCadenceEnv`、只读扫描 `scanCadenceProject`、新建局部项目 `quickCutInProject`、绑定现有项目 `bindProjectCadence`、问答 `askAssistant` 和清空本项目对话 `clearAssistant`。
+仅 PMIC 版提供这些接口。`GET /api/core?read=state` 返回环境 `cadenceEnv`、当前项目绑定 `projectCadence`、对话记录 `assistantHistory`、咨询模型标签 `assistantModel` 和跨项目作业摘要 `crossProjectRuns`。另可查本机台账 `pdkRegistry`、项目档案 `projectProfile` 和变更检测结果 `cadenceWatch`。
+
+`POST /api/core` 支持保存环境 `saveCadenceEnv`、测试连接 `testCadenceEnv`、只读扫描 `scanCadenceProject`、新建项目 `quickCutInProject`、绑定现有项目 `bindProjectCadence`、问答 `askAssistant` 和清空本项目对话 `clearAssistant`。用 `cutInKind` 选择接入方式。台账管理用 `saveRegistryEntry`，工程师确认同步快照时由 `applyProjectProfile` 提交 `acceptObservedScan=true`。
 
 ### 全局默认与芯片研发岗位模型配置
 

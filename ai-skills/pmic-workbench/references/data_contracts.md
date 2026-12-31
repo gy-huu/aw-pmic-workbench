@@ -35,14 +35,45 @@ python3 "$SKILL/scripts/spectre_to_aw_csv.py" --input tran.tran.tran --signals V
 | 状态字段 | 含义与相关动作 |
 |---|---|
 | `cadenceEnv` | 本机环境和最近检查结果。用 `testCadenceEnv` 测试、`saveCadenceEnv` 保存、`scanCadenceProject` 只读扫描。 |
-| `projectCadence` | 当前项目绑定的库、单元、预设等。用 `quickCutInProject` 新建局部项目或 `bindProjectCadence` 绑定已有项目。扫描返回整数 `envGeneration` 时原样传回，冲突后重扫。 |
+| `projectCadence` | 当前项目绑定的库、单元、预设等。用 `quickCutInProject` 新建项目或 `bindProjectCadence` 接入已有项目。扫描返回整数 `envGeneration` 时原样传回，冲突后重扫。 |
+| `pdkRegistry` | 仅存本机的全局工艺及参考库台账，含 `pdkProfiles` 和 `referenceLibs`。 |
+| `projectProfile` | 项目选用的 `targetPdk`、`references` 版次快照、`materializedCards` 槽位映射及已接受的库指纹。 |
+| `cadenceWatch` | `checkCadenceUpdates` 的最近观测，核对环境、状态和变更清单后再同步。 |
 | `assistantHistory` | 当前项目的对话记录。`askAssistant` 提问，`clearAssistant` 仅清空当前项目的对话。 |
 | `assistantModel` | 本次咨询路由解析出的模型标签，无可用标签时为空字符串。 |
 | `crossProjectRuns` | 跨项目作业摘要，按 `projectId`、`runId` 查回原作业。 |
 
-「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs` 以选择库和单元。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
+环境、绑定和对话仅存本机 `%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\`，不经内网同步。`archiveAndDeleteProject` 会清理该项目的绑定和对话记录。
 
 按 `Alt+A` 打开左下角「芯助」，在「进度」查看跨项目未读收件箱。「对话」查询进度或现行规格时即时返回 `source="local"`，不调用模型。工程咨询走 `assistantModel`，预算 95 秒。「直派局部专项」启动后台 `analysis` 作业。「记入随手记草稿」仅保存待核笔记。「＋ 存为待核经验卡」只生成 `origin="worker"` 的项目 `draft`。本人知识 `M###` 每次发送都须手动勾选并绑定当前版次，卡片内容不进入多轮提示历史。保存回复和随手记走 `capture`，直派作业走 `dispatch`。
+
+### 🧬 工艺库（PDK）与参考设计库
+
+「知识库」的「🧬 工艺库与参考设计库」管理本机跨项目台账 `pdk_registry.json`。`saveRegistryEntry` 按 `entryType` 处理下列输入。
+
+- `pdk` 在 `entry` 中显式填写 `code`、`visibility`、`rules[]`（≤ 8 条，稳定且唯一的 `slotKey`、`title`、`body`）和 `devices[]`（≤ 40 项，含 `alias/category/voltageDomain/maxRatings/onResistance/switching/sizingNote/sourceRef`）。按 NDA 选择 `local_only`，只有取得外发授权才用 `model_allowed`。
+- `ref` 登记 `name/pdkCode/lib/topCell` 与 `cells[]`（`name/views/isTestbench`）。本机路径和环境标识不可外发。
+- `export` 仅取返回的脱敏 JSON `bundle`（`schema="aw.pmic.pdk_bundle.v1"`），排除参考库、文档路径、已归档和仅本机的工艺。复查自由文本后再交换。`import` 传 `bundle`，按代号合并，保留本机路径及已有 `local_only` 限制。
+
+**分步补齐项目档案**　顶栏 `#profileChip` 独立于目标编辑器。以 `projectId`、`targetPdkId` 和 `referenceLibIds`（≤ 4 个）调用 `previewProjectProfile`，核对 `cardPlan` 和 `budgetImpact`。由有权限的工程师确认后，以相同选择和唯一 `requestId` 调用 `applyProjectProfile`。档案或卡片有变时重新预览。
+
+按槽位核对 `appliedCards` 和 `projectProfile.materializedCards`。每个 `pdk_rule:<slotKey>` 生成一张规格基线规则卡，非空器件表汇总为一张 `pdk_devices` 经验卡，每个 `ref_lib:<id>` 生成一张「参考设计清单」笔记。确认后为现行项目卡，清单不计模块进度，禁止 `convertKnowledgeCard(targetLibrary="personal")`。同版同内容重复应用不增卡，升版按差异更新。已撤回槽位需新建卡，共享卡改为仅本机时先撤回旧卡，再以新编号保存本机卡。
+
+在 `#memPdkFilters` 按 `PDK:<code>` 筛选。派工自动剔除 `local_only` 卡，计算必带预算时跳过这些卡。显式要求外发受限卡会被拦截。仅在展示或组包时标明「跨工艺参考」，不改正文或 `card_digest`。跨工艺须重算尺寸与耐压裕量。
+
+### ⚡ 已有项目切入与接手
+
+原「⚡ 已有项目局部切入」可通过 SSH（`BatchMode=yes`，兼容 `bash` 和 `tcsh`，密码不落盘）或本地目录接入。只读扫描 `cds.lib` 或 `lib.defs`，按 `cutInKind` 选择流程。连接检查只确认环境与工具可用性，OA 几何与仿真波形仍须另行导出。
+
+- `partial`（默认）指定单个单元。预设包括电路 `circuit`、版图 `layout`、波形 `waveform` 和仅建项目 `shell_only`。专项派工使用 `deliveryTarget="analysis"`，仅建项目时不派工。
+- `takeover` 整库接手。指定 `topCell`，可提供前仿网表路径 `netlistPath` 或同时传入 `netlistContent` 和 `netlistFilename`。先索引子电路，再沿 Spectre `I*` 或 CDL `X* / Master` 调用解析层次。按 `hierarchy.projectedBlocks`（最多 24 个）和 `hierarchy.projectedFlows` 建立新项目架构 V1。共网方向、循环截断和未解析单元待核。仅有清单时排除测试台，不推断连线。拒绝 `.dspf`、`.spf` 等寄生网表。
+- `reference` 登记并挂载参考库，核对 `referenceLibId` 和来源工艺。可用 `presetSpec` 进入 L1 跨代架构规划。工作包含「参考设计清单」时，复核「参考设计模块复用与改造矩阵」中各模块的直接复用、跨工艺器件映射重算、拓扑重构或全新设计依据及验证点。
+
+**整库清单**　接手或登记参考库时，调用 `scanCadenceProject` 并传 `fullInventory=true`，按单元和视图核对就绪情况（最多 1000 个单元）。翻页沿用首批的 `snapshotId`，用 `offset` 和 `limit` 续读。环境切换或快照失效后重新扫描。仅用所选库的完整清单建立基线，保留 `libraryFingerprint` 和 `cellDigests`。
+
+**Cadence 变更检测**　「检测库变更」调用 `checkCadenceUpdates`，按 `projectId` 只读比较 OA 视图文件名、大小及修改时间，无需加 OA 锁，忽略 `.cdslck`。从 `cadenceWatch` 核对 `addedCells/removedCells/modifiedCells`。仅在受控本地根目录或本地工程目录内检查图纸和沙盒 `localSource.designPath`、`wavePath` 文件是否晚于导入记录，见 `changedLocalFiles`。
+
+SSH 主机或本地根目录与档案的 `environmentIdentity` 不符时返回 `env_mismatch`，先核对绑定再重扫。扫描不完整时状态为 `unknown`，不能据此判定单元被删除。仅工程师确认后用 `applyProjectProfile` 传 `acceptObservedScan=true` 接受观测指纹。同步不写回 OA，`clean` 不代表几何或波形已重新验证。
 
 ## 图纸与波形
 

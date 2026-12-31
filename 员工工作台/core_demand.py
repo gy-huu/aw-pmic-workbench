@@ -327,7 +327,12 @@ def apply(db, project, roster, gate, member, event, *, live=False):
 
 # PMIC-only, local-owner data. None of this state is a collaboration event.
 import base64
+from collections import OrderedDict
 import copy
+from datetime import datetime
+from functools import lru_cache
+import hashlib
+import importlib.util
 import inspect
 from itertools import islice
 import os
@@ -338,6 +343,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import core_sysread
 import model_router
@@ -368,11 +374,34 @@ def _local_target(path, protected, *, file=None):
                 if file is False:
                     raise
         core_sysread._root(str(path.parent), protected=protected)
-        _need(core_sysread._part(path.name) and core_sysread._checked(path, file=True).st_nlink == 1,
-              "库定义文件不可用。")
+        _need(core_sysread._part(path.name), "库定义文件不可用。")
+        info = core_sysread._checked(path, file=True)
+        _need(core_sysread._allowed_link_count(path, info), "库定义文件不可用。")
         return path
     except (OSError, RuntimeError):
         raise ValueError("本机工程目录或库定义文件不可读，请核对路径。") from None
+
+
+@lru_cache(maxsize=1)
+def _load_virtuoso_to_aw():
+    """Only the PMIC distribution ships the optional, adjacent exporter."""
+    path = Path(__file__).resolve().parents[1] / "EDA导出工具" / "virtuoso_to_aw.py"
+    try:
+        info = path.lstat()
+        _need(stat.S_ISREG(info.st_mode) and core_sysread._allowed_link_count(path, info)
+              and not (getattr(info, "st_file_attributes", 0) & 0x400) and path.resolve(strict=True) == path,
+              "网表解析工具须为原包普通文件。")
+        spec = importlib.util.spec_from_file_location("aw_virtuoso_to_aw", path)
+        _need(spec and spec.loader, "网表解析工具不可用。")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (OSError, ImportError, RuntimeError):
+        raise ValueError("网表解析工具不可用，请核对 PMIC 安装包。") from None
+
+
+def is_testbench_cell(name: str) -> bool:
+    return bool(re.search(r"^(?:tb|sim|testbench)[_-]|[_-](?:tb|sim|testbench)$|^testbench$", name, re.I))
 
 
 def _cadence_probe(payload, local=None, allowed=None):
@@ -424,10 +453,19 @@ def _cadence_probe(payload, local=None, allowed=None):
         if message not in warnings:
             warnings.append(message)
 
+    class _ProbeTimeout(Exception):
+        pass
+
     budget = 100000
+    deadline = time.monotonic() + 15
+
+    def check_deadline():
+        if time.monotonic() > deadline:
+            raise _ProbeTimeout
 
     def entries(directory):
         nonlocal budget
+        check_deadline()
         # Bound work even for a directory containing millions of simulator outputs.
         if not budget:
             warn("已达 100000 项扫描上限。")
@@ -440,22 +478,56 @@ def _cadence_probe(payload, local=None, allowed=None):
             if next(children, None) is not None:
                 warn("已达单目录 10000 项上限。" if budget else "已达 100000 项扫描上限。")
             for child in rows:
+                check_deadline()
                 if not child.name.isprintable() or child.name.startswith("."):
+                    continue
+                lower = child.name.lower()
+                if ".cdslck" in lower or ".oacache" in lower or lower.endswith(("~", ".tmp", ".bak")):
                     continue
                 if allowed and not allowed(child.name):
                     continue
                 try:
                     info = child.stat(follow_symlinks=False)
                 except OSError:
+                    warn("部分目录项不可读。")
                     continue
                 if getattr(info, "st_file_attributes", 0) & 0x400:
                     continue
                 if stat.S_ISDIR(info.st_mode):
-                    yield child.name, True
+                    yield child.name, True, info
                 elif stat.S_ISREG(info.st_mode):
-                    yield child.name, False
+                    yield child.name, False, info
 
     workspace = target(Path(os.path.expanduser(payload["workspacePath"])))
+    if payload["op"] == "read_netlist":
+        base = workspace if workspace.is_dir() else workspace.parent
+        path = Path(os.path.expanduser(payload["netlistPath"]))
+        if not path.is_absolute():
+            if ".." in path.parts or path.anchor:
+                raise ValueError("相对网表路径不能越界。")
+            path = base / path
+            if not local and base not in path.resolve(strict=True).parents:
+                raise ValueError("相对网表路径不能越界。")
+        if path.name.lower().endswith((".spf", ".dspf", ".pex", ".spef")):
+            raise ValueError("不支持 SPF、DSPF、PEX 或 SPEF 寄生网表。")
+        if local:
+            local(path, file=True)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("网表须为普通文件。")
+        limit = 16 * 1024 * 1024
+        if info.st_size > limit:
+            raise ValueError("网表不能超过 16 MiB。")
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (not os.path.samestat(info, opened)
+                    or local and not os.path.samestat(local(path, file=True).lstat(), opened)):
+                raise ValueError("网表已变化。")
+            data = stream.read(limit + 1)
+        if len(data) > limit or b"\x00" in data:
+            raise ValueError("仅支持不超过 16 MiB 的文本网表。")
+        return dict(ok=True, filename=path.name, content=data.decode("utf-8-sig", "replace"), size=len(data))
+
     cds = None
     if workspace.is_file():
         cds, base = workspace, workspace.parent
@@ -507,58 +579,74 @@ def _cadence_probe(payload, local=None, allowed=None):
     known_views = {"schematic", "layout", "symbol", "config", "adexl", "maestro", "veriloga",
                    "av_extracted", "calibreview"}
 
-    def oa_file(name):
-        return name.endswith(".oa") or name == "master.tag"
+    def design(name):
+        n = name.lower()
+        return n.endswith((".oa", ".cdb")) or n in ("master.tag", "veriloga.va")
 
-    def view_directory(folder, name):
-        if name in known_views:
-            return True
-        try:
-            return any(not sub and oa_file(file) for file, sub in entries(folder / name))
-        except (OSError, ValueError):
-            return False
+    def digest(rows):
+        return hashlib.sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).hexdigest()
 
+    full = payload.get("fullInventory")
+    wanted = payload.get("targetLib") if full else ""
+    digests = {}
     libraries, skipped = [], 0
-    for name, path in definitions.items():
+
+    def scan_library(name, path):
+        nonlocal skipped
+        if wanted and name != wanted:
+            return
         if name in system:
             skipped += 1
-            continue
+            return
         if len(libraries) >= 40:
             warn("已达 40 个设计库上限。")
-            continue
+            return
         try:
             path = target(path, file=False)
             if "/tools/dfII/" in path.as_posix() or "/tools.lnx86/" in path.as_posix():
                 skipped += 1
-                continue
+                return
             cells = []
-            for cell, directory in entries(path):
+            libraries.append(dict(name=name, cells=cells))
+            for cell, directory, _ in entries(path):
                 if not directory:
                     continue
                 try:
-                    views, marker = [], False
-                    for item, folder in entries(path / cell):
-                        if folder and view_directory(path / cell, item):
-                            views.append(item)
-                        if not folder and oa_file(item):
-                            marker = True
-                    if views or marker:
-                        if len(cells) >= 80:
+                    views, records = [], []
+                    for item, folder, info in entries(path / cell):
+                        if folder:
+                            files = [(f, s.st_size, int(s.st_mtime)) for f, sub, s in entries(path / cell / item)
+                                     if not sub and design(f)]
+                            if files or item in known_views:
+                                views.append(item)
+                                records.append((item, digest(files)))
+                        elif design(item):
+                            records.append((item, info.st_size, int(info.st_mtime)))
+                    if records:
+                        if full and len(digests) >= 1000:
+                            warn("已达 1000 个单元上限。")
+                            break
+                        if not full and len(cells) >= 80:
                             warn("已达单库 80 个单元上限。")
                             break
-                        cells.append(dict(name=cell, views=views))
+                        digests[name + "/" + cell] = digest(records)[:16]
+                        row = dict(name=cell, views=views)
+                        # Legacy direct callers omit fullInventory and compare the complete row.
+                        testbench = is_testbench_cell(cell)
+                        if "fullInventory" in payload or testbench:
+                            row["isTestbench"] = testbench
+                        cells.append(row)
                 except (OSError, ValueError):
+                    warn("部分单元或视图不可读。")
                     continue
-            libraries.append(dict(name=name, cells=cells))
         except (OSError, RuntimeError, ValueError):
             warn("部分 DEFINE 设计库不可读。")
-            continue
 
-    netlists = []
+    netlists, metadata = [], []
     extensions = (".scs", ".sp", ".cdl", ".cir", ".vcsv", ".psf")
 
     def collect(folder, prefix=""):
-        for name, directory in entries(folder):
+        for name, directory, info in entries(folder):
             if directory and not prefix:
                 try:
                     if collect(folder / name, name + "/"):
@@ -570,22 +658,33 @@ def _cadence_probe(payload, local=None, allowed=None):
                     warn("已达 60 个网表或波形文件上限。")
                     return True
                 netlists.append(prefix + name)
+                metadata.append((prefix + name, info.st_size, int(info.st_mtime)))
 
-    collect(base)
+    try:
+        for name, path in definitions.items():
+            check_deadline()
+            scan_library(name, path)
+        collect(base)
+        check_deadline()
+    except _ProbeTimeout:
+        warn("扫描达到 15 秒时限，仅返回部分结果。")
     count = sum(len(lib["cells"]) for lib in libraries)
     summary = (("发现 " + cds.name) if cds else "未发现 cds.lib 或 lib.defs")
     summary += "，设计库 {} 个，单元 {} 个，网表或波形文件 {} 个。".format(len(libraries), count, len(netlists))
     if warnings:
         summary += " 仅显示部分结果：" + "".join(warnings)
+    fingerprint = digest([("cells", sorted(digests.items())), ("files", sorted(metadata))])
     return dict(ok=True, cdsLibPath=str(cds) if cds else "", libraries=libraries, netlists=netlists,
+                cellDigests=digests, libraryFingerprint=fingerprint,
                 systemLibCount=skipped, summary=summary, partial=bool(warnings), warnings=warnings)
 
 
-def scan_local_cadence_tree(workspace_path: str, protected_roots=()) -> dict:
-    path = _line(workspace_path, "工程路径")
+def scan_local_cadence_tree(workspace_path: str, protected_roots=(), **options) -> dict:
+    path = _line(workspace_path, "工程路径", 512)
     _need(path, "请填写工程路径。")
     try:
-        return _cadence_probe(dict(op="scan", workspacePath=path),
+        options.setdefault("fullInventory", False)
+        return _cadence_probe(dict(op="scan", workspacePath=path, **options),
                               lambda p, file: _local_target(p, protected_roots, file=file), core_sysread._part)
     except (OSError, RuntimeError):
         raise ValueError("本机工程目录或库定义文件不可读，请核对路径。") from None
@@ -595,7 +694,8 @@ def scan_local_cadence_tree(workspace_path: str, protected_roots=()) -> dict:
 # for both POSIX shells and csh/tcsh. Dynamic data only travels on stdin.
 _PROBE_MARKER = "__AW_CADENCE_PROBE_JSON__:"
 _PROBE_SOURCE = (
-    "import json, os, shutil, stat, sys\nfrom pathlib import Path\nfrom itertools import islice\n"
+    "import hashlib, json, os, re, shutil, stat, sys, time\nfrom pathlib import Path\nfrom itertools import islice\n"
+    + inspect.getsource(is_testbench_cell)
     + inspect.getsource(_cadence_probe)
     + f"\nprint({_PROBE_MARKER!r} + json.dumps(_cadence_probe(json.loads(sys.stdin.read()))))\n"
 )
@@ -634,6 +734,215 @@ def _read_object(path):
     return value
 
 
+_BUNDLE_SCHEMA = "aw.pmic.pdk_bundle.v1"
+_DEVICE_FIELDS = ("alias", "category", "voltageDomain", "maxRatings", "onResistance",
+                  "switching", "sizingNote", "sourceRef")
+
+
+def _rows(value, field, limit=None):
+    _need(type(value) is list and (limit is None or len(value) <= limit)
+          and all(type(item) is dict for item in value),
+          f"{field}应为对象列表" + (f"，最多 {limit} 项。" if limit else "。"))
+    return value
+
+
+def _flag(value, field):
+    _need(type(value) is bool, f"{field}必须是布尔值。")
+    return value
+
+
+def _number(value, field, minimum=0):
+    _need(type(value) is int and value >= minimum, f"{field}必须是至少为 {minimum} 的整数。")
+    return value
+
+
+def _pdk_code(value, *, optional=False):
+    code = unicodedata.normalize("NFKC", _line(value, "工艺代号", 24))
+    _need((code or optional) and len(code) <= 24 and all(
+        "\u3400" <= c <= "\u9fff" or ("!" <= c <= "~" and c not in ":/\\") for c in code
+    ), "工艺代号限 24 字以内的汉字或 ASCII 字符，不能含空格、冒号或斜杠。")
+    return code
+
+
+def _pdk_summary(row):
+    visibility = row.get("visibility", "model_allowed")
+    _need(visibility in ("model_allowed", "local_only"), "请指定有效的工艺资料可见范围。")
+    code = _pdk_code(row.get("code", ""))
+    return dict(code=code, name=_line(row.get("name", ""), "工艺名称", 80) or code,
+                node=_line(row.get("node", ""), "工艺节点", 80), visibility=visibility)
+
+
+def _pdk_fields(row):
+    rules, slots = [], set()
+    for i, rule in enumerate(_rows(row.get("rules", []), "工艺规则", 8), 1):
+        slot = _line(rule.get("slotKey", ""), "规则键", 128) or f"rule_{i}"
+        _need(slot not in slots, "工艺规则键不能重复。")
+        slots.add(slot)
+        rules.append(dict(slotKey=slot, title=_line(rule.get("title", ""), "规则标题", 80),
+                          body=_text(rule.get("body", ""), 800, "规则正文", required=True)))
+    devices = [{key: _text(item.get(key, ""), 800, key) for key in _DEVICE_FIELDS}
+               for item in _rows(row.get("devices", []), "器件选型表", 40)]
+    return dict(_pdk_summary(row), docPath=_line(row.get("docPath", ""), "工艺文档路径", 512),
+                rules=rules, devices=devices)
+
+
+def _reference_summary(row):
+    name = _line(row.get("name", ""), "参考库名称", 80)
+    _need(name, "请填写参考库名称。")
+    return dict(name=name, pdkCode=_pdk_code(row.get("pdkCode", ""), optional=True),
+                lib=_line(row.get("lib", ""), "库名", 255),
+                topCell=_line(row.get("topCell", ""), "顶层单元", 255),
+                acceptedFingerprint=_line(row.get("acceptedFingerprint", ""), "基线指纹", 64))
+
+
+def _reference_fields(row, identity):
+    cells = []
+    for item in _rows(row.get("cells", []), "参考库单元", 1000):
+        name = _line(item.get("name", ""), "单元名", 255)
+        views = item.get("views", [])
+        _need(name and type(views) is list, "请核对单元名和视图列表。")
+        cells.append(dict(name=name, views=[_line(view, "视图名", 255) for view in views],
+                          isTestbench=_flag(item.get("isTestbench", is_testbench_cell(name)), "测试平台标志")))
+    return dict(_reference_summary(row), cells=cells,
+                environmentIdentity=_line(row.get("environmentIdentity", ""), "环境标识", 32) or identity,
+                workspacePath=_line(row.get("workspacePath", ""), "工程路径", 512),
+                cdsLibPath=_line(row.get("cdsLibPath", ""), "库定义路径", 512),
+                summary=_text(row.get("summary", ""), 1200, "参考库摘要"),
+                scannedAt=_line(row.get("scannedAt", ""), "扫描时间", 64))
+
+
+def _cell_digests(value):
+    _need(type(value) is dict, "单元指纹格式无效。")
+    result = {}
+    for key, digest in value.items():
+        name = _line(key, "库与单元", 511)
+        result[name] = _line(digest, "单元指纹", 64)
+        _need(name and result[name], "单元名称和指纹不能为空。")
+    return result
+
+
+def _source_timestamp(value):
+    if type(value) is str and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OSError, OverflowError):
+            return 0
+    if type(value) in (int, float) and value > 0:
+        return value / 1000 if value > 10**11 else value
+    return 0
+
+
+def _profile_fields(row):
+    _need(_number(row.get("schemaVersion", 1), "项目配置格式") == 1, "不支持该项目配置格式。")
+    target = row.get("targetPdk")
+    if target is not None:
+        _need(type(target) is dict, "目标工艺格式无效。")
+        target = dict(_pdk_summary(target), id=_line(target.get("id", ""), "工艺编号", 80),
+                      rev=_number(target.get("rev", 1), "工艺版次", 1))
+    refs = []
+    for ref in _rows(row.get("references", []), "参考库"):
+        count = ref["cellCount"] if "cellCount" in ref else len(_rows(ref.get("cells", []), "参考库单元", 1000))
+        refs.append(dict(_reference_summary(ref), id=_line(ref.get("id", ""), "参考库编号", 80),
+                         cellCount=_number(count, "单元数量"), rev=_number(ref.get("rev", 1), "参考库版次", 1)))
+    cards = row.get("materializedCards", {})
+    _need(type(cards) is dict, "项目卡片映射格式无效。")
+    slots = {}
+    for key, card in cards.items():
+        slot = _line(key, "卡片键", 255)
+        if type(card) is str:
+            card = dict(cardId=card)
+        _need(slot and slot not in slots and type(card) is dict, "项目卡片映射格式无效。")
+        slots[slot] = dict(cardId=_line(card.get("cardId", ""), "卡片编号", 128),
+                           cardRev=_number(card.get("cardRev", 1), "卡片版次", 1),
+                           contentDigest=_line(card.get("contentDigest", ""), "卡片摘要指纹", 64),
+                           kind=_line(card.get("kind", ""), "卡片类型", 64))
+        _need(slots[slot]["cardId"], "卡片编号不能为空。")
+    return dict(schemaVersion=1, targetPdk=target, references=refs, materializedCards=slots,
+                environmentIdentity=_line(row.get("environmentIdentity", ""), "环境标识", 32),
+                acceptedLibraryFingerprint=_line(row.get("acceptedLibraryFingerprint", ""), "基线指纹", 64),
+                acceptedCellDigests=_cell_digests(row.get("acceptedCellDigests", {})),
+                acceptedLocalSourcesAt=_line(row.get("acceptedLocalSourcesAt", ""), "原件确认时间", 64),
+                topCell=_line(row.get("topCell", ""), "顶层单元", 255),
+                netlistPath=_line(row.get("netlistPath", ""), "网表路径", 512),
+                hasHierarchy=_flag(row.get("hasHierarchy", False), "网表层次标志"))
+
+
+def _public_fields(value, binding, env):
+    if isinstance(value, str):
+        return public_text(value, binding, env)
+    if isinstance(value, list):
+        return [_public_fields(item, binding, env) for item in value]
+    if isinstance(value, dict):
+        return {key: _public_fields(item, binding, env) for key, item in value.items()}
+    return value
+
+
+def _netlist_hierarchy(content, filename, top, binding, env):
+    module = _load_virtuoso_to_aw()
+    try:
+        if hasattr(module, "extract_netlist_hierarchy"):
+            raw = module.extract_netlist_hierarchy(content, top_cell=top, filename=filename)
+        else:
+            # Older exporters can count declarations but cannot infer reachability.
+            dialect = "spectre" if filename.lower().endswith(".scs") else "spice"
+            _, cells, _ = module.sections(content, dialect)
+            raw = dict(ok=True, topCell=top, dialect=dialect, subcktCount=len(cells), needsVerify=True,
+                       warnings=["当前导出工具仅能识别子电路声明，网表层次待核。"])
+    except (ValueError, OSError, RuntimeError):
+        raise ValueError("网表层次解析失败，请核对格式和顶层单元。") from None
+    _need(type(raw) is dict and raw.get("ok") is True, "未能提取网表层次。")
+    # Only these fields belong to the engineering summary. Never return source text or local metadata.
+    result = {key: raw[key] for key in ("ok", "dialect", "topCell", "subcktCount", "needsVerify") if key in raw}
+    for key in ("warnings", "unreferencedCells", "unresolvedMasters"):
+        result[key] = raw.get(key, [])
+    for key, fields in (
+        ("reachableCells", ("name", "instanceCount", "depth", "ports", "signals", "busWidth")),
+        ("projectedBlocks", ("id", "name", "group", "summary", "signals")),
+        ("projectedFlows", ("from", "to", "label", "kind")),
+    ):
+        result[key] = [{k: item[k] for k in fields if k in item} for item in _rows(raw.get(key, []), key)]
+    return _public_fields(result, binding, env)
+
+
+def _library_diff(scan, profile, lib):
+    # An incomplete inventory cannot prove that a previously observed cell disappeared.
+    _need(scan.get("ok") is True and not scan.get("partial"), "未能完整扫描工程。")
+    fingerprint = _line(scan.get("libraryFingerprint", ""), "库指纹", 64)
+    _need(fingerprint, "缺少库指纹。")
+    prefix = lib + "/"
+
+    def selected(digests):
+        if not lib:
+            return digests
+        return {k if "/" in k else prefix + k: v for k, v in digests.items() if "/" not in k or k.startswith(prefix)}
+
+    def label(key):
+        return key[len(prefix):] if lib else key
+
+    before = selected(profile.get("acceptedCellDigests", {}))
+    after = selected(_cell_digests(scan.get("cellDigests")))
+    libraries = _rows(scan.get("libraries", []), "设计库")
+    _need(not lib or after or any(item.get("name") == lib for item in libraries), "未找到绑定的设计库。")
+    _need(not before or after or libraries or scan.get("cdsLibPath"), "未找到原库定义文件。")
+    baseline = profile.get("acceptedLibraryFingerprint", "")
+    if not before and baseline == fingerprint:
+        before = after
+    views = {}
+    for library in libraries:
+        name = _line(library.get("name", ""), "库名", 255)
+        for cell in _rows(library.get("cells", []), "单元"):
+            key = name + "/" + _line(cell.get("name", ""), "单元名", 255)
+            _need(type(cell.get("views", [])) is list, "单元视图格式无效。")
+            views[key] = [_line(view, "视图名", 255) for view in cell.get("views", [])]
+    added = [label(k) for k in sorted(after.keys() - before.keys())]
+    removed = [label(k) for k in sorted(before.keys() - after.keys())]
+    modified = [dict(name=label(k), views=views.get(k, [])) for k in sorted(before.keys() & after.keys())
+                if before[k] != after[k]]
+    changed = bool(added or removed or modified or (baseline and baseline != fingerprint))
+    return dict(status="changed" if changed else "clean", observedFingerprint=fingerprint,
+                observedCellDigests=after, addedCells=added, removedCells=removed, modifiedCells=modified)
+
+
 class PmicAssistantStore:
     """Local settings, bindings and conversations. Never hold the lock across SSH or model calls."""
 
@@ -651,6 +960,11 @@ class PmicAssistantStore:
         self._thread_gen = {}
         self._env = {**_EMPTY_ENV, **_read_object(self.root / "cadence_env.json")}
         self._bindings = _read_object(self.root / "project_bindings.json")
+        self._registry = dict(pdkProfiles=[], referenceLibs=[])
+        self._registry.update(_read_object(self.root / "pdk_registry.json"))
+        self._profiles = _read_object(self.root / "project_profiles.json")
+        self._scan_cache = _read_object(self.root / "cadence_scan_cache.json")
+        self._inventory_snapshots = OrderedDict()
         self._threads = _read_object(self.root / "assistant_threads.json")
         self._request_threads = {}
         for key, turns in self._threads.items():
@@ -708,7 +1022,145 @@ class PmicAssistantStore:
     def get_env(self):
         with self.lock:
             env = self._snapshot(self._env, _EMPTY_ENV)
-            return dict(env, configured=bool(env["sshHost"] if env["mode"] == "ssh" else env["localRoot"]))
+            identity = self.current_environment_identity(env)
+            return dict(env, configured=bool(identity), environmentIdentity=identity)
+
+    def current_environment_identity(self, env=None):
+        if env is None:
+            with self.lock:
+                env = self._snapshot(self._env, _EMPTY_ENV)
+        mode = env.get("mode", "ssh")
+        location = env.get("sshHost" if mode == "ssh" else "localRoot", "").strip()
+        if not location:
+            return ""
+        key = location.lower() if mode == "ssh" else os.path.normcase(os.path.normpath(location))
+        return hashlib.sha256(_dump([mode, key]).encode()).hexdigest()[:16]
+
+    def get_registry(self):
+        with self.lock:
+            return self._snapshot(self._registry, dict(pdkProfiles=[], referenceLibs=[]))
+
+    def local_only_pdk_codes(self):
+        # Redacting a different registry field must never turn off model restrictions.
+        with self.lock:
+            return {p["code"].casefold() for p in self._registry["pdkProfiles"] if p["visibility"] == "local_only"}
+
+    def public_registry_bundle(self, include_archived=False, *, include_local_only=False):
+        with self.lock:
+            env = self.get_env()
+            profiles = []
+            for row in self.get_registry()["pdkProfiles"]:
+                if (row["archived"] and not include_archived
+                        or row["visibility"] == "local_only" and not include_local_only):
+                    continue
+                fields = _pdk_fields(row)
+                private = dict(workspacePath=fields.pop("docPath"))
+                fields.update(id=row["id"], rev=row["rev"], archived=row["archived"], updatedAt=row["updatedAt"])
+                profiles.append(_public_fields(fields, private, env))
+            return dict(schema=_BUNDLE_SCHEMA, pdkProfiles=profiles)
+
+    def _upsert_registry(self, registry, entry, *, pdk, importing=False):
+        rows = registry["pdkProfiles" if pdk else "referenceLibs"]
+        prefix = "PDK-" if pdk else "REF-"
+        key = "" if importing else _line(entry.get("id", ""), "条目编号", 20)
+        _need(not key or re.fullmatch(prefix + r"[0-9a-fA-F]{16}", key), "条目编号格式无效。")
+        previous = next((r for r in rows if r["id"] == key), None)
+        if pdk and ("code" in entry or not previous):
+            code = _pdk_code(entry.get("code", "")).casefold()
+            match = next((r for r in rows if r["code"].casefold() == code), None)
+            _need(not key or not match or match == previous, "工艺代号与已有条目重复。")
+            previous = previous or match
+        if importing:
+            # A shared bundle cannot replace local paths, unarchive or relax an existing local restriction.
+            entry = {k: v for k, v in entry.items() if k not in ("docPath", "id", "archived")}
+            if previous and previous["visibility"] == "local_only":
+                entry["visibility"] = "local_only"
+        merged = {**(previous or {}), **entry}
+        archived = _flag(merged.get("archived", False), "归档标志")
+        _need(previous or not archived, "未找到要归档的条目。")
+        fields = _pdk_fields(merged) if pdk else _reference_fields(merged, self.current_environment_identity())
+        fields["archived"] = archived
+        if previous and all(previous.get(k) == v for k, v in fields.items()):
+            return previous
+        saved = dict(fields, id=previous["id"] if previous else key or prefix + uuid.uuid4().hex[:16],
+                     rev=previous.get("rev", 1) + 1 if previous else 1, updatedAt=_now())
+        if previous:
+            rows[rows.index(previous)] = saved
+        else:
+            rows.append(saved)
+        return saved
+
+    def save_registry_entry(self, data):
+        _need(type(data) is dict, "登记请求格式无效。")
+        kind = data.get("entryType")
+        if kind == "export":
+            return dict(bundle=self.public_registry_bundle())
+        _need(kind in ("pdk", "ref", "import"), "未知的登记类型。")
+        with self.lock:
+            registry = copy.deepcopy(self._registry)
+            if kind == "import":
+                bundle = data.get("bundle")
+                _need(type(bundle) is dict and bundle.get("schema") == _BUNDLE_SCHEMA, "工艺包格式无效。")
+                rows = _rows(bundle.get("pdkProfiles"), "工艺资料")
+                for row in rows:
+                    self._upsert_registry(registry, row, pdk=True, importing=True)
+                result = dict(importedCount=len(rows))
+            else:
+                entry = data.get("entry", data)
+                _need(type(entry) is dict, "请提交有效的登记条目。")
+                if "archive" in data:
+                    entry = dict(entry, archived=_flag(data["archive"], "归档标志"))
+                saved = self._upsert_registry(registry, entry, pdk=kind == "pdk")
+                result = dict(entry=copy.deepcopy(saved))
+            self._guard(registry)
+            if registry != self._registry:
+                self._write("pdk_registry.json", registry)
+                self._registry = registry
+            return dict(result, pdkRegistry=self.get_registry())
+
+    def get_project_profile(self, project_id):
+        with self.lock:
+            row = self._snapshot(self._profiles.get(project_id), None)
+            if not row:
+                return None
+            target = row.get("targetPdk") or {}
+            revision = target.get("rev", 0)
+            latest = next((p["rev"] for p in self._registry["pdkProfiles"]
+                           if p["id"] == target.get("id") or (not target.get("id")
+                           and p["code"].casefold() == target.get("code", "").casefold())), revision)
+            return dict(row, pdkUpdateAvailable=latest > revision, latestPdkRev=latest)
+
+    def public_project_profile(self, project_id):
+        with self.lock:
+            row = self.get_project_profile(project_id)
+            if not row:
+                return None
+            target = row["targetPdk"]
+            summary = dict(targetPdk={k: target[k] for k in ("code", "name", "node", "rev", "visibility")}
+                           if target else None,
+                           references=[{k: r[k] for k in ("name", "pdkCode", "cellCount")} for r in row["references"]],
+                           topCell=row["topCell"], hasHierarchy=row["hasHierarchy"])
+            return _public_fields(summary, self.get_binding(project_id), self.get_env())
+
+    def save_project_profile(self, project_id, profile):
+        _need(type(project_id) is str and project_id and type(profile) is dict, "请指定项目及项目配置。")
+        with self.lock:
+            previous = self._profiles.get(project_id, {})
+            fields = _profile_fields(profile)
+            # A retried profile receipt may predate the separate watch acceptance write.
+            if (previous.get("environmentIdentity") == fields["environmentIdentity"]
+                    and _source_timestamp(previous.get("acceptedLocalSourcesAt"))
+                    > _source_timestamp(fields["acceptedLocalSourcesAt"])):
+                fields["acceptedLocalSourcesAt"] = previous["acceptedLocalSourcesAt"]
+            if previous and all(previous.get(k) == v for k, v in fields.items()):
+                self._guard(previous)
+                return self.get_project_profile(project_id)
+            row = dict(fields, profileRev=previous.get("profileRev", 0) + 1, updatedAt=_now())
+            updated = {**self._profiles, project_id: row}
+            self._guard(updated)
+            self._write("project_profiles.json", updated)
+            self._profiles = updated
+            return self.get_project_profile(project_id)
 
     def _environment(self, data, *, check_local=True, require_host=False):
         mode = data.get("mode", self._env["mode"])
@@ -752,16 +1204,21 @@ class PmicAssistantStore:
             result = self.probe_runner(mode, dict(env), op, payload)
         elif mode == "ssh":
             result = _ssh_probe(env["sshHost"], payload)
+        elif op == "read_netlist":
+            result = _cadence_probe(payload, lambda p, file: _local_target(p, self.protected_roots, file=file))
         else:
             try:
-                result = scan_local_cadence_tree(fields["workspacePath"], self.protected_roots)
+                result = scan_local_cadence_tree(fields["workspacePath"], self.protected_roots,
+                                                 fullInventory=fields.get("fullInventory", False),
+                                                 targetLib=fields.get("targetLib", ""))
             except ValueError:
                 # Only a path failure is diagnostic. Credential checks below must still raise.
                 if op != "test":
                     raise
                 result = dict(ok=False, summary="本机工程目录或库定义文件不可读，请核对路径。")
         _need(type(result) is dict, "环境探测结果无效。")
-        self._guard(result)
+        if op != "read_netlist":
+            self._guard(result)
         return result
 
     def test_env(self, data):
@@ -786,22 +1243,101 @@ class PmicAssistantStore:
         return dict(result, cadenceEnv=self.record_check(env, result))
 
     def _workspace(self, value, mode, *, optional=False, file=None):
-        path = _line(value, "工程路径")
+        path = _line(value, "工程路径", 512)
         _need(path or optional, "请填写工程路径。")
         self._guard(path)
         if path and mode == "local":
             _local_target(Path(os.path.expanduser(path)), self.protected_roots, file=file)
         return path
 
-    def scan_project(self, data):
+    def parse_project_netlist(self, data):
+        content = data.get("netlistContent")
+        path = _line(data.get("netlistPath", ""), "网表路径", 512)
+        top = _line(data.get("topCell", ""), "顶层单元", 255)
         with self.lock:
-            env = self._environment({}, require_host=True)
+            env = self._environment({}, check_local=False, require_host=not content)
+            if data.get("envGeneration") is not None:
+                _match(data["envGeneration"] == self._env_gen, "Cadence 环境已变更，请重新扫描。")
+        workspace = _line(data.get("workspacePath", ""), "工程路径", 512)
+        self._guard([workspace, path, top])
+        limit = 16 * 1024 * 1024
+        if content:
+            filename = _line(data.get("netlistFilename", ""), "网表文件名", 255)
+        else:
+            _need(workspace and path, "请指定工程和网表路径。")
+            _need(not path.lower().endswith((".spf", ".dspf", ".pex", ".spef")), "不支持 SPF、DSPF、PEX 或 SPEF 寄生网表。")
+            try:
+                result = self._probe(env, "read_netlist", workspacePath=workspace, netlistPath=path)
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                raise ValueError("读取网表失败，请核对路径、权限、UTF-8 编码及 16 MiB 上限。") from None
+            _need(result.get("ok") is True, "未能读取网表。")
+            _need(_number(result.get("size", 0), "网表大小") <= limit, "网表不能超过 16 MiB。")
+            filename, content = result.get("filename"), result.get("content")
+        _need(type(filename) is str and not filename.lower().endswith((".spf", ".dspf", ".pex", ".spef")),
+              "不支持 SPF、DSPF、PEX 或 SPEF 寄生网表。")
+        _need(type(content) is str and "\x00" not in content and len(content.encode("utf-8")) <= limit,
+              "仅支持不超过 16 MiB 的 UTF-8 文本网表。")
+        binding = dict(workspacePath=workspace, cdsLibPath=path)
+        hierarchy = _netlist_hierarchy(content, re.split(r"[/\\]", filename)[-1], top, binding, env)
+        self._guard(hierarchy)
+        return hierarchy
+
+    def _inventory_page(self, data, result=None):
+        offset = _number(data.get("offset", 0), "起始位置")
+        limit = min(1000, _number(data.get("limit", 200), "分页大小", 1))
+        query = _line(data.get("query", ""), "单元检索", 255).casefold()
+        hide = _flag(data.get("hideTestbench", False), "隐藏测试平台")
+        with self.lock:
+            snapshots = self._inventory_snapshots
+            now = time.monotonic()
+            for key, (created, _, _) in list(snapshots.items()):
+                if now - created >= 600:
+                    del snapshots[key]
+            if result is not None:
+                key = uuid.uuid4().hex
+                snapshots[key] = (now, copy.deepcopy(result), data["workspacePath"])
+                if len(snapshots) > 8:
+                    snapshots.popitem(last=False)
+            else:
+                key = _line(data["snapshotId"], "扫描编号", 64)
+                _need(key in snapshots and snapshots[key][1]["envGeneration"] == self._env_gen,
+                      "扫描快照已失效，请重新扫描。")
+                snapshots.move_to_end(key)
+                _, scan, workspace = snapshots[key]
+                result = copy.deepcopy(scan)
+                self._guard(result)
+        if data.get("snapshotId") and (data.get("netlistPath") or data.get("netlistContent")):
+            result["hierarchy"] = self.parse_project_netlist(dict(data, workspacePath=workspace,
+                                                                   envGeneration=result["envGeneration"]))
+        rows = [dict(cell, lib=lib["name"]) for lib in result.get("libraries", []) for cell in lib["cells"]
+                if query in cell["name"].casefold()]
+        count = sum(row["isTestbench"] for row in rows)
+        if hide:
+            rows = [row for row in rows if not row["isTestbench"]]
+        return dict(result, snapshotId=key, totalCells=len(rows), testbenchCount=count,
+                    cells=rows[offset:offset + limit], offset=offset, limit=limit)
+
+    def scan_project(self, data):
+        if data.get("snapshotId"):
+            return self._inventory_page(data)
+        with self.lock:
+            env = self._environment({}, check_local=False, require_host=True)
             env_gen = self._env_gen
         workspace = self._workspace(data.get("workspacePath", ""), env["mode"])
+        full = _flag(data.get("fullInventory", False), "完整清单")
+        target = _line(data.get("targetLib") or data.get("lib", ""), "库名", 255) if full else ""
+        self._guard(target)
         try:
-            return dict(self._probe(env, "scan", workspacePath=workspace), envGeneration=env_gen)
+            scan = self._probe(env, "scan", workspacePath=workspace, fullInventory=full, targetLib=target)
         except (OSError, subprocess.SubprocessError):
             raise ValueError("工程扫描失败，请核对路径、只读权限和连接状态。") from None
+        result = dict(scan, envGeneration=env_gen, environmentIdentity=self.current_environment_identity(env))
+        for lib in result.get("libraries", []):
+            for cell in lib["cells"]:
+                cell.setdefault("isTestbench", is_testbench_cell(cell["name"]))
+        if data.get("netlistPath") or data.get("netlistContent"):
+            result["hierarchy"] = self.parse_project_netlist(dict(data, envGeneration=env_gen))
+        return self._inventory_page(data, result) if full else result
 
     def validate_binding(self, data, optional_workspace=False):
         with self.lock:
@@ -835,12 +1371,133 @@ class PmicAssistantStore:
             location = ("workspacePath", "cdsLibPath", "lib", "cell", "schView", "layView")
             if any(previous.get(key) != value[key] for key in location):
                 self._advance_thread(project_id)
+                self._remove_project_row(project_id, "_scan_cache", "cadence_scan_cache.json")
             return dict(value)
 
     def get_binding(self, project_id):
         with self.lock:
             row = self._bindings.get(project_id)
             return self._snapshot(row, None) if row else None
+
+    def get_cadence_watch(self, project_id):
+        with self.lock:
+            row = self._snapshot(self._scan_cache.get(project_id), None)
+            if row is not None:
+                row.pop("_checkedEpoch", None)
+                row.pop("checkedMono", None)
+            return row
+
+    def _save_watch(self, project_id, row):
+        updated = {**self._scan_cache, project_id: row}
+        self._guard(updated)
+        self._write("cadence_scan_cache.json", updated)
+        self._scan_cache = updated
+        return self.get_cadence_watch(project_id)
+
+    def accept_cadence_watch(self, project_id):
+        """Only the caller applying the project profile can advance the accepted baseline."""
+        with self.lock:
+            row = self._scan_cache.get(project_id)
+            _need(row and row["status"] in ("clean", "changed") and row["observedFingerprint"]
+                  and row["environmentIdentity"] == self.current_environment_identity(),
+                  "请重新检查当前环境的工程变更。")
+            # Use the observation time so edits made while awaiting confirmation remain visible.
+            checked_at = row.get("checkedAt") or _now()
+            profile = self._profiles.get(project_id, {})
+            self.save_project_profile(project_id, dict(profile, acceptedLocalSourcesAt=checked_at))
+            return self._save_watch(project_id, dict(row, status="clean", checkedAt=checked_at,
+                                                     addedCells=[], removedCells=[],
+                                                     modifiedCells=[], changedLocalFiles=[], summary="已接受本次扫描结果。"))
+
+    def _changed_sources(self, sources, binding, env, profile=None):
+        roots, changed = [], []
+        if not sources:
+            return changed
+        accepted_ts = _source_timestamp((profile or {}).get("acceptedLocalSourcesAt", ""))
+        workspace = binding.get("workspacePath") or binding.get("cdsLibPath")
+        for value in (workspace if env["mode"] == "local" else "", env.get("localRoot")):
+            if not value:
+                continue
+            try:
+                root = _local_target(Path(os.path.expanduser(value)), self.protected_roots)
+                roots.append(root if root.is_dir() else root.parent)
+            except (OSError, ValueError):
+                continue
+        for item in sources:
+            if not roots or not isinstance(item, dict):
+                continue
+            try:
+                path = os.path.expanduser(_line(item.get("path", ""), "本机原件", 1024))
+                path = Path(re.sub(r"\s*\[SHA-256:\s*[0-9a-fA-F]{12,64}\]$", "", path))
+                if not path.is_absolute():
+                    path = roots[0] / path
+                if ".." in path.parts or not any(root in path.parents for root in roots):
+                    continue
+                imported_ts = _source_timestamp(item.get("importedAt"))
+                if imported_ts <= 0:
+                    continue
+                info = _local_target(path, self.protected_roots, file=True).lstat()
+                # Profile and import timestamps are truncated to milliseconds.
+                if info.st_mtime > max(imported_ts, accepted_ts) + 0.002:
+                    row = {key: _line(item.get(key, ""), key) for key in ("reviewId", "title", "kind")}
+                    self._guard(row)
+                    changed.append(_public_fields(row, binding, env))
+            except (ValueError, OSError, OverflowError):
+                continue
+        return changed
+
+    def check_cadence_updates(self, project_id, *, local_sources=(), force=False):
+        _need(type(project_id) is str and project_id, "请指定项目。")
+        with self.lock:
+            binding = self.get_binding(project_id) or {}
+            profile = self.get_project_profile(project_id) or {}
+            env = self.get_env()
+            identity = env["environmentIdentity"]
+            generation = self._env_gen
+            expected = profile.get("environmentIdentity", "")
+            workspace = binding.get("workspacePath") or binding.get("cdsLibPath") or profile.get("workspacePath")
+            lib = binding.get("lib") or profile.get("lib", "")
+            cached = self._scan_cache.get(project_id)
+            row = dict(environmentIdentity=identity, observedFingerprint="", observedCellDigests={},
+                       addedCells=[], removedCells=[], modifiedCells=[], changedLocalFiles=[],
+                       checkedAt=_now(), _checkedEpoch=time.time())
+            recent = (not force and cached and cached["environmentIdentity"] == identity
+                      and 0 <= time.time() - cached.get("_checkedEpoch", 0) < 120)
+            if not workspace and not lib:
+                if recent and cached["status"] == "unbound":
+                    return self.get_cadence_watch(project_id)
+                return self._save_watch(project_id, dict(row, status="unbound", summary="项目尚未绑定工程或设计库。"))
+            if expected and expected != identity:
+                if recent and cached["status"] == "env_mismatch":
+                    return self.get_cadence_watch(project_id)
+                return self._save_watch(project_id, dict(row, status="env_mismatch", summary="环境已切换，请核对工程绑定。"))
+            if recent and cached["status"] not in ("unbound", "env_mismatch"):
+                return self.get_cadence_watch(project_id)
+        try:
+            if env["mode"] == "ssh":
+                _need(env["configured"], "尚未配置 SSH 环境。")
+            else:
+                workspace = workspace or env["localRoot"]
+            _need(workspace, "请核对工程路径。")
+            scan = self._probe(env, "scan", workspacePath=workspace, targetLib=lib, fullInventory=bool(lib))
+            row.update(_library_diff(scan, profile, lib))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            row.update(status="unknown", summary="工程扫描未完成，无法判断变更，请核对连接与只读权限。")
+        row["changedLocalFiles"] = self._changed_sources(local_sources, binding, env, profile)
+        if row["status"] != "unknown":
+            if row["changedLocalFiles"]:
+                row["status"] = "changed"
+            row["summary"] = ("工程与基线一致。" if row["status"] == "clean" else
+                              f"工程有变更。新增 {len(row['addedCells'])}，移除 {len(row['removedCells'])}，"
+                              f"修改 {len(row['modifiedCells'])}，本机原件更新 {len(row['changedLocalFiles'])}。")
+        with self.lock:
+            # Discard a late probe after a rebind, baseline change, environment switch, or project deletion.
+            _match(generation == self._env_gen and binding == (self.get_binding(project_id) or {})
+                   and profile == (self.get_project_profile(project_id) or {}), "工程配置已变化，请重新检查。")
+            if self._scan_cache.get(project_id) is not cached:
+                return self.get_cadence_watch(project_id)
+            row.update(checkedAt=_now(), _checkedEpoch=time.time())
+            return self._save_watch(project_id, row)
 
     def thread_generation(self, project_id):
         with self.lock:
@@ -901,9 +1558,19 @@ class PmicAssistantStore:
             self._advance_thread(project_id)
             return []
 
+    def _remove_project_row(self, project_id, attr, filename):
+        rows = getattr(self, attr)
+        if project_id in rows:
+            updated = dict(rows)
+            del updated[project_id]
+            self._write(filename, updated)
+            setattr(self, attr, updated)
+
     def delete_project(self, project_id):
         with self.lock:
             previous = self.stamp
+            self._remove_project_row(project_id, "_profiles", "project_profiles.json")
+            self._remove_project_row(project_id, "_scan_cache", "cadence_scan_cache.json")
             if project_id in self._bindings:
                 updated = dict(self._bindings)
                 del updated[project_id]

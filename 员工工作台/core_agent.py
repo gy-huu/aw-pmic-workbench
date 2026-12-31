@@ -6,6 +6,7 @@ import time
 import unicodedata
 from collections import defaultdict, deque
 
+import core_context
 import core_sysread
 import team
 
@@ -17,6 +18,7 @@ MAX_SEARCH_HITS = 4
 MAX_SEARCH_CARDS = 6
 MAX_SEARCH_CHARS = 64000
 MAX_RUN_REFS = 64
+_LOCAL_ONLY_NOTICE = "部分本机保密工艺条目（local_only）未外发。"
 SCAN_TIMEOUT = 30
 SAFE_ERRORS = frozenset({
     "模型未返回结构化步骤。",
@@ -281,7 +283,11 @@ def _search_dependencies(by_id):
     return pending, reverse
 
 
-def _evidence_group(key, by_id, reverse, seen, remaining, chars):
+class _LocalOnlyEvidence(Exception):
+    """An otherwise eligible group would require a confidential card."""
+
+
+def _evidence_group(key, by_id, reverse, seen, remaining, chars, *, local_only, target_pdk_code):
     """Walk through supplied pins too, but charge only for previously unseen bodies."""
     queue, visited, group = deque([key]), set(), []
     while queue:
@@ -289,21 +295,28 @@ def _evidence_group(key, by_id, reverse, seen, remaining, chars):
         if item in visited:
             continue
         visited.add(item)
+        if item in local_only:
+            raise _LocalOnlyEvidence
         card = by_id[item]
         if item not in seen:
-            chars += len(card["body"])
+            banner = core_context.cross_pdk_banner(card, target_pdk_code)
+            chars += len(banner) + len(card["body"])
             if len(group) >= remaining or chars > MAX_SEARCH_CHARS:
                 return None
-            group.append(card)
+            group.append((card, banner))
         queue.extend(ref["id"] for ref in card.get("refs", ()))
         queue.extend(reverse.get(item, ()))
     return group, chars
 
 
-def search_knowledge(view, queries, card_codes, bound):
+def search_knowledge(view, queries, card_codes, bound, *, target_pdk_code="", local_only_codes=()):
     """Admit complete evidence groups from the authorized live project snapshot."""
     terms = [_fold(q).split() for q in queries]
     by_id = {c["id"]: c for c in view["cards"] if c["projectId"] == view["project"]["id"]}
+    # Retain the full graph for validation, including reverse counterexamples.
+    _, skipped = core_context.filter_model_cards(by_id.values(), local_only_codes=local_only_codes)
+    local_only = {c["id"] for c in skipped}
+    refs, cards, notices, sizes = [], [], [], []
     candidates = []
     for card in by_id.values():
         code = card["code"]
@@ -315,13 +328,17 @@ def search_knowledge(view, queries, card_codes, bound):
             text = _fold("\n".join(fields))
             if not any(all(term in text for term in group) for group in terms):
                 continue
+        if card["id"] in local_only:
+            if not notices:
+                notices.append(_LOCAL_ONLY_NOTICE)
+            continue
         candidates.append((rank, card))
-    refs, cards, notices, sizes = [], [], [], []
     seen = set(bound)
     if not candidates:
-        return dict(cards=[], notices=[]), []
+        return dict(cards=[], notices=notices), []
     if all(c["id"] in seen for _, c in candidates):
-        return dict(cards=[], notices=["所查条目已在当前上下文中，无需重复附带。"]), []
+        notices.append("所查条目已在当前上下文中，无需重复附带。")
+        return dict(cards=[], notices=notices), []
     pending, reverse = _search_dependencies(by_id)
     chars = 0
     for _, c in sorted(candidates, key=lambda pair: pair[0]):
@@ -337,7 +354,12 @@ def search_knowledge(view, queries, card_codes, bound):
         remaining = min(MAX_SEARCH_CARDS - len(cards), MAX_RUN_REFS - len(seen))
         if len(sizes) >= MAX_SEARCH_HITS:
             remaining = 0
-        bundle = _evidence_group(key, by_id, reverse, seen, remaining, chars)
+        try:
+            bundle = _evidence_group(key, by_id, reverse, seen, remaining, chars,
+                                     local_only=local_only, target_pdk_code=target_pdk_code)
+        except _LocalOnlyEvidence:
+            notices.append(_LOCAL_ONLY_NOTICE)
+            continue
         if bundle is None:
             notices.append("已达本批或本轮引用/篇幅上限，未发送不完整依据组。")
             if remaining <= 0:
@@ -345,10 +367,12 @@ def search_knowledge(view, queries, card_codes, bound):
             continue
         group, chars = bundle
         sizes.append(len(group))
-        for card in group:
+        for card, banner in group:
             seen.add(card["id"])
             refs.append(dict(id=card["id"], rev=card["rev"]))
-            cards.append({k: card[k] for k in ("code", "rev", "kind", "title", "body", "scope", "source", "reason")})
+            entry = {k: card[k] for k in ("code", "rev", "kind", "title", "body", "scope", "source", "reason")}
+            entry["body"] = banner + entry["body"]
+            cards.append(entry)
     info = dict(cards=cards, notices=list(dict.fromkeys(notices)))
     if len(cards) > len(sizes):
         # The scheduler must retain group boundaries until the locked quota check.

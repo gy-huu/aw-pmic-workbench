@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unicodedata
 from urllib.parse import quote
 
@@ -273,6 +274,7 @@ DIRECTIVES = set("simulator include ahdl_include parameters parameter global sav
                  "statistics process mismatch correlate functions assert tran ac dc".split())
 SPECTRE_CONTROLS = DIRECTIVES | set(
     "noise xf pz pss pac pnoise pxf psp stb dcmatch sp envlp hb hbnoise hbsp tdr sens "
+    "check paramset qpss qpac qpnoise qpxf qpsp "
     "montecarlo sweep altergroup checklimit reliability realtimetuning options".split())
 
 
@@ -304,12 +306,14 @@ def dollar_comment(line, i=0):
             and not line.startswith("$[", i) and not ASSIGN.match(line, i))
 
 
-def statements(text, dialect, start_line=1):
+def statements(text, dialect, start_line=1, *, check=None):
     """A leading + continues SPICE lines but is an operator after a Spectre backslash."""
     pending, stack = [], []
     backslash = False
     continuation_line = delimiter_line = statement_line = 0
     for number, raw in enumerate(text.splitlines(), start_line):
+        if check and number % 1024 == 0:
+            check()  # Also bound long comments and multi-line continuations.
         line = raw.strip()
         if not line:
             continue
@@ -344,7 +348,9 @@ def statements(text, dialect, start_line=1):
             elif dialect == "spectre" and SUBCKT.match(statement) and line == "{":
                 stack.clear()
                 continue  # Keep the subckt header pending until its first device.
-            else:
+            if check:
+                check(1)  # Language switches also consume a logical statement.
+            if not lang:
                 yield dialect, statement, statement_line
             pending = []
         if not pending:
@@ -364,6 +370,8 @@ def statements(text, dialect, start_line=1):
         raise ValueError(f"网表第 {delimiter_line} 行起的分隔符未闭合，缺少 {stack[-1]}")
     if pending:
         statement = " ".join(pending)
+        if check:
+            check(1)
         if not LANGUAGE.match(statement):
             yield dialect, statement, statement_line
 
@@ -893,6 +901,392 @@ def netlist(path, raw, selected, limit):
     if not terminals:
         warn(data, "无显式端口声明，保留实例连接，不推断顶层端口。")
     return data
+
+
+# Hierarchy previews share the lexer, but tolerate incomplete interfaces and
+# repeated definitions that the single-level geometry converter must reject.
+_RAIL = re.compile(r"(?:0|gnd!?|vss!?|vdd!?|avdd!?|avss!?|dvdd!?|dvss!?|pvdd!?|pvss!?|"
+                   r"pgnd!?|agnd!?|dgnd!?|vin|vbat|sub!?)", re.I)
+_ARRAY = re.compile(r"(?:<|\[)(\d{1,9}):(\d{1,9})(?:>|\])$")
+_WRAPPER = re.compile(r"(?:^|[_.-])(?:(?:analog|digital|ana|dig)?_?core|wrapper|shell|top)(?:$|[_.-])", re.I)
+_PRIMITIVES = set(TWO_PIN.values()) | set(
+    "analoglib basic iprobe port vdc idc vpulse ipulse vsin isin vpwl ipwl vcvs vccs cccs ccvs "
+    "bsource relay mutual_inductor isw vsw gnd vdd vss res cap ind".split())
+_DEVICE_MODEL = re.compile(
+    r"(?:[np]?mos|[np]fet|[np]ch|[np]jf|jfet|bjt|npn|pnp|diode|rpoly|rppoly|rnpoly|"
+    r"rhigh|rdiff|rmetal|mim_?cap|cap_?mim|momcap|moscap|m[np]\d)"
+    r"(?:[_.-]?(?:\d|[hls]v|[hl]vt|vth|rf|native|iso|mac|[hl]p)[\w.-]*)?")
+_SMALL_CELL = re.compile(r"(?:inv|nand|nor|buf|dff[rsqn]*)\d*(?:(?:[_-]x?|x)\d+)?|tie.*")
+
+
+def _primitive(name):
+    model = name.casefold()
+    return (model in _PRIMITIVES or _SMALL_CELL.fullmatch(model)
+            or re.match(r"(?:analoglib|basic)[./:]", model)
+            or (_DEVICE_MODEL.fullmatch(model) and not SPECTRE_BLOCK.search(model)))
+
+
+def _hierarchy_dialect(text, dialect, filename):
+    dialect = dialect.lower()
+    if dialect != "auto":
+        require(dialect in ("spectre", "spice", "cdl"), "网表格式须为 auto、spectre、spice 或 cdl。")
+        return "spice" if dialect == "cdl" else dialect
+    if filename.endswith(".scs"):
+        return "spectre"
+    balance = 0
+    for match in re.finditer(r"(?im)^[ \t]*(?:simulator[ \t]+lang[ \t]*=[ \t]*spectre\b|"
+                             r"(?:inline[ \t]+)?(\.?)subckt\b)", text):
+        if match[1] is None:
+            return "spectre"
+        balance += -1 if match[1] else 1
+    return "spectre" if balance > 0 else "spice"
+
+
+@dataclass
+class _Call:
+    master: str
+    nets: list
+    width: int
+    count: int
+    dialect: str
+
+
+def _hierarchy_fields(line, dialect):
+    if "=" not in line and "$[" not in line:
+        return line, {}, None
+    # A CDL call has one model boundary. Re-tokenizing every prefix for a
+    # sequence of malformed boundaries would make assignments quadratic.
+    require(line.count("$[") <= 1, "单条网表语句包含多个 CDL 模型标记。")
+    return assignments(line, dialect=dialect, subckt=True)
+
+
+def _hierarchy_call(line, dialect, issue):
+    # Only the multiplier is needed. Do not evaluate model parameters or
+    # interpret Spectre instance initials as primitive device types.
+    prefix, params, model = _hierarchy_fields(line, dialect)
+    group = pin_list(prefix, dialect)
+    if group:
+        name, nets, tail = group
+        master = model[1] if model else (tail[0] if tail else "")
+    else:
+        parts = words(prefix)
+        if not parts:
+            return None
+        if parts[-1].startswith("{"):
+            parts.pop()  # Named Spectre sweep/control.
+        if len(parts) < 2 and not model:
+            return None
+        boundary, master = model or (-1, parts[-1])
+        name, nets = parts[0], parts[1:boundary]
+    master = master.lstrip("/")
+    if not master or SPICE_AREA.fullmatch(master) or TRANSIENT_SOURCE.match(master) or _primitive(master):
+        return None
+    span = _ARRAY.search(name.replace("\\", ""))
+    width = abs(int(span[1]) - int(span[2])) + 1 if span else 1
+    multiplier = params.get("m", params.get("mult", "1"))
+    if re.fullmatch(r"[1-9]\d{0,8}(?:\.0+)?", multiplier):
+        count = width * int(multiplier.partition(".")[0])
+    else:
+        count = width
+        issue("实例倍数不是可直接读取的正整数，暂按 1 计入待核。")
+    return _Call(master, nets, width, count, dialect)
+
+
+def _hierarchy_index(text, dialect, issue, check):
+    deck = Circuit(dialect)
+    cells, folded, models = {}, {}, set()
+    subckt_stack = []
+    control = ended = False
+    for lang, line, number in statements(text, dialect, check=check):
+        if ended:
+            continue  # Still count the rest of the input against the budget.
+        head, *tail = line.split(maxsplit=1)
+        tag = head.casefold()
+        if tag in (".control", ".endc"):
+            control = tag == ".control"
+            continue
+        if control:
+            continue
+        if tag == ".end":
+            ended = True
+            continue
+        if tag in ("model", ".model") and tail:
+            models.add(name_key(tail[0].split(None, 1)[0], lang))
+            continue
+        declaration = SUBCKT.match(line)
+        if tag == ".subckt" or declaration:
+            header = line[declaration.end() if declaration else len(head):]
+            header, _, _ = _hierarchy_fields(header.strip(), lang)
+            group = pin_list(header, lang)
+            parts = [group[0], *group[1], *group[2]] if group else words(header)
+            require(parts, f"网表第 {number} 行缺少子电路名。")
+            name = parts[0]
+            cell = Circuit(lang, name, parts[1:])
+            if name in cells or (lang == "spice" and name.casefold() in folded):
+                issue("存在重复子电路定义，已保留首份定义待核")
+            else:
+                cells[name] = cell
+                folded.setdefault(name.casefold(), name)
+            # A duplicate gets a separate, discarded body, never the first one's.
+            subckt_stack.append(cell)
+        elif tag in ("ends", ".ends", "}"):
+            closing = tail[0].split(None, 1)[0] if tail else ""
+            current = subckt_stack.pop() if subckt_stack else None
+            if not current or (closing and name_key(closing, current.dialect)
+                               != name_key(current.name, current.dialect)):
+                issue("子电路结束标记与定义不匹配，已按嵌套顺序结束待核。")
+        elif ((lang == "spice" and tag.startswith("x")) or
+              (lang == "spectre" and not tag.startswith((".", "{")) and tag not in SPECTRE_CONTROLS)):
+            try:
+                call = _hierarchy_call(line, lang, issue)
+            except ValueError:
+                issue("存在参数格式异常的实例，已跳过待核。")
+                continue
+            if call:
+                (subckt_stack[-1] if subckt_stack else deck).body.append(call)
+    if subckt_stack:
+        issue("网表末尾有未闭合的子电路，层次关系待核。")
+
+    # Resolve forward references after all definitions have been indexed.
+    referenced, unresolved = set(), {}
+    for cell in (deck, *cells.values()):
+        calls = []
+        for call in cell.body:
+            check()
+            master = call.master
+            if master not in cells:
+                candidate = folded.get(master.casefold())
+                if candidate is not None and (call.dialect == "spice" or cells[candidate].dialect == "spice"):
+                    master = candidate
+            if master in cells:
+                referenced.add(master)
+                if len(cells[master].ports) != len(call.nets):
+                    issue("实例接线数与子电路端口数不一致，请核对隐式电源或继承连接。")
+            else:
+                key = name_key(master, call.dialect)
+                if (key in models or master.casefold() in SPECTRE_CONTROLS or master.lower() == "switch"
+                        or (len(key) == 1 and key.lower() in "rclmqdviegfh")):
+                    continue
+                master = unresolved.setdefault(key, master)
+            call.master = master
+            calls.append(call)
+        cell.body = calls
+    if unresolved:
+        issue("存在网表内未定义的子电路，未读取外部引用，请核对模块边界。")
+    return deck, cells, folded, referenced, list(unresolved.values())[:200]
+
+
+def _hierarchy_top(requested, deck, cells, folded, referenced, issue):
+    if requested:
+        name = requested if requested in cells else folded.get(requested.casefold())
+        if name is None and requested.casefold() == "top" and deck.body:
+            return deck
+        require(name in cells, "找不到指定的顶层子电路，请核对 top_cell。")
+        return cells[name]
+    if deck.body:
+        # An ADE testbench can wrap one DUT. Keep the deck if any other module is unresolved.
+        dut = {call.master for call in deck.body if call.master in cells}
+        if len(dut) == 1 and all(call.master in dut or _primitive(call.master) for call in deck.body):
+            return cells[next(iter(dut))]
+        return deck
+    candidates = [cell for cell in cells.values() if not _primitive(cell.name)]
+    parents = [cell for cell in candidates if cell.body]
+    roots = [cell for cell in parents if cell.name not in referenced]
+    if len(roots or parents or candidates) > 1:
+        issue("无法唯一确定顶层，已按子电路扇出选择，请核对顶层。")
+    # A closed cycle can leave no roots. Start inside the graph in that case.
+    return max(roots or parents or candidates, default=deck,
+               key=lambda cell: (len({call.master for call in cell.body}), len(cell.body)))
+
+
+def _hierarchy_walk(top, cells, issue, check):
+    """Memoize completed subgraphs independently of the two-level display."""
+    visiting, done = {top.name}, set()
+    stack = [(top.name, iter(top.body))]
+    while stack:
+        check()
+        name, calls = stack[-1]
+        call = next(calls, None)
+        if call is None:
+            stack.pop()
+            visiting.remove(name)
+            done.add(name)
+        elif call.master in visiting:
+            issue("检测到子电路层次循环引用，已自动截断待核")
+        elif call.master in cells and call.master not in done:
+            visiting.add(call.master)
+            stack.append((call.master, iter(cells[call.master].body)))
+    return done
+
+
+def _block_group(name):
+    name = name.casefold()
+    if re.search("uvlo|ovp|ocp|otp|tsd|scp|por|clamp|esd|prot", name):
+        return "protect"
+    if re.search("drv|sw|power|hs|ls|ldmos|charge|rect|fet", name):
+        return "power"
+    if re.search("ctrl|pwm|pfm|logic|clk|osc|fsm|mod|comp|loop", name):
+        return "control"
+    if re.search("bgr|bandgap|ref|bias|ldo|amp|adc|dac|trim|sense", name):
+        return "analog"
+    return "control" if "ea" in name else "analog"
+
+
+def _hierarchy_signals(top, parents, rows, blocks, expanded, check):
+    """Join nets by electrical scope, before limiting each display to 8 signals."""
+    owners, flows = {}, []
+
+    def signal(master, scope, net, lang, draw):
+        if _RAIL.fullmatch(net):
+            return
+        if draw and master in blocks and len(flows) < 96:
+            key = (scope, name_key(net, lang))
+            label, peers = owners.setdefault(key, (net, {}))
+            block = blocks[master]
+            if master not in peers:
+                # Order is deterministic, not a claim about pin directions.
+                for other in peers.values():
+                    flows.append({"from": other["id"], "to": block["id"],
+                                  "label": label, "kind": other["group"]})
+                    if len(flows) == 96:
+                        break
+                peers[master] = block
+            net = label
+        signals = rows[master]["signals"]
+        if len(signals) < 8 and net not in signals:
+            signals.append(net)
+
+    # Each wrapper's formal pins may have several actuals across its instances.
+    # Keep bindings by pin, without enumerating the Cartesian product of paths.
+    bindings = {name: {} for name in parents}
+    for call in top.body:
+        if call.master == top.name:
+            continue
+        parent = parents.get(call.master)
+        for i, net in enumerate(call.nets):
+            check()
+            signal(call.master, None, net, call.dialect, call.master not in expanded)
+            # Missing inherited pins can shift every position. Do not guess
+            # which actual a formal refers to on a mismatched interface.
+            if parent and len(call.nets) == len(parent.ports):
+                pin = name_key(parent.ports[i], parent.dialect)
+                actuals = bindings[call.master].setdefault(pin, {})
+                if not _RAIL.fullmatch(net):
+                    actuals[net, call.dialect] = None
+    for name, parent in parents.items():
+        seen = set()
+        for call in parent.body:
+            if call.master in (name, top.name):
+                continue
+            for net in call.nets:
+                check()
+                key = name_key(net, call.dialect)
+                if (call.master, key) in seen:
+                    continue
+                seen.add((call.master, key))
+                actuals = bindings[name].get(name_key(net, parent.dialect))
+                if actuals is not None:
+                    for actual, lang in actuals:
+                        if len(rows[call.master]["signals"]) == 8 and (name not in expanded or len(flows) == 96):
+                            break
+                        check()
+                        signal(call.master, None, actual, lang, name in expanded)
+                else:
+                    scope = None if net.endswith("!") else name
+                    signal(call.master, scope, net, call.dialect, name in expanded)
+    return flows
+
+
+def _hierarchy_projection(top, cells, max_blocks, issue, check):
+    rows = {}
+
+    def record(call, depth, width=1, count=1):
+        check()
+        name = call.master
+        if name not in rows:
+            rows[name] = dict(name=name, depth=depth, ports=cells[name].ports if name in cells else [],
+                              instanceCount=0, busWidth=0, signals=[])
+        rows[name]["busWidth"] += width * call.width
+        rows[name]["instanceCount"] += count * call.count
+
+    for call in top.body:
+        if call.master != top.name:
+            record(call, 1)
+    # Snapshot direct multiplicities first: a shared child can also be a parent.
+    direct = list(rows)
+    parents = {name: cells[name] for name in direct if name in cells and cells[name].body}
+    weights = {name: (rows[name]["busWidth"], rows[name]["instanceCount"]) for name in parents}
+    expanded, selected = set(), {}
+    for name in direct:
+        children = {}
+        if name in parents:
+            for call in parents[name].body:
+                if call.master not in (name, top.name):
+                    record(call, 2, *weights[name])
+                    children[call.master] = None
+        if children and (_WRAPPER.search(name) or (not top.name and len(direct) == 1)):
+            expanded.add(name)
+            selected.update(children)
+        else:
+            selected[name] = None
+    if len(selected) > max_blocks:
+        expanded.clear()
+        selected = direct[:max_blocks]
+        issue("模块数超过显示上限，已保留顶层范围，请核对完整层次。")
+    blocks = {}
+    for i, name in enumerate(selected, 1):
+        row = rows[name]
+        blocks[name] = dict(id=f"m{i}", name=name, group=_block_group(name), signals=row["signals"],
+                            summary=f"第 {row['depth']} 层，合计 {row['instanceCount']} 个实例。")
+    flows = _hierarchy_signals(top, parents, rows, blocks, expanded, check)
+    return list(rows.values()), list(blocks.values()), flows
+
+
+def extract_netlist_hierarchy(raw_text, *, dialect="auto", top_cell="", filename="", max_blocks=24):
+    """Index an in-memory pre-layout deck and preview up to two levels of modules.
+
+    A cell's busWidth sums array elements. instanceCount also includes literal
+    multipliers. No files are opened and no parameter expressions are executed.
+    """
+    deadline = time.monotonic() + 10.0
+    statement_count = 0
+    warnings = []
+
+    def check(increment=0):
+        nonlocal statement_count
+        statement_count += increment
+        if statement_count > 250_000:
+            raise ValueError("网表超过 250000 条逻辑语句，请缩小导出范围。")
+        if time.monotonic() >= deadline:
+            raise ValueError("网表解析超过 10 秒，请缩小导出范围。")
+
+    def issue(message):
+        if len(warnings) < 24 and message not in warnings:
+            warnings.append(message)
+
+    filename = str(filename).lower()
+    if filename.endswith((".spf", ".dspf", ".pex", ".spef")):
+        raise ValueError("不支持直接解析寄生提取后仿大网表（.spf/.dspf/.pex），请导出前仿顶层 CDL 或 Spectre 网表。")
+    require(isinstance(raw_text, (str, bytes)), "网表内容须为文本或字节。")
+    limit = 16 * 1024 * 1024
+    require(len(raw_text) <= limit and (isinstance(raw_text, bytes) or len(raw_text.encode("utf-8")) <= limit),
+            "网表超过 16 MiB，请导出较小的前仿网表。")
+    require(type(max_blocks) is int and max_blocks >= 0, "max_blocks 须为非负整数。")
+    text = raw_text.decode("utf-8-sig", errors="replace") if isinstance(raw_text, bytes) else raw_text.lstrip("\ufeff")
+    dialect = _hierarchy_dialect(text, dialect, filename)
+    check()
+    deck, cells, folded, referenced, unresolved = _hierarchy_index(text, dialect, issue, check)
+    top = _hierarchy_top(top_cell.strip(), deck, cells, folded, referenced, issue)
+    done = _hierarchy_walk(top, cells, issue, check)
+    unused = [name for name in cells if name not in done and not _primitive(name)][:200]
+    rows, blocks, flows = _hierarchy_projection(top, cells, max_blocks, issue, check)
+    if not cells and not rows:
+        issue("网表未识别到子电路或模块实例，层次待核。")
+    check()
+    return dict(ok=True, dialect=dialect, topCell=top.name or "TOP", subcktCount=len(cells),
+                reachableCells=rows, projectedBlocks=blocks, projectedFlows=flows,
+                unreferencedCells=unused, unresolvedMasters=unresolved,
+                needsVerify=bool(warnings), warnings=warnings[:24])
 
 
 def encode(obj):

@@ -185,6 +185,36 @@ body {
   flex-shrink: 0;
 }
 .goal-wrap { position: relative; flex: none; }
+[data-edition=pmic] .core-bar .pmic-profile-chip {
+  min-width: 0;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  color: var(--mint);
+  background: var(--mint-bg);
+  border-color: var(--mint-line);
+  padding: 4px 7px;
+}
+[data-edition=pmic] .core-bar .pmic-profile-chip.has-update {
+  color: var(--amber);
+  background: var(--amber-bg);
+  border-color: var(--amber-line);
+}
+[data-edition=pmic] .pmic-profile-chip.has-update::before {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  margin-right: 4px;
+}
+@media (max-width: 420px) {
+  [data-edition=pmic] .core-bar .pmic-profile-chip { max-width: 88px; }
+}
 #goalChip {
   font-size: 12px;
   color: var(--cyan);
@@ -1330,6 +1360,41 @@ pre.word {
 .spec-index-body .tail { gap: 6px; margin-top: 9px; }
 .spec-index-body .tail .chip { padding: 2px 6px; }
 [data-edition=pmic] #memDeckPanel .filters { margin: 0; }
+[data-edition=pmic] #memPdkFilters button { max-width: 100%; overflow-wrap: anywhere; }
+[data-edition=pmic] #openPdkRegistryBtn[aria-expanded=true] { color: var(--mint); border-color: currentColor; }
+[data-edition=pmic] .pmic-project-pdk summary { cursor: pointer; font-size: 13px; color: var(--soft); }
+[data-edition=pmic] .pmic-project-pdk select { margin-top: 6px; }
+[data-edition=pmic] .pmic-profile {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+[data-edition=pmic] .pmic-profile section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  justify-items: start;
+  gap: 8px;
+  padding: 13px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+[data-edition=pmic] .pmic-profile :is(.row, select, .pmic-profile-refs) { width: 100%; min-width: 0; flex-wrap: wrap; }
+[data-edition=pmic] .pmic-profile-refs, [data-edition=pmic] .pmic-cadence-diff {
+  max-height: 12rem;
+  overflow: auto;
+}
+[data-edition=pmic] #profileCadenceStatus { width: 100%; }
+[data-edition=pmic] #profileCadenceStatus .buttonbar { margin-top: 6px; }
+[data-edition=pmic] #profilePlan { font-size: 13px; overflow-wrap: anywhere; }
+[data-edition=pmic] .pmic-profile-plan { display: flex; gap: 6px 14px; align-items: start; flex-wrap: wrap; }
+[data-edition=pmic] .pmic-profile-plan summary { cursor: pointer; font-weight: 600; color: var(--cyan); }
+@media (max-width: 760px) {
+  [data-edition=pmic] .pmic-profile { grid-template-columns: minmax(0, 1fr); }
+}
 [data-edition=pmic] #memDeckPanel #filters { flex: 1; }
 [data-edition=pmic] #memDeckPanel #tiles { width: 100%; grid-template-columns: minmax(0, 1fr); }
 [data-edition=pmic] .spec-index-top {
@@ -4197,4 +4262,54 @@ body.aw-core[data-edition="pmic"] .arch-diagram-note span::before {
   width: 22px;
   margin: 0 6px 3px 0;
   border-top: 2px dashed currentColor;
+}
+
+body.aw-core[data-edition="pmic"] .pmic-registry-panel {
+  margin-block: 14px 20px;
+  overflow-wrap: anywhere;
+}
+body.aw-core[data-edition="pmic"] .pmic-registry-columns,
+body.aw-core[data-edition="pmic"] .pmic-registry-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 14px;
+  align-items: start;
+}
+body.aw-core[data-edition="pmic"] .pmic-registry-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+body.aw-core[data-edition="pmic"] .pmic-registry-fields.is-rule {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+body.aw-core[data-edition="pmic"] .pmic-registry-entry {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--subtle);
+  overflow-wrap: anywhere;
+}
+body.aw-core[data-edition="pmic"] .pmic-registry-entry > button {
+  justify-self: end;
+}
+body.aw-core[data-edition="pmic"] .pmic-registry-entry summary {
+  color: var(--cyan);
+  cursor: pointer;
+}
+body.aw-core[data-edition="pmic"] .pmic-registry-entry[open] summary {
+  margin-bottom: 10px;
+}
+body.aw-core[data-edition="pmic"] .pmic-registry-entry ul {
+  max-height: 220px;
+  overflow: auto;
+  padding-inline-start: 18px;
+}
+body.aw-core[data-edition="pmic"] :is(.pmic-registry-editor, .pmic-registry-panel) :is(.stack, .form-group, input, textarea, select, details) {
+  min-width: 0;
+}
+@media (max-width: 620px) {
+  body.aw-core[data-edition="pmic"] .pmic-registry-fields,
+  body.aw-core[data-edition="pmic"] .pmic-registry-fields.is-rule {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

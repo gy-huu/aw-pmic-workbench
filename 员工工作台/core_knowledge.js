@@ -2547,10 +2547,21 @@
       const env = environment || state().cadenceEnv, data = draft || binding || {};
       const openExternalLibrary = ctx.openExternalLibrary || window.__awOpenExternalLibrary;
       const bind = !!pid && !projectReadOnly() && existingProject;
+      const modes = [
+        ['partial', '局部单点切入', '单模块极速专项'],
+        ['takeover', '全盘接手整库', '顶层模块 + 导出网表反向建架构'],
+        ['reference', '登记并挂载为参考设计库', '跨代 / 跨工艺架构演进'],
+      ];
+      const profiles = (state().pdkRegistry?.pdkProfiles || []).filter((p) => !p.archived);
+      const pdkOptions = profiles.map((p) => `<option value="${h(p.id)}">${h(p.code)} · ${h(p.name)}</option>`).join('');
       const target = pid ? `<div class="pa-row pa-targets">
         <label><input type="radio" name="target" value="current" ${bind ? 'checked' : ''} ${projectReadOnly() ? 'disabled' : ''}><span>切入当前项目（绑定/切换模块）</span></label>
         <label><input type="radio" name="target" value="new" ${bind ? '' : 'checked'}><span>新建局部切入项目</span></label></div>` : '';
       const body = `<div class="pa-dialog">
+        <div class="pa-presets pmic-cutin-kinds" role="radiogroup" aria-label="切入方式">
+          ${modes.map(([kind, label, hint]) => `<label><input type="radio" name="cutInKind" value="${kind}" ${(draft?.cutInKind || 'partial') === kind ? 'checked' : ''}>
+            <span><strong>${label}</strong><small>${hint}</small></span></label>`).join('')}
+        </div>
         <section class="pa-step"><strong>1　Cadence 环境</strong>
           <div class="pa-row"><span id="paEnvironment">${h(environmentStatus(env))}</span>
             <button type="button" class="secondary" data-do="openCadenceEnv">${icon('settings')} 配置/测试服务器</button></div>${target}</section>
@@ -2567,24 +2578,59 @@
             <dl><div><dt>Library</dt><dd></dd></div><div><dt>Cell</dt><dd></dd></div><div><dt>Views</dt><dd></dd></div></dl>
           </div>
           <div class="pa-row" id="paManualFields">${field('lib', '设计库名（lib）', data.lib, '支持手动填写', 255)}
-            ${field('cell', '单元名（cell）', data.cell, '支持手动填写', 255)}</div></section>
-        <section class="pa-step"><strong>3　一键局部专项预设</strong>
+            ${field('cell', '单元名（cell）', data.cell, '支持手动填写', 255)}</div>
+          <details class="pmic-cutin-inventory" id="paInventory" hidden>
+            <summary></summary>
+            <label class="pa-check-inline"><input type="checkbox" name="hideTestbenches" ${draft?.hideTestbenches === false ? '' : 'checked'}>隐藏 tb_* 测试台单元</label>
+            <ul></ul>
+          </details>
+        </section>
+        <section class="pa-step" data-mode="partial"><strong>3　一键局部专项预设</strong>
           <div class="pa-presets">${presets.map(([k, title, hint]) => `<label>
             <input type="radio" name="preset" value="${k}" ${(data.preset || 'circuit') === k ? 'checked' : ''}>
             <span><strong>${title}</strong><small>${hint}</small></span></label>`).join('')}</div>
           <label class="pa-check-inline"><input type="checkbox" name="initSignalFlow"><span>同步按库单元与模块信息生成初始「信号流框图」（可在主控台/项目架构直接查看）</span></label>
-          <div class="pa-row"><label>本次优化关注点 / 工况备注
-            <textarea name="note" rows="2" maxlength="2000" placeholder="例如 5V→1.2V/3A，优化高侧驱动死区与 SW 负压振铃">${h(draft?.note ?? (initialNote || data.note || ''))}</textarea></label>
-            ${field('name', '项目名称', data.name, '留空则按 库名_单元名_专项 自动命名', 80)}</div>
         </section>
+        <section class="pa-step" data-mode="whole" hidden>
+          <strong id="paWholeTitle"></strong>
+          <div class="pa-row">
+            <label>顶层模块（topCell）<input name="topCell" maxlength="255" autocomplete="off" list="paTopChoices" value="${h(draft?.topCell ?? (bind ? state().projectProfile?.topCell : ''))}" placeholder="输入或从扫描结果选择"></label>
+            <datalist id="paTopChoices"></datalist>
+            <label>目标工艺库（可选）<select name="targetPdkId"><option value="">沿用项目设置</option>${pdkOptions}</select></label>
+          </div>
+          <div class="pa-step" data-mode="takeover">
+            <div class="pa-row">
+              <label>导出网表（可选）<input name="netlistPath" maxlength="512" list="paNetlistChoices" autocomplete="off" value="${h(draft?.netlistPath)}" placeholder="选择扫描结果或填写网表路径"></label>
+              <datalist id="paNetlistChoices"></datalist>
+              <label>或选本机网表（≤ 8 MiB）<input type="file" name="netlistFile" accept=".scs,.sp,.spi,.spice,.cir,.cdl,.net,.txt"></label>
+            </div>
+            <div class="pa-row" id="paUpload" hidden><span></span><button type="button" class="ghost mini">移除网表</button></div>
+            <div class="pa-row"><button type="button" id="paParseNetlist" class="secondary mini">预览网表层次</button>
+              <span>8–16 MiB 请填写本机、Samba 或 SSH 网表路径。未提供网表时，按库内单元生成待核框图。</span></div>
+            <div class="pa-check pmic-cutin-hierarchy" id="paHierarchy" role="status" hidden></div>
+          </div>
+          <div class="pa-step" data-mode="reference" hidden>
+            <div class="pa-row">${field('referenceName', '参考设计库名称', draft?.referenceName, '留空则使用扫描的设计库名', 80)}
+              <label>参考库来源工艺<select name="referencePdkId"><option value="">未标工艺</option>${pdkOptions}</select></label>
+            </div>
+            <label class="pa-check-inline"><input type="checkbox" name="planArchitecture" ${draft?.planArchitecture ? 'checked' : ''}>挂载后前往 L1 跨代架构规划</label>
+            <small>每个项目最多挂载 4 个参考库。跨工艺设计只供参考，复用前请核对目标工艺。</small>
+          </div>
+        </section>
+        <div class="pa-row"><label>本次优化关注点 / 工况备注
+          <textarea name="note" rows="2" maxlength="2000" placeholder="例如 5V→1.2V/3A，优化高侧驱动死区与 SW 负压振铃">${h(draft?.note ?? (initialNote || data.note || ''))}</textarea></label>
+          ${field('name', '项目名称', data.name, '留空则按 库名_单元名_专项 自动命名', 80)}</div>
         ${openExternalLibrary ? '<div class="pa-row"><button type="button" class="secondary mini" id="paImportLibrary">📁 顺带导入外部知识库 / Skill 文件夹</button></div>' : ''}
         <small>切入后可从顶栏邀请同事。已加入团队的项目可从芯助的「团队」入口查看协同待办。</small>
       </div>`;
-      const form = modal('已有项目局部切入', body, '前往专项派工', submit, true);
+      const form = modal('⚡ 已有项目切入与接手', body, '前往专项派工', submit, true);
       if (unsaved || environment || initialNote) form.dataset.unsaved = '1';
       const fields = form.elements, choices = $('paLibraryChoices'), status = $('paScanStatus'), scan = $('scanCadenceProject');
       const importer = $('paImportLibrary');
       fields.initSignalFlow.checked = !!draft?.initSignalFlow;
+      fields.targetPdkId.value = draft?.targetPdkId || '';
+      fields.referencePdkId.value = draft?.referencePdkId || '';
+      const inventory = $('paInventory'), parse = $('paParseNetlist'), hierarchy = $('paHierarchy'), upload = $('paUpload');
       const confirm = $('confirmAction'), onlyBind = document.createElement('button');
       const summary = $('paScanTarget'), manual = $('paManualFields'), edit = summary.querySelector('button');
       onlyBind.className = 'secondary';
@@ -2592,23 +2638,52 @@
       confirm.before(onlyBind);
       const requestId = uid();
       let cdsLibPath = data.cdsLibPath || '', libraries = draft?.libraries || [], scanEpoch = 0, scanning = false;
+      let fullInventory = !!draft?.fullInventory, netlists = draft?.netlists || [], localNetlist = draft?.localNetlist;
+      let partialInventory = !!draft?.partialInventory;
+      let baseline = draft?.baseline;
       let scanEnvGen = draft?.envGeneration ?? null;
-      const envKey = (e) => JSON.stringify([e?.mode, e?.sshHost, e?.localRoot, e?.remoteToolsDir, e?.envGeneration]);
+      const envKey = (e) => JSON.stringify([e?.mode, e?.sshHost, e?.localRoot, e?.remoteToolsDir, e?.envGeneration, e?.environmentIdentity]);
       let environmentKey = draft?.environmentKey || envKey(env);
       const isBinding = () => fields.target?.value === 'current';
+      const stillOpen = () => !locked && $('panel').open && ctx.boundToProject(form);
+      const mode = () => fields.cutInKind.value;
+      const library = () => libraries.find((l) => l.name === fields.lib.value.trim());
+      const testbench = (c) => c.isTestbench || /^tb_/i.test(c.name);
+      function updateMode() {
+        const partial = mode() === 'partial', ref = mode() === 'reference';
+        for (const el of form.querySelectorAll('[data-mode]'))
+          el.hidden = el.dataset.mode === 'whole' ? partial : el.dataset.mode !== mode();
+        if (pid) {
+          form.querySelector('[name=target][value=current] + span').textContent = partial ? '切入当前项目（绑定/切换模块）'
+            : ref ? '挂载到当前项目' : '在当前项目接手';
+          form.querySelector('[name=target][value=new] + span').textContent = partial ? '新建局部切入项目' : '新建项目';
+        }
+        fields.cell.closest('label').hidden = fields.cellSelect.closest('label').hidden = !partial;
+        for (const el of summary.querySelectorAll('dl > div:not(:first-child)')) el.hidden = !partial;
+        $('paWholeTitle').textContent = ref ? '3　登记参考库并挂载' : '3　接手顶层与架构';
+        fields.name.placeholder = partial ? '留空则按 库名_单元名_专项 自动命名' : '留空则自动命名';
+        scan.textContent = partial ? '读取库与单元（只读）' : '读取整库清单（只读）';
+        showManual(!manual.hidden);
+        renderInventory();
+        updateActions();
+      }
       function updateActions() {
         const [key, label] = presets.find(([id]) => id === fields.preset.value);
         fields.name.closest('label').hidden = isBinding();
-        onlyBind.hidden = key === 'shell_only';
+        fields.targetPdkId.options[0].textContent = isBinding() ? '沿用项目设置' : '暂不绑定';
+        onlyBind.hidden = mode() !== 'partial' || key === 'shell_only';
         onlyBind.type = onlyBind.hidden ? 'button' : 'submit';
         onlyBind.disabled = scanning || onlyBind.hidden;
-        confirm.disabled = scan.disabled = scanning;
+        confirm.disabled = scan.disabled = parse.disabled = scanning;
+        for (const radio of fields.cutInKind) radio.disabled = scanning;
         if (importer) importer.disabled = scanning;
         onlyBind.textContent = isBinding() ? '仅更新绑定' : '仅创建并进入项目';
         confirm.textContent = onlyBind.hidden ? onlyBind.textContent : `${isBinding() ? '绑定' : '创建'}并前往${label}派工`;
+        if (mode() === 'takeover') confirm.textContent = isBinding() ? '接手整库' : '创建并接手整库';
+        if (mode() === 'reference') confirm.textContent = fields.planArchitecture.checked ? '挂载并前往 L1 规划' : '登记并挂载参考库';
       }
-      for (const radio of form.querySelectorAll('[name="target"], [name="preset"]')) radio.onchange = updateActions;
-      updateActions();
+      for (const radio of fields.cutInKind) radio.onchange = updateMode;
+      for (const radio of form.querySelectorAll('[name="target"], [name="preset"], [name="planArchitecture"]')) radio.onchange = updateActions;
       form.addEventListener('submit', (event) => {
         if (!scanning) return;
         event.preventDefault();
@@ -2622,6 +2697,10 @@
       form.cutIn = () => ({
         existingProject: isBinding(), initialNote, unsaved: !!form.dataset.unsaved,
         draft: { ...values(), name: fields.name.value, note: fields.note.value, environmentKey,
+          cutInKind: mode(), targetPdkId: fields.targetPdkId.value, topCell: fields.topCell.value,
+          netlistPath: fields.netlistPath.value, localNetlist, fullInventory, partialInventory, baseline, netlists,
+          hideTestbenches: fields.hideTestbenches.checked,
+          referenceName: fields.referenceName.value, referencePdkId: fields.referencePdkId.value, planArchitecture: fields.planArchitecture.checked,
           initSignalFlow: fields.initSignalFlow.checked, libraries: scanning ? [] : libraries,
           libOrigin: fields.lib.dataset.scanOrigin, cellOrigin: fields.cell.dataset.scanOrigin },
       });
@@ -2641,10 +2720,24 @@
       function showManual(show) {
         manual.hidden = !show;
         edit.setAttribute('aria-expanded', String(show));
-        edit.textContent = show ? '收起手动修改' : '手动修改单元';
+        edit.textContent = show ? '收起手动修改' : mode() === 'partial' ? '手动修改单元' : '手动修改库名';
       }
       edit.onclick = () => showManual(manual.hidden);
+      function renderInventory() {
+        const cells = library()?.cells || [];
+        inventory.hidden = mode() === 'partial' || !cells.length;
+        if (inventory.hidden) return $('paTopChoices').replaceChildren();
+        const visible = fields.hideTestbenches.checked ? cells.filter((c) => !testbench(c)) : cells;
+        const label = !fullInventory ? '局部结果 · 请重读整库' : partialInventory ? '清单可能不完整' : '整库清单';
+        inventory.querySelector('summary').textContent = `${label} · ${cells.length} 个单元（显示 ${visible.length} 个）`;
+        $('paTopChoices').replaceChildren(...visible.map((c) => new Option(c.name, c.name)));
+        inventory.querySelector('ul').innerHTML = visible.map((c) =>
+          `<li><b>${h(c.name)}${testbench(c) ? ' · 测试台' : ''}</b><span>${h(c.views?.join(' · ') || '未列出视图')}</span></li>`).join('');
+      }
+      fields.hideTestbenches.onchange = renderInventory;
       function renderTarget() {
+        hierarchy.hidden = true;
+        renderInventory();
         if (summary.hidden) return;
         const lib = fields.lib.value.trim(), cell = fields.cell.value.trim();
         const match = libraries.find((l) => l.name === lib)?.cells?.find((c) => c.name === cell);
@@ -2676,10 +2769,11 @@
           new Option(c.name + (c.views?.length ? ` · ${c.views.join(', ')}` : ''), c.name)));
       }
       function showLibraries(message, restoring = false) {
-        status.dataset.tone = 'good';
+        status.dataset.tone = partialInventory ? 'warn' : 'good';
         status.textContent = message || `已读取 ${libraries.length} 个设计库`;
         status.hidden = choices.hidden = summary.hidden = false;
         fields.libSelect.replaceChildren(...libraries.map((lib) => new Option(lib.name, lib.name)));
+        $('paNetlistChoices').replaceChildren(...netlists.filter((path) => !/\.(vcsv|psf)$/i.test(path)).map((path) => new Option(path, path)));
         const reconcile = (field, select) => {
           const prior = field.value.trim();
           if (field.dataset.scanOrigin === 'manual') select.value = prior;
@@ -2694,13 +2788,12 @@
         renderTarget();
         showManual(restoring || !fields.libSelect.value || !fields.cellSelect.value);
       }
-      function scannedModules(lib) {
-        const library = libraries[fields.libSelect.selectedIndex];
-        if (!library || library.name !== lib) return [];
+      function scannedModules(lib, whole = false, cells = library()?.cells || []) {
         // Project only bare Cadence identifiers, never scan metadata or path components.
         const clean = (name) => typeof name === 'string' && /^[\p{L}\p{N}_$][\p{L}\p{N}_$.+-]{0,254}$/u.test(name);
-        return (library.cells || []).filter((cell) => clean(cell.name)).slice(0, 24)
-          .map(({ name, views }) => ({ name, views: Array.isArray(views) ? views.filter(clean) : [] }));
+        return cells.filter((cell) => (!cell.lib || cell.lib === lib) && clean(cell.name)).slice(0, whole ? 1000 : 24)
+          .map((c) => ({ name: c.name, views: Array.isArray(c.views) ? c.views.filter(clean) : [],
+            ...(whole ? { isTestbench: !!testbench(c) } : {}) }));
       }
       fields.libSelect.onchange = () => {
         scanned(fields.lib, fields.libSelect.value);
@@ -2716,6 +2809,14 @@
         choices.hidden = status.hidden = summary.hidden = true;
         showManual(true);
         libraries = [];
+        fullInventory = false;
+        partialInventory = false;
+        baseline = null;
+        if (netlists.includes(fields.netlistPath.value)) fields.netlistPath.value = '';
+        netlists = [];
+        $('paNetlistChoices').replaceChildren();
+        renderInventory();
+        hierarchy.hidden = true;
         fields.libSelect.replaceChildren();
         fields.cellSelect.replaceChildren();
         cdsLibPath = '';
@@ -2741,6 +2842,71 @@
         setText($('paEnvironment'), environmentStatus(next));
         clearScan();
       };
+      function chooseNetlist(file) {
+        localNetlist = file;
+        upload.hidden = !file;
+        upload.querySelector('span').textContent = file?.name || '';
+        if (file) fields.netlistPath.value = '';
+        else fields.netlistFile.value = '';
+        hierarchy.hidden = true;
+      }
+      fields.netlistFile.onchange = () => chooseNetlist(fields.netlistFile.files[0]);
+      upload.querySelector('button').onclick = () => chooseNetlist(null);
+      fields.netlistPath.oninput = () => chooseNetlist(null);
+      fields.topCell.oninput = () => { hierarchy.hidden = true; };
+      chooseNetlist(localNetlist);
+      async function netlistArgs() {
+        if (!localNetlist) {
+          const netlistPath = fields.netlistPath.value.trim();
+          return netlistPath ? { netlistPath } : {};
+        }
+        const file = localNetlist;
+        if (file.size > 8 * 1024 * 1024) throw Error('上传上限为 8 MiB。若网表不超过 16 MiB，请改填本机、Samba 或 SSH 网表路径。');
+        const netlistContent = await file.text();
+        if (!netlistContent.trim() || netlistContent.includes('\0')) throw Error('请选择非空的文本格式网表。');
+        return { netlistContent, netlistFilename: file.name };
+      }
+      function cutInRequest(payload) {
+        // Escaped control characters can expand an otherwise valid upload beyond the HTTP limit.
+        if (payload.netlistContent && new Blob([JSON.stringify(payload)]).size > 12 * 1024 * 1024)
+          throw Error('该网表编码后超过传输上限，请改填本机、Samba 或 SSH 网表路径。');
+        return api(payload);
+      }
+      parse.onclick = async () => {
+        if (scanning) return;
+        if (!localNetlist && !fields.netlistPath.value.trim()) return tell('请填写网表路径或选择本机网表。');
+        const epoch = ++scanEpoch, file = localNetlist;
+        const args = { workspacePath: fields.workspacePath.value.trim(), lib: fields.lib.value.trim(), topCell: fields.topCell.value.trim() };
+        const path = fields.netlistPath.value;
+        const current = () => stillOpen() && epoch === scanEpoch && file === localNetlist &&
+          fields.netlistPath.value === path && fields.topCell.value.trim() === args.topCell && fields.lib.value.trim() === args.lib;
+        scanning = true;
+        updateActions();
+        hierarchy.hidden = false;
+        hierarchy.dataset.tone = '';
+        hierarchy.textContent = '正在只读解析网表…';
+        try {
+          const source = await netlistArgs();
+          if (!current()) return;
+          const res = await cutInRequest({ action: 'scanCadenceProject', ...args, ...source });
+          if (!current()) return;
+          const result = res.hierarchy;
+          if (!result?.ok) throw Error('未取得网表层次，请检查网表格式与顶层模块。');
+          if (!args.topCell && result.topCell && result.topCell !== 'TOP') fields.topCell.value = result.topCell;
+          const blocks = result.projectedBlocks || [];
+          hierarchy.dataset.tone = result.needsVerify ? 'warn' : 'good';
+          hierarchy.textContent = [`顶层 ${result.topCell} · ${blocks.length} 个模块 · ${result.projectedFlows?.length || 0} 条连线`,
+            blocks.map((b) => b.name).join('、'), ...(result.warnings || [])].filter(Boolean).join('\n');
+        } catch (e) {
+          if (!current()) return;
+          hierarchy.dataset.tone = 'warn';
+          hierarchy.textContent = e.message;
+        } finally {
+          scanning = false;
+          if (stillOpen()) updateActions();
+        }
+      };
+      updateMode();
       if (environment || environmentKey !== envKey(env)) {
         environmentKey = envKey(env);
         clearScan();
@@ -2750,17 +2916,39 @@
         if (scanning) return;
         const workspacePath = fields.workspacePath.value.trim();
         if (!workspacePath) return tell('请填写项目库路径，也可以直接手填库名和单元名。');
-        const epoch = ++scanEpoch, current = () => !locked && epoch === scanEpoch && ctx.boundToProject(form);
+        const epoch = ++scanEpoch, current = () => stillOpen() && epoch === scanEpoch;
+        const whole = mode() !== 'partial';
         scanning = choices.hidden = summary.hidden = true;
+        hierarchy.hidden = inventory.hidden = true;
         showManual(true);
         updateActions();
         status.hidden = false;
         status.dataset.tone = '';
         status.textContent = '正在只读扫描工程库…';
         try {
-          const res = await api({ action: 'scanCadenceProject', workspacePath });
+          const res = whole ? await ctx.registryScan(workspacePath, '', current)
+            : await api({ action: 'scanCadenceProject', workspacePath });
           if (!current()) return;
           libraries = res.libraries || [];
+          netlists = res.netlists || [];
+          fullInventory = whole;
+          partialInventory = whole && res.partial;
+          baseline = whole && !res.partial && res.libraryFingerprint ?
+            { libraryFingerprint: res.libraryFingerprint, cellDigests: res.cellDigests } : null;
+          if (whole && res.cells?.length) {
+            const grouped = new Map();
+            for (const cell of res.cells) {
+              const lib = cell.lib || (libraries.length === 1 && libraries[0].name);
+              if (!lib) continue;
+              if (!grouped.has(lib)) grouped.set(lib, []);
+              grouped.get(lib).push(cell);
+            }
+            for (const [name, cells] of grouped) {
+              const lib = libraries.find((item) => item.name === name);
+              if (lib) lib.cells = cells;
+              else libraries.push({ name, cells });
+            }
+          }
           form.dataset.unsaved = '1';
           if (!libraries.length) return scanWarning(res.summary || '未找到设计库，可手动填写。', res);
           cdsLibPath = res.cdsLibPath || '';
@@ -2770,13 +2958,58 @@
           if (current()) scanWarning(e.message);
         } finally {
           scanning = false;
-          if (!locked && ctx.boundToProject(form)) updateActions();
+          if (stillOpen()) updateActions();
         }
       };
       async function submit(fd, active, submitter) {
         const existing = isBinding(), args = values();
+        const kind = mode(), ref = kind === 'reference', planArchitecture = ref && fields.planArchitecture.checked;
         if (existing) writable();
         if (args.note.length > 2000) throw Error('请将本次工况备注精简至 2000 字以内。');
+        if (kind !== 'partial') {
+          if (!args.lib) throw Error('请选择设计库。');
+          const topCell = fields.topCell.value.trim();
+          if (!ref && !topCell) throw Error('请选择或填写接手的顶层模块。');
+          Object.assign(args, { cutInKind: kind, preset: 'shell_only', topCell, cell: topCell, requestId });
+          if (fields.targetPdkId.value) args.targetPdkId = fields.targetPdkId.value;
+          // The workspace scan shares a 1000-cell cap across libraries. Watch needs one library's baseline.
+          if (!baseline || libraries.length > 1 || !library()?.cells?.length) {
+            const epoch = scanEpoch;
+            const snapshot = await ctx.registryScan(args.workspacePath, args.lib, () => stillOpen() && epoch === scanEpoch);
+            if (!stillOpen()) return;
+            if (!snapshot || epoch !== scanEpoch || (scanEnvGen != null && snapshot.envGeneration !== scanEnvGen))
+              throw Error('工程库已变化，请重新核对接手范围。');
+            const cells = snapshot.cells || [];
+            args.scannedModules = scannedModules(args.lib, true, cells);
+            if (snapshot.envGeneration != null) args.envGeneration = snapshot.envGeneration;
+            if (snapshot.cdsLibPath) args.cdsLibPath = snapshot.cdsLibPath;
+            if (!snapshot.partial) {
+              if (baseline && library()?.cells?.length && cells.length &&
+                  (cells.length !== library().cells.length ||
+                   Object.entries(snapshot.cellDigests || {}).some(([k, v]) => baseline.cellDigests?.[k] !== v)))
+                throw Error('清单已变化或不完整，请重新读取整库后核对。');
+              Object.assign(args, { libraryFingerprint: snapshot.libraryFingerprint, cellDigests: snapshot.cellDigests });
+            }
+          } else {
+            args.scannedModules = scannedModules(args.lib, true);
+            Object.assign(args, baseline);
+          }
+          if (ref) {
+            if (!args.scannedModules.length) throw Error('未找到该设计库的单元，请核对库名后重新读取。');
+            if (existing && state().projectProfile?.references?.length >= 4)
+              throw Error('已挂载 4 个参考设计库，请先在项目档案中取消一个关联。');
+            args.registerAsReference = true;
+            args.referenceName = fields.referenceName.value.trim() || args.lib;
+            args.referencePdkCode = profiles.find((p) => p.id === fields.referencePdkId.value)?.code || '';
+          } else {
+            const epoch = scanEpoch;
+            Object.assign(args, await netlistArgs());
+            if (!stillOpen()) return;
+            if (epoch !== scanEpoch) throw Error('工程库已变化，请重新核对接手范围。');
+            if (!args.netlistContent && !args.netlistPath && !args.scannedModules.some((c) => !c.isTestbench))
+              throw Error('请先读取整库清单，或提供导出网表以建立架构。');
+          }
+        }
         if (!existing) {
           // This form is being saved. Ask only about other drafts a project switch would discard.
           const unsaved = form.dataset.unsaved;
@@ -2784,12 +3017,12 @@
           try { if (!ctx.canSwitch()) return; }
           finally { if (unsaved) form.dataset.unsaved = unsaved; }
         }
-        if (fields.initSignalFlow.checked) {
+        if (kind === 'partial' && fields.initSignalFlow.checked) {
           args.initSignalFlow = true;
           args.scannedModules = scannedModules(args.lib);
         }
         if (!pid && state().assistantHistory?.length > 0) args.inheritGlobalChat = true;
-        const result = await api(existing ? { action: 'bindProjectCadence', projectId: pid, ...args }
+        const result = await cutInRequest(existing ? { action: 'bindProjectCadence', projectId: pid, ...args }
           : { action: 'quickCutInProject', name: fields.name.value.trim(), requestId, ...args });
         if (locked || !ctx.boundToProject(form)) return;
         const targetId = existing ? pid : result.projectId;
@@ -2801,7 +3034,11 @@
         close();
         await ctx.refresh(targetId, true);
         if (locked || project() !== targetId) return;
-        if (submitter !== onlyBind && args.preset !== 'shell_only' && result.presetSpec)
+        if (planArchitecture)
+          ctx.startFlow({ ...(result.presetSpec || {}), deliveryTarget: 'architecture', taskTier: 'system' });
+        else if (ref) toast('参考设计库已登记并挂载到项目');
+        else if (kind === 'takeover') toast(result.architectureRev ? `已接手整库，请核对架构 V${result.architectureRev}` : '已接手整库，请核对项目档案');
+        else if (submitter !== onlyBind && args.preset !== 'shell_only' && result.presetSpec)
           ctx.startFlow(result.presetSpec);
         else toast(existing ? '已更新当前项目的工程库绑定' : '已进入局部切入项目');
         if (args.inheritGlobalChat) {

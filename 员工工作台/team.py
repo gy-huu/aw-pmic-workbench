@@ -158,6 +158,14 @@ kind 仅取 lesson|decision|counterexample|rule|evidence|note。按以下字段�
 
 _CALC_EXPRESSION = "expression 支持十进制数字、基础算术、常量 pi 和初等函数 sqrt/ln/log10/exp/atan/sin/cos。"
 
+_PMIC_PROCESS_TABLES = """
+按上下文中实际提供的资料追加以下 GFM 表格，注明依据与版次，缺失数据标为待核。
+有 PDK:* 工艺约束或器件选型表时，增列「## 工艺与核心器件选型边界」，精简列出
+电压域 | 选用器件类型 | 额定耐压与降额使用边界 | 版图与安全工作区（SOA）要点。
+有「参考设计清单」时，增列「## 参考设计模块复用与改造矩阵」，逐模块填写
+模块 | 参考库来源 | 处置策略（直接复用 / 跨工艺器件映射重算 / 拓扑重构 / 全新设计） | 关键改动与风险验证点。
+跨代或跨工艺移植须说明映射、重算和验证依据，严禁直接套用原工艺器件尺寸与耐压。"""
+
 _TIER_DIRECTIVES = {
     "system": {
         "frame": (
@@ -469,6 +477,14 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
                 prompt += "\n请在 report 中撰写完整《独立论证与专项分析结论》（建议 800～2400 字），汇总可靠结论、复算核对与待验证边界。"
         elif t["phase"] == "work":
             prompt += "\n本岗位输出控制在 1000 字内，完整保留条件、反例和需复验项。"
+        # CoreService enables slim_prior only for the PMIC workbench. Core 1.3
+        # also accepts architecture tasks and must keep its original prompts.
+        architecture = t.get("coreTarget") == "architecture"
+        if slim_prior and mode != "ask" and (tier == "system" or (not tier and architecture)):
+            if stage == "frame" or (stage == "work" and t["worker"] == "architect"):
+                prompt += _PMIC_PROCESS_TABLES
+            elif architecture and stage in ("summary", "manual") and t["worker"] == "knowledge":
+                prompt += _PMIC_PROCESS_TABLES + "\n上述附表置于六章正文之后、末尾 aw-topology 代码块之前。"
         if t["phase"] == "work" and peers:
             fields["同轮并行分工岗位"] = [_peer_label(p) for p in peers]
             if not directive and mode != "ask" and t.get("coreTarget") != "analysis":

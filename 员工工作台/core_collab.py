@@ -10,6 +10,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
+from functools import partial
 from graphlib import TopologicalSorter
 import hashlib
 import hmac
@@ -23,6 +24,7 @@ import threading
 import time
 import uuid
 
+import core_context
 import core_demand
 import core_export
 import core_intake
@@ -2118,6 +2120,21 @@ class Collaboration:
                 "请先共享所引用的上游依据卡。",
             )
 
+    def _is_local_only_card(self, project_id, card):
+        tags = card.get("tags") or ()
+        if "NDA:仅本机" in tags:
+            return True
+        check = getattr(self.core, "is_local_only_card", None)
+        if check is not None:
+            return bool(check(project_id, card))
+        # Older services expose the project and registry restrictions as PDK codes.
+        guard = getattr(self.core, "_project_pdk_guard", None)
+        return bool(guard and core_context.extract_pdk_codes(tags)
+                    and core_context.is_local_only_card(card, guard(project_id)[1]))
+
+    def _require_shareable_card(self, project_id, card):
+        _need(not self._is_local_only_card(project_id, card), "仅本机保密工艺资料禁止共享到团队协同。")
+
     def _publish_upstream(self, db, project, card, preferred_domain, parent_id):
         heads = {c["id"]: c for c in self.core.view(project)["cards"]}
         pending, dependencies = list(card["refs"]), {}
@@ -2127,6 +2144,7 @@ class Collaboration:
             upstream = heads.get(key)
             _match(upstream, "请先共享所引用的上游依据卡。")
             _match(upstream.get("library") != "personal", _PERSONAL_REF)
+            self._require_shareable_card(project, upstream)
             _match(upstream["rev"] == ref["rev"] and upstream["state"] == "active" and not upstream["stale"],
                    "请先核实现行知识卡及其依据。")
             if key in dependencies or upstream.get("shared"):
@@ -2141,7 +2159,7 @@ class Collaboration:
                                    preferred_domain=preferred_domain, parent_id=parent_id)
 
     def _publish_card(self, db, project, key, rev, *, preferred_domain="", parent_id=None, auto_refs=False,
-                      takeover_id=None):
+                      takeover_id=None, direct_retire=False):
         room = _room(db, project)
         me = _me(room)
         known = db.execute("SELECT * FROM collab_cards WHERE project=? AND id=?", (project, key)).fetchone()
@@ -2152,6 +2170,18 @@ class Collaboration:
         ).fetchone()
         _match(row and row["rev"] == rev, "请刷新当前知识卡。")
         card = store._card(row)
+        retiring_shared = direct_retire and known and card["state"] == "retired"
+
+        def revision_emitter(revision):
+            # The service's _emit rechecks current PDK visibility. Use the base
+            # emitter only to close a previously public chain after that changed.
+            if (retiring_shared and "NDA:仅本机" not in (revision.get("tags") or ())
+                    and self._is_local_only_card(project, revision)):
+                return partial(Collaboration._emit, self)
+            self._require_shareable_card(project, revision)
+            return self._emit
+
+        head_emit = revision_emitter(card)
         _match(card.get("library") != "personal", _PERSONAL_REF)
         _match(not card.get("peerReadOnly") or (known and can_approve_knowledge(me)),
                "同事的共享卡为只读，请发起协同需求。")
@@ -2192,7 +2222,7 @@ class Collaboration:
         for number in range(first, rev + 1):
             if number in published:
                 continue
-            revision = card
+            revision, emit = card, head_emit
             if number != rev:
                 row = db.execute(
                     "SELECT * FROM card_revisions WHERE project_id=? AND id=? AND rev=?",
@@ -2200,6 +2230,7 @@ class Collaboration:
                 ).fetchone()
                 _match(row, "共享知识卡版本不连续，请核对本机记录。")
                 revision = store._card(row)
+                emit = revision_emitter(revision)
             _match(revision["state"] in ("active", "retired"), "不能共享待核知识卡。")
             self._check_refs(db, project, key, revision["refs"])
             _match(revision.get("library") != "personal", _PERSONAL_REF)
@@ -2213,14 +2244,16 @@ class Collaboration:
                 or revision.get("sourceKey")
             ):
                 payload["source"] = ""
-            self._emit(db, project, "card.published", dict(payload, domain=domain),
-                       queue_position=positions.get(number), parent_id=parent_id)
+            emit(db, project, "card.published", dict(payload, domain=domain),
+                 queue_position=positions.get(number), parent_id=parent_id)
         return card
 
     def on_store(self, db, data, answer):
         if answer.get("library") == "personal" or data.get("library") == "personal":
             return
         project = answer["projectId"]
+        if data.get("shared"):
+            self._require_shareable_card(project, data)
         if project not in self.rooms:
             _need(not data.get("shared"), "请先开启内网协同。")
             return
@@ -2252,7 +2285,8 @@ class Collaboration:
             if row and not me["isHost"]:
                 _require_free_revision(db, project, answer["id"], 1 if defer else answer["rev"])
             local = self._publish_card(db, project, answer["id"], answer["rev"],
-                                       auto_refs=bool(data.get("autoShareRefs")))
+                                       auto_refs=bool(data.get("autoShareRefs")),
+                                       direct_retire=data["action"] == "retire")
             if defer:
                 # Like an offline proposal approval, don't occupy an immutable
                 # revision until the exact event comes back from the host.
@@ -2448,6 +2482,7 @@ class Collaboration:
             for c in self.core.view(project)["cards"]
             if c.get("shared") and c.get("library") != "personal" and c["state"] == "active"
             and c["id"] != target_id and not c["stale"]
+            and not self._is_local_only_card(project, c)
             and (not pmic or _is_pmic_spec_card(c) == spec)
         ]
         cards.sort(key=lambda c: c["id"])
@@ -2487,10 +2522,11 @@ class Collaboration:
         else:
             target = _active_target(db, project, target_id, base)
             code = target.get("remoteCode") or target["code"]
-        if op == "retire" and "card" not in values:
-            card = prior.get("card", {})
-        else:
-            card = _card_fields(project, values.get("card"))
+        supplied = op != "retire" or "card" in values
+        card = _card_fields(project, values.get("card")) if supplied else prior.get("card", {})
+        if card:
+            self._require_shareable_card(project, card)
+        if supplied:
             if op in ("revise", "merge"):
                 card = self._proposal_card(op, card, target)
             self._check_refs(db, project, target_id, card["refs"])
@@ -2511,6 +2547,7 @@ class Collaboration:
             merged = d.get("mergedCard", {})
             _need(type(merged) is dict, "请核对结合后的项目知识。")
             card = _card_fields(project, {**proposal["card"], **merged})
+            self._require_shareable_card(project, card)
             # The approval form also sends mergeTargetId for an unchanged revision target.
             op = proposal["op"] if proposal["targetId"] == target else "merge"
             source = proposal["card"] if op in ("revise", "merge") else None
@@ -2901,6 +2938,8 @@ class Collaboration:
             self.gate.receive(pid, data, member)
         elif kind == "card.published":
             _match(data["domain"] in member["domains"], "不能跨职责域维护知识卡。")
+            if host_receive:
+                self._require_shareable_card(pid, data)
             if "takeoverId" in data:
                 data = data.copy()
                 _check_decision(db, pid, roster, actor, data.pop("takeoverId"), "approve")
@@ -3486,11 +3525,13 @@ class Collaboration:
         ready_shared = shared - blocked
         # Batch adoption has uncommitted heads. An independent read would still see drafts.
         view = self.core.view(project) if selected is None else self.store._snapshot(project, _db=db)
+        # Room creation, seat handover and batch adoption all publish through this filter.
         cards = {
             c["id"]: c for c in view["cards"]
             if (selected is None or selected.get(c["id"]) == c["rev"])
             and c["id"] not in ready_shared and c["state"] == "active"
             and not c["stale"] and not c.get("peerReadOnly") and c.get("library") != "personal"
+            and not self._is_local_only_card(project, c)
         }
         parents = {key: {r["id"] for r in c["refs"]} for key, c in cards.items()}
         # on_store already published revisions of previously shared heads.
@@ -3594,6 +3635,8 @@ class Collaboration:
                         bundledMaterials=payload["bundledMaterials"])
         elif action == "shareCard":
             head = next((c for c in self.core.view(project)["cards"] if c["id"] == d["id"]), None)
+            if head:
+                self._require_shareable_card(project, head)
             _match(
                 head and (
                     (not head["stale"] and head["state"] == "active")

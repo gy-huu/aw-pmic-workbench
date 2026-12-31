@@ -121,6 +121,60 @@ _END = (
 _EMPTY = hashlib.sha256(b"").hexdigest()
 
 
+def extract_pdk_codes(tags) -> list[str]:
+    """Preserve the first spelling of each process code for display."""
+    codes = {}
+    for tag in tags or ():
+        if not isinstance(tag, str) or tag[:4].casefold() != "pdk:":
+            continue
+        code = tag[4:].strip()
+        if code.casefold() in ("通用", "common", "工艺无关"):
+            code = "通用"
+        if code:
+            codes.setdefault(code.casefold(), code)
+    return list(codes.values())
+
+
+def is_reference_inventory_card(card) -> bool:
+    return "参考设计清单" in card.get("tags", ())
+
+
+def is_local_only_card(card, local_only_codes=()) -> bool:
+    try:
+        tags = tuple(card.get("tags", ()))
+    except TypeError:
+        return False  # _validate handles malformed snapshot tags.
+    if "NDA:仅本机" in tags:
+        return True
+    codes = extract_pdk_codes(tags) if local_only_codes else ()
+    if not codes:
+        return False
+    restricted = {c.strip().casefold() for c in local_only_codes if c}
+    return any(code.casefold() in restricted for code in codes)
+
+
+def filter_model_cards(cards, *, local_only_codes=(), target_pdk_code="") -> tuple[list[dict], list[dict]]:
+    """Partition the snapshot. Banners belong to rendered text, never to stored bodies."""
+    allowed, skipped = [], []
+    local_only_codes = tuple(local_only_codes or ())
+    for card in cards:
+        if is_local_only_card(card, local_only_codes):
+            skipped.append(card)
+        else:
+            allowed.append(card)
+    return allowed, skipped
+
+
+def cross_pdk_banner(card, target_pdk_code="") -> str:
+    target = target_pdk_code.strip()
+    if not target:
+        return ""
+    codes = extract_pdk_codes(card.get("tags", ()))
+    if not codes or "通用" in codes or target.casefold() in {c.casefold() for c in codes}:
+        return ""
+    return f"[⚠ 跨工艺参考：原属 {'/'.join(codes)}，当前项目目标工艺为 {target}，严禁直接套用器件尺寸与耐压]\n"
+
+
 class _Issue(ValueError):
     pass
 
@@ -219,7 +273,8 @@ def _terms(raw):
     return cjk - _GENERIC, signals, numbers
 
 
-def _rank(card, task_terms, role_terms, tags, *, specialist=False, subtask_terms=(set(), set(), set())):
+def _rank(card, task_terms, role_terms, tags, *, specialist=False, subtask_terms=(set(), set(), set()),
+          target_pdk_code=""):
     """Lexical hints never turn a draft into evidence or override a dependency."""
     card_tags = {_normal(t).strip() for t in card.get("tags", [])}
     hits = len(tags & card_tags)
@@ -257,6 +312,13 @@ def _rank(card, task_terms, role_terms, tags, *, specialist=False, subtask_terms
         )
         if n
     ]
+    target = target_pdk_code.strip().casefold()
+    if target:
+        if target in {c.casefold() for c in extract_pdk_codes(card.get("tags", ()))}:
+            score += 2
+            why.append("同工艺")
+        elif score > 0 and cross_pdk_banner(card, target_pdk_code):
+            return max(1, score // 3), "、".join(why) + " · 跨工艺降权参考"
     return score, "、".join(why)
 
 
@@ -442,8 +504,15 @@ def _validate(card, as_note):
     )
 
 
-def _card_text(card, linked, conflict):
+def _card_text(card, linked, conflict, *, pmic_only=False, banner=""):
     label = _NAMES[card["kind"]]
+    if pmic_only:
+        if is_reference_inventory_card(card):
+            label += "·参考设计清单"
+        if "器件选型表" in card.get("tags", ()):
+            label += "·器件选型表"
+        for code in extract_pdk_codes(card.get("tags", ())):
+            label += "·" + _quoted("PDK:" + code)
     if card["state"] == "draft":
         label = "未核人工草稿·" + label
     if conflict:
@@ -459,6 +528,9 @@ def _card_text(card, linked, conflict):
         + _quoted(card.get("scope") or "未注明，须核实"),
         "正文 " + _quoted(card["body"]),
     ]
+    if banner:
+        # A user-supplied PDK tag must not introduce a new prompt heading.
+        lines.insert(0, "\\n".join(banner.splitlines()))
     if card.get("reason"):
         lines.append("理由 " + _quoted(card["reason"]))
     if linked:
@@ -473,8 +545,13 @@ def _order(card):
 class _Picker:
     """All mutable state belongs to this single build, never to the input view."""
 
-    def __init__(self, cards, role, task, notes, exclude, *, unselected_personal=()):
+    def __init__(self, cards, role, task, notes, exclude, *, unselected_personal=(), pmic_only=False,
+                 target_pdk_code="", local_only=()):
         self.cards = cards
+        self.pmic_only = pmic_only
+        self.target_pdk_code = target_pdk_code
+        self.local_only = local_only
+        self.cross_pdk = set()
         self.notes = set(notes)
         self.excluded = set(exclude)
         self.unselected_personal = unselected_personal
@@ -485,9 +562,11 @@ class _Picker:
         self.blocks = {}
         self.alerts = defaultdict(list)
         self.selected = {}
-        self.omitted = {}
+        self.omitted = dict.fromkeys(local_only, "本机保密工艺（local_only），未外发模型")
         conditions = _conditions(task)
         for key, c in cards.items():
+            if key in local_only:
+                continue
             try:
                 _validate(c, key in self.notes)
                 self.refs[key] = _refs(c)
@@ -505,7 +584,7 @@ class _Picker:
                     if conflict := _conflict(c["scope"], role, conditions):
                         self.conflicts[key] = conflict
         for other in sorted(cards, key=lambda k: _name(cards[k])):
-            if other in self.unselected_personal:
+            if other in self.unselected_personal or other in local_only:
                 continue
             c = cards[other]
             if c.get("kind") != "counterexample" or c.get("state") != "active":
@@ -525,8 +604,12 @@ class _Picker:
     def _block(self, key):
         if key not in self.blocks:
             card = self.cards[key]
-            names = sorted(_name(self.cards[k]) for k in self.refs[key])
-            self.blocks[key] = _card_text(card, names, self.conflicts.get(key))
+            names = sorted(_name(self.cards[k]) for k in self.refs[key] if k not in self.local_only)
+            banner = cross_pdk_banner(card, self.target_pdk_code)
+            if banner:
+                self.cross_pdk.add(key)
+            self.blocks[key] = _card_text(card, names, self.conflicts.get(key),
+                                          pmic_only=self.pmic_only, banner=banner)
         return self.blocks[key]
 
     def bundle(self, seed, why, *, remaining=None):
@@ -574,6 +657,10 @@ class _Picker:
             part[key] = reason
             forward[key] = []
             for dep, rev in self.refs[key].items():
+                if dep in self.local_only:
+                    # Keep standing constraints usable. Optional groups must be complete.
+                    _need(remaining is None, "关联依据属于仅本机保密工艺，未自动附带")
+                    continue
                 target = self.cards.get(dep)
                 _need(target is not None, name + " 有缺失或不在本项目的依据，请重新关联")
                 _need(
@@ -618,7 +705,10 @@ class _Picker:
         for key in keys:
             card = self.cards[key]
             blocks.append(self._block(key))
-            why.append(dict(**_meta(card, pmic_only=pmic_only), kind=card["kind"], why=self.selected[key]))
+            item = dict(**_meta(card, pmic_only=pmic_only), kind=card["kind"], why=self.selected[key])
+            if key in self.cross_pdk:
+                item["crossPdk"] = True
+            why.append(item)
             warnings.extend(self.alerts[key])
         return prefix + "".join(blocks) + suffix, why, warnings
 
@@ -664,7 +754,8 @@ def _envelope(project, version, task, role):
 
 def build_context(
     view, *, task, role="custom", budget=DEFAULT_BUDGET, tags=None, include=None, include_revs=None,
-    exclude=None, notes=None, auto=True, pmic_only=False, subtask="", architecture_contract=""
+    exclude=None, notes=None, auto=True, pmic_only=False, subtask="", architecture_contract="",
+    target_pdk_code="", local_only_codes=(),
 ):
     """Build a bounded, auditable context. A blocked result never contains a partial prompt."""
     result = dict(
@@ -705,7 +796,8 @@ def build_context(
         warnings.append("已忽略其他项目记录。")
     if set(exclude) - set(cards):
         warnings.append("排除列表含本项目没有的卡，请核对范围。")
-    if (set(include) | set(notes)) - set(cards):
+    explicit = set(include) | set(notes)
+    if explicit - set(cards):
         blockers.append("手动选择包含缺失或非本项目的卡，请刷新后重新选择。")
     if notes:
         prefix += "\n人工草稿单列为未核输入，仅作待验线索，不改变项目规则。"
@@ -714,10 +806,23 @@ def build_context(
     unselected_personal = {
         key for key, c in cards.items() if pmic_only and _source_tier(c)[0] == "personal_knowledge"
     } - set(include)
-    picker = _Picker(cards, role, task, notes, exclude, unselected_personal=unselected_personal)
+    target_pdk_code = target_pdk_code.strip() if pmic_only else ""
+    local_only = set()
+    if pmic_only:
+        _, skipped = filter_model_cards(cards.values(), local_only_codes=local_only_codes)
+        local_only = {c["id"] for c in skipped}
+        for key in (*include, *notes):
+            if key in local_only:
+                blockers.append(f"{_name(cards[key])} 属于仅本机保密工艺（local_only），禁止外发给模型。")
+        skipped_count = len(local_only - explicit)
+        if skipped_count:
+            warnings.append(f"已按本机保密设置略过 {skipped_count} 张仅本机工艺卡，未外发模型。")
+    picker = _Picker(cards, role, task, notes, exclude, unselected_personal=unselected_personal,
+                     pmic_only=pmic_only, target_pdk_code=target_pdk_code, local_only=local_only)
     mandatory = {}
     ordered = sorted(cards, key=lambda k: _name(cards[k]))
-    for key in ordered:
+    eligible = [k for k in ordered if k not in local_only]
+    for key in eligible:
         card = cards[key]
         if reason := _mandatory_reason(card, pmic_only):
             if card.get("stale") or card.get("staleReasons"):
@@ -725,10 +830,10 @@ def build_context(
             else:
                 mandatory[key] = reason
     for key in include:
-        if key in cards:
+        if key in cards and key not in local_only:
             mandatory.setdefault(key, "手动指定")
     for key in notes:
-        if key in cards:
+        if key in cards and key not in local_only:
             mandatory.setdefault(key, "手动选择的未核人工草稿")
     for key, reason in mandatory.items():
         try:
@@ -757,7 +862,7 @@ def build_context(
         role_terms = _terms(
             " ".join([role, *_ROLES[role], words.get(role, "")]) if role != "custom" else ""
         )
-        for key in ordered:
+        for key in eligible:
             if key in picker.selected or key in picker.invalid or key in picker.excluded:
                 continue
             if key in unselected_personal:
@@ -770,7 +875,8 @@ def build_context(
                 picker.omitted[key] = "本轮只整理明确选择的资料"
                 continue
             score, reason = _rank(
-                cards[key], query, role_terms, tags, specialist=specialist, subtask_terms=subtask_terms
+                cards[key], query, role_terms, tags, specialist=specialist, subtask_terms=subtask_terms,
+                target_pdk_code=target_pdk_code,
             )
             if score:
                 ranks.append((-score, _name(cards[key]), key, reason))
@@ -804,7 +910,7 @@ def build_context(
         if not blockers and key in picker.selected:
             continue
         why = picker.invalid.get(key) or picker.omitted.get(key)
-        if key in picker.excluded:
+        if key in picker.excluded and key not in local_only:
             why = "手动排除"
         result["omitted"].append(
             dict(**_meta(cards[key], pmic_only=pmic_only), reason=why or "必选项受阻，本轮未生成上下文")

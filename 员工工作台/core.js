@@ -69,6 +69,7 @@
     counterexample: '反例',
     question: '待解问题',
   };
+  const isRefInventoryCard = (c) => Array.isArray(c?.tags) && c.tags.includes('参考设计清单');
   const labels = {
     queued: '排队',
     waiting: '等前置',
@@ -220,7 +221,7 @@
   const empty = (title, detail = '') => `<div class="empty"><strong>${h(title)}</strong>${h(detail)}</div>`;
   const field = (label, name, value = '', max = 160, placeholder = '', rows = 0, required = false) =>
     `<label class="form-group"><span>${h(label)}</span>${rows ? `<textarea name="${name}" rows="${rows}" maxlength="${max}" placeholder="${h(placeholder)}" ${required ? 'required' : ''}>${h(value)}</textarea>` : `<input name="${name}" maxlength="${max}" value="${h(value)}" placeholder="${h(placeholder)}" ${required ? 'required' : ''}>`}</label>`;
-  function countField(input, title = true) {
+  function countField(input, title = true, action = '预览') {
     const hint = document.createElement('small');
     hint.className = 'aw-count';
     hint.id = 'count-' + uid();
@@ -231,7 +232,7 @@
     function update() {
       const n = input.value.length, max = input.maxLength, excess = n - max;
       hint.textContent = (title ? '建议精炼在 48 字内 · ' : '') + `当前 ${n} / 上限 ${max}` +
-        (!title && excess > 0 ? `（超出 ${excess} 字，请精简后再预览）` : '');
+        (!title && excess > 0 ? `（超出 ${excess} 字，请精简后再${action}）` : '');
       hint.classList.toggle('is-over', excess > 0);
       if (!title) input.setAttribute('aria-invalid', String(excess > 0));
       return excess > 0;
@@ -397,6 +398,7 @@
   const pendingRestores = new Map();
   const choiceDrafts = new Map();
   const project = () => state.project?.id || '';
+  const activePdkProfiles = () => (state.pdkRegistry?.pdkProfiles || []).filter((p) => !p.archived);
   const readOnlyHint = '本机仅保留只读项目副本，可查阅资料或吸收到本人知识。';
   function projectReadOnly() {
     const room = state.collab;
@@ -510,6 +512,8 @@
       'stage', 'wave', 'stageSandbox', 'saveSandbox',
       'convertKnowledgeCard', 'updateLocalSource', 'previewProjectArchive', 'archiveAndDeleteProject'].includes(data?.action) ||
       (pmic && ['batchAnalyzeKnowledge', 'askAssistant', 'scanCadenceProject', 'testCadenceEnv',
+        'quickCutInProject', 'bindProjectCadence',
+        'saveRegistryEntry', 'previewProjectProfile', 'applyProjectProfile', 'checkCadenceUpdates',
         'inspectExternalLibrary', 'synthesizeExternalLibrary', 'importExternalLibrary'].includes(data?.action)) ||
       data?.spec?.systemRoots?.length ? 120000 : 30000;
     const response = await fetch(url, {
@@ -1274,13 +1278,13 @@
     const skipped = [...inspectionSkips, ...(synthesis?.skipped || [])];
     const target = externalLibraryTarget(preferTarget), canWrite = project() && !projectReadOnly();
     const generated = skills.some((s) => s.aiGenerated);
-    const fallback = synthesis?.source === 'local_fallback';
+    const fallback = ['local_fallback', 'local', 'offline'].includes(synthesis?.source);
     const origin = (item, skill = false) => item.aiGenerated
       ? tag((fallback ? '本机规则归纳' : '✨ AI 归纳') + (skill ? '技能' : ''), 'info') : tag('原生/本机提取');
     const aiPanel = sourceDocs?.length ? `<section class="extlib-ai stack compact">
       <div class="row"><h3>AI 智能识别与归纳</h3><b>${sourceDocs.length} 份工程文档摘录</b></div>
       <small>${h(aiRouteLabel || '未配置模型 · 将使用本机规则智能归纳')}</small>
-      <p>点击下方按钮即同意仅将脱敏后的文档摘录发送至当前配置模型，自动识别操作流程归纳为 SKILL.md 技能、提取设计约束与经验归纳为待核知识卡。未配置模型时仅在本机处理。</p>
+      <p>勾选「仅本机离线归纳」或未配置模型时，仅在本机处理。否则点击归纳即同意仅将脱敏后的文档摘录发送至当前配置模型，提取操作流程、设计约束与经验。</p>
       <details><summary>核对本次归纳的全部脱敏摘录</summary>
         <div class="extlib-excerpts">${sourceDocs.map((d) =>
           `<b>${h(d.docId)} · ${h(d.title)}</b><pre>${h(d.excerpt)}</pre>`).join('')}</div></details>
@@ -1327,6 +1331,304 @@
           <span class="extlib-preview">${h(c.body)}</span>`)}
       </section>` : ''}`;
   }
+  function registryEntries(type) {
+    return (type === 'pdk' ? state.pdkRegistry?.pdkProfiles : state.pdkRegistry?.referenceLibs) || [];
+  }
+  function pdkRegistryPanel() {
+    if (!pmic) return '';
+    const button = (label, action, type = '', id = '') =>
+      btn('pdkRegistryAction', label, action, action === 'new' ? 'secondary' : 'ghost mini',
+        `data-entry-type="${type}" data-entry-id="${h(id)}"`);
+    const column = (type, title, add, hint) => {
+      const pdk = type === 'pdk', entries = registryEntries(type);
+      const active = entries.filter((e) => !e.archived), archived = entries.filter((e) => e.archived);
+      const item = (e) => {
+        const label = pdk ? [e.code, e.name].filter(Boolean).join(' · ') : e.name;
+        const info = pdk ? [e.node, `${e.rules?.length || 0} 条规则`, `${e.devices?.length || 0} 种器件`]
+          : [e.pdkCode, e.lib, e.topCell, `${e.cells?.length || 0} 个单元`];
+        return `<article class="pmic-registry-entry stack compact">
+          <div class="cardline"><strong>${h(label)}</strong>${tag('R' + (e.rev || 1))}
+            ${pdk ? e.visibility === 'model_allowed' ? tag('允许模型使用', 'info') : tag('仅本机', 'warn') : ''}</div>
+          <small class="muted">${h(info.filter(Boolean).join(' · '))}</small>
+          ${e.archived ? '' : `<div class="buttonbar">${button('编辑', 'edit', type, e.id)}
+            ${pdk ? '' : button('重新扫描', 'rescan', type, e.id)}${button('归档', 'archive', type, e.id)}</div>`}
+        </article>`;
+      };
+      return `<section class="panel stack">
+        <div class="row"><h3>${h(title)}（${active.length}）</h3>${button(add, 'new', type)}</div>
+        <small class="muted">${h(hint)}</small>
+        ${active.map(item).join('')}
+        ${archived.length ? `<details><summary>已归档（${archived.length}）</summary>${archived.map(item).join('')}</details>` : ''}
+      </section>`;
+    };
+    return `<section id="pdkRegistryPanel" class="pmic-registry-panel stack" aria-label="工艺库与参考设计库">
+      <div class="row"><strong>本机全局登记</strong><div class="buttonbar">
+        ${button('导入工艺库 JSON', 'import')}${button('导出脱敏 JSON', 'export')}</div></div>
+      <div class="pmic-registry-columns">
+        ${column('pdk', '工艺库档案', '＋ 新建工艺库', '登记工艺规则和器件表。在项目档案内预览并确认后，才更新项目基线。')}
+        ${column('ref', '参考设计库', '＋ 登记参考设计库', '登记可供比对的库与单元清单。跨工艺复用前，请重新核验器件和电气边界。')}
+      </div></section>`;
+  }
+  async function saveRegistry(payload, message, onSaved) {
+    const current = guardUI();
+    const result = await post({ action: 'saveRegistryEntry', ...payload });
+    if (!current()) return;
+    if (result.pdkRegistry) state.pdkRegistry = result.pdkRegistry;
+    const synced = await refresh(project(), true, true);
+    if (!current()) return;
+    if ($('panel').open) close();
+    toast(message + (synced ? '' : '，请刷新核对'));
+    if (onSaved) onSaved(result.entry);
+  }
+  async function handleRegistryAction(el) {
+    if (!pmic) return;
+    const { key, entryType, entryId } = el.dataset;
+    if (key === 'export') {
+      // Only the server's public bundle is exportable. The in-memory registry includes local paths.
+      const { bundle } = await post({ action: 'saveRegistryEntry', entryType: 'export' });
+      if (!bundle) throw Error('未收到脱敏档案，请重试。');
+      downloadBlob(new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' }), 'AW-PDK.json');
+      return;
+    }
+    if (key === 'import') {
+      return modal('导入工艺库 JSON', `<label class="form-group"><span>选择工作台导出的脱敏档案</span>
+        <input name="bundle" type="file" accept=".json,application/json" required></label>
+        ${note('导入到本机全局登记。请核对来源、版本与保密授权。')}`, '确认导入', async (_, form) => {
+        const file = form.elements.bundle.files[0];
+        if (!file || file.size > 8 * 1024 * 1024) throw Error('请选择不超过 8 MiB 的 JSON 档案。');
+        let bundle;
+        try { bundle = JSON.parse(await file.text()); }
+        catch { throw Error('无法读取 JSON，请检查文件格式。'); }
+        if (!boundToProject(form)) return;
+        await saveRegistry({ entryType: 'import', bundle }, '已导入工艺库档案');
+      });
+    }
+    if (key === 'new') return openRegistryEditor(entryType);
+    const entry = registryEntries(entryType).find((e) => e.id === entryId);
+    if (!entry || entry.archived) throw Error('档案已变更，请刷新后核对。');
+    if (key === 'archive') {
+      if (confirm(`确认归档「${entry.name || entry.code}」？归档后不能再为项目选择此档案。`))
+        await saveRegistry({ entryType, entry, archive: true }, '已归档');
+      return;
+    }
+    openRegistryEditor(entryType, entry);
+    if (key === 'rescan') $('registryRescan')?.click();
+  }
+  function openRegistryEditor(type, entry = {}, onSaved = null) {
+    if (!pmic) return;
+    const pdk = type === 'pdk', name = field('名称', 'name', entry.name, 80, '', 0, true);
+    const title = (entry.id ? '编辑' : pdk ? '新建' : '登记') + (pdk ? '工艺库档案' : '参考设计库');
+    const visibility = entry.visibility || 'local_only';
+    const fields = pdk ? `
+      <div class="pmic-registry-fields">
+        ${field('工艺代号', 'code', entry.code, 24, '使用 NDA 允许的别名', 0, true)}${name}
+        ${field('工艺节点', 'node', entry.node, 80)}
+        <label class="form-group"><span>模型可见性</span><select name="visibility">
+          ${option('local_only', '仅本机', visibility)}${option('model_allowed', '允许模型使用', visibility)}
+        </select></label>
+      </div>
+      <small class="muted">请遵守 NDA，使用获准的工艺和器件别名。允许模型使用前，核对全部规则与器件参数的外发授权。</small>
+      ${field('本机原始文档位置（可选，仅本机）', 'docPath', entry.docPath, 512)}
+      <details class="pmic-registry-entry"><summary>从 TXT、MD 或 PDF 离线提取规则草稿</summary>
+        <label class="form-group"><span>仅本机提取，不调用模型。请对照原文逐条核验。</span>
+          <input type="file" id="registryDocument" accept=".txt,.md,.pdf"></label>
+        <div id="registryDrafts" role="status" class="stack compact"></div>
+      </details>
+      <div class="row"><h3>工艺规则 · 最多 8 条</h3><button type="button" class="secondary mini" data-add="rules">＋ 添加规则</button></div>
+      <div id="registryRules" class="stack compact"></div>
+      <div class="row"><h3>器件选型表 · 最多 40 行</h3><button type="button" class="secondary mini" data-add="devices">＋ 添加器件</button></div>
+      <div id="registryDevices" class="stack compact"></div>` : `
+      <div class="pmic-registry-fields">${name}
+        ${field('原设计工艺代号（可选）', 'pdkCode', entry.pdkCode, 24)}
+        <datalist id="registryPdkCodes">${registryEntries('pdk').filter((e) => !e.archived).map((e) => option(e.code, e.name)).join('')}</datalist>
+      </div>
+      ${field('Cadence 工程目录', 'workspacePath', entry.workspacePath, 512, '包含 cds.lib 或 lib.defs 的目录', 0, true)}
+      <div class="pmic-registry-fields">
+        ${field('库名', 'lib', entry.lib, 255, '', 0, true)}
+        <datalist id="registryLibraryNames"></datalist>
+        ${field('顶层单元（可选）', 'topCell', entry.topCell, 255)}
+        <datalist id="registryCellNames"></datalist>
+      </div>
+      ${field('设计摘要', 'summary', entry.summary, 800, '可复用的架构、模块及注意事项', 2)}
+      <div class="buttonbar"><button type="button" class="secondary" id="registryRescan">只读扫描库与单元</button>
+        <small class="muted">使用当前 Cadence 环境，保存后更新登记清单。</small></div>
+      <div id="registryInventory" role="status" class="stack compact"></div>`;
+    const form = modal(title, `<div class="pmic-registry-editor stack">${fields}</div>`, '保存档案', async (fd) => {
+      const edited = { ...entry, ...readEntry(fd) };
+      const live = registryEntries(type).find((e) => e.id === entry.id);
+      if (entry.id && (!live || live.archived || live.rev !== entry.rev))
+        throw Error('这份档案已有更新，请重新打开并核对。');
+      await saveRegistry({ entryType: type, entry: edited }, '档案已保存', onSaved);
+    }, true);
+    // The user may close the panel while a read is pending. Never populate a replacement form.
+    async function read(status, message, run) {
+      const current = guardUI(), submit = $('confirmAction'), editor = form.querySelector('.pmic-registry-editor');
+      if (editor.inert || form.dataset.busy) return;
+      submit.disabled = editor.inert = true;
+      status.textContent = message;
+      try { await run(() => current() && boundToProject(form)); }
+      catch (e) { if (current()) status.textContent = e.message || '读取未完成，请重试。'; }
+      finally { submit.disabled = editor.inert = false; }
+    }
+    const readEntry = pdk ? bindPdkEntry(form, entry, read) : bindReferenceEntry(form, entry, read);
+  }
+  function bindPdkEntry(form, entry, read) {
+    const deviceFields = { alias: '器件别名', category: '类别', voltageDomain: '电压域', maxRatings: '绝对最大额定值',
+      onResistance: '导通电阻', switching: '开关特性', sizingNote: '尺寸建议', sourceRef: '来源编号 / 版本' };
+    const containers = { rules: $('registryRules'), devices: $('registryDevices') };
+    const limits = { rules: 8, devices: 40 };
+    function add(kind, value = {}) {
+      const group = containers[kind], rule = kind === 'rules';
+      if (group.childElementCount >= limits[kind]) return tell('已达到行数上限，请先整理现有条目。');
+      const row = document.createElement('div');
+      row.className = 'pmic-registry-entry stack compact';
+      if (rule && value.slotKey) row.dataset.slotKey = value.slotKey;
+      row.innerHTML = `<div class="pmic-registry-fields${rule ? ' is-rule' : ''}">${rule ?
+        field('规则标题', 'ruleTitle', value.title, 80, '', 0, true) +
+        field('规则内容与适用条件', 'ruleBody', value.body, 800, '填写数值、单位、工况与依据', 2, true) :
+        Object.entries(deviceFields).map(([key, label]) => field(label, key, value[key], 240, '', 0, key === 'alias')).join('')}
+        </div><button type="button" class="ghost mini">移除${rule ? '规则' : '器件'}</button>`;
+      row.querySelector('button').onclick = () => {
+        row.remove();
+        form.dataset.unsaved = '1';
+      };
+      group.append(row);
+      return row;
+    }
+    for (const button of form.querySelectorAll('[data-add]')) {
+      const kind = button.dataset.add;
+      for (const item of entry[kind] || []) add(kind, item);
+      button.onclick = () => add(kind)?.querySelector('input').focus();
+    }
+    const drafts = $('registryDrafts');
+    $('registryDocument').onchange = (event) => {
+      const file = event.target.files[0];
+      if (!file) return drafts.replaceChildren();
+      read(drafts, '正在本机提取待核规则…', async (current) => {
+        if (!/\.(txt|md|pdf)$/i.test(file.name) || file.size > 8 * 1024 * 1024)
+          throw Error('请选择不超过 8 MiB 的 TXT、MD 或 PDF 文档。');
+        if (!state.pdkRegistry) throw Error('当前服务不支持工艺库离线提取，请更新工作台。');
+        const contentBase64 = await readFileBase64(file);
+        if (!current()) return;
+        const result = await post({ action: 'ingestDocument', mode: 'cards_only', offlineOnly: true,
+          pdkCode: form.elements.code.value.trim(), fileName: file.name, contentBase64 });
+        if (!current()) return;
+        const rules = (result.candidateCards || []).filter((c) => c.kind === 'rule');
+        drafts.innerHTML = verifyList('待人工核对', result.checkNotes) +
+          (rules.length ? '' : note('未提取到规则，请检查原文或手动添加。'));
+        for (const rule of rules) {
+          const preview = document.createElement('div');
+          preview.className = 'pmic-registry-entry stack compact';
+          preview.innerHTML = `<strong>${h(rule.title)}</strong><span>${h(rule.body)}</span>
+            <small class="muted">${h([rule.scope, rule.source].filter(Boolean).join(' · '))}</small>
+            <button type="button" class="secondary mini">加入待核规则</button>`;
+          const button = preview.querySelector('button');
+          button.onclick = () => {
+            const row = add('rules', rule);
+            if (!row) return;
+            const oversized = [...row.querySelectorAll('input, textarea')].filter((el) => el.value.length > el.maxLength);
+            for (const el of oversized) countField(el, false, '保存');
+            form.dataset.unsaved = '1';
+            button.disabled = true;
+            button.textContent = '已加入';
+            (oversized[0] || row.querySelector('textarea')).focus();
+          };
+          drafts.append(preview);
+        }
+      });
+    };
+    return (fd) => {
+      const rules = [...containers.rules.children].map((row) => {
+        const title = row.querySelector('input').value.trim(), body = row.querySelector('textarea').value.trim();
+        if (!title || !body || title.length > 80 || body.length > 800) throw Error('请核对规则标题（1～80 字）和内容（1～800 字）。');
+        return { slotKey: row.dataset.slotKey, title, body };
+      });
+      // Retain the slot identity of every surviving rule, including after removing a preceding row.
+      let n = 1;
+      for (const rule of rules) if (!rule.slotKey) {
+        while (rules.some((r) => r.slotKey === 'rule_' + n)) n++;
+        rule.slotKey = 'rule_' + n++;
+      }
+      const devices = [...containers.devices.children].map((row) =>
+        Object.fromEntries([...row.querySelectorAll('input')].map((input) => [input.name, input.value.trim()])));
+      return { code: fd.get('code').trim(), name: fd.get('name').trim(), node: fd.get('node').trim(),
+        visibility: fd.get('visibility'), docPath: fd.get('docPath').trim(), rules, devices };
+    };
+  }
+  // Read every page from the same snapshot for both the cut-in wizard and the reference editor.
+  async function registryScan(workspacePath, lib = '', current = () => true) {
+    const scan = (extra) => post({ action: 'scanCadenceProject', fullInventory: true, limit: 200,
+      workspacePath, ...(lib ? { lib } : {}), ...extra });
+    const first = await scan({ offset: 0 });
+    if (!current()) return null;
+    const cells = first.cells || (first.libraries || []).flatMap((library) =>
+      (library.cells || []).map((cell) => ({ lib: library.name, ...cell })));
+    const total = first.totalCells ?? cells.length;
+    while (first.snapshotId && cells.length < Math.min(1000, total)) {
+      const page = await scan({ snapshotId: first.snapshotId, offset: cells.length });
+      if (!current()) return null;
+      if (!page.cells?.length || (page.snapshotId && page.snapshotId !== first.snapshotId))
+        throw Error('扫描快照已失效，请重新读取。');
+      cells.push(...page.cells);
+    }
+    return { ...first, cells, partial: Boolean(first.partial || cells.length < total) };
+  }
+  function bindReferenceEntry(form, entry, read) {
+    const fields = form.elements, status = $('registryInventory');
+    fields.pdkCode.setAttribute('list', 'registryPdkCodes');
+    fields.lib.setAttribute('list', 'registryLibraryNames');
+    fields.topCell.setAttribute('list', 'registryCellNames');
+    let snapshot = entry;
+    const matches = () => snapshot.workspacePath === fields.workspacePath.value.trim() &&
+      snapshot.lib === fields.lib.value.trim();
+    function showInventory() {
+      const cells = matches() ? snapshot.cells || [] : [];
+      $('registryCellNames').innerHTML = cells.map((cell) => option(cell.name, cell.name)).join('');
+      status.innerHTML = cells.length ? `<details class="pmic-registry-entry">
+        <summary>${cells.length} 个单元 · 含 ${cells.filter((c) => c.isTestbench).length} 个测试台</summary>
+        <ul>${cells.map((cell) => `<li>${h(cell.name)} · ${h((cell.views || []).join(' / '))}</li>`).join('')}</ul>
+      </details>` : '<small class="muted">暂无单元清单，可只读扫描后登记。</small>';
+    }
+    fields.workspacePath.oninput = () => {
+      $('registryLibraryNames').replaceChildren();
+      showInventory();
+    };
+    fields.lib.oninput = showInventory;
+    showInventory();
+    $('registryRescan').onclick = () => {
+      const workspacePath = fields.workspacePath.value.trim(), lib = fields.lib.value.trim();
+      if (!workspacePath) return tell('请先填写 Cadence 工程目录。');
+      read(status, '正在只读扫描库与单元…', async (current) => {
+        const scan = await registryScan(workspacePath, lib, current);
+        if (!scan) return;
+        const libraries = (scan.libraries || []).map((item) => item.name);
+        $('registryLibraryNames').innerHTML = libraries.map((name) => option(name, name)).join('');
+        const selected = lib || (libraries.length === 1 ? libraries[0] : '');
+        if (!selected) throw Error(libraries.length ? '请选择库名后重新扫描。' : scan.summary || '未找到可用的设计库。');
+        const cells = scan.cells.filter((c) => !c.lib || c.lib === selected)
+          .map(({ name, views, isTestbench }) => ({ name, views: views || [], isTestbench: Boolean(isTestbench) }));
+        if (!cells.length) throw Error('未找到该库的单元，请核对库名和目录。');
+        if (scan.totalCells > scan.cells.length) throw Error('单元清单不完整，请缩小扫描范围。');
+        fields.lib.value = selected;
+        if (!fields.name.value.trim()) fields.name.value = selected;
+        snapshot = { workspacePath, lib: selected, cells, cdsLibPath: scan.cdsLibPath || '',
+          environmentIdentity: scan.environmentIdentity, acceptedFingerprint: scan.libraryFingerprint,
+          scannedAt: new Date().toISOString() };
+        form.dataset.unsaved = '1';
+        showInventory();
+        if (scan.partial) status.insertAdjacentHTML('afterbegin', note(scan.summary || '扫描仅有部分结果，请核对后保存。', true));
+      });
+    };
+    return (fd) => {
+      if (entry.id && !matches()) throw Error('库名或目录已变更，请重新扫描后保存。');
+      if (snapshot !== entry && state.cadenceEnv?.environmentIdentity &&
+          state.cadenceEnv.environmentIdentity !== snapshot.environmentIdentity)
+        throw Error('Cadence 环境已变更，请重新扫描后保存。');
+      return { ...(matches() ? snapshot : {}), name: fd.get('name').trim(), pdkCode: fd.get('pdkCode').trim(),
+        workspacePath: fd.get('workspacePath').trim(), lib: fd.get('lib').trim(),
+        topCell: fd.get('topCell').trim(), summary: fd.get('summary').trim() };
+    };
+  }
   function openExternalLibraryModal({ preferTarget = '', targetLibrary = '', initialPath = '', autoAi = false } = {}) {
     if (!pmic || ingestingOrCreating() || ($('panel').open && !discardPanel())) return;
     rememberTask();
@@ -1343,18 +1645,25 @@
           placeholder="或直接粘贴本机文件夹 / 单文件路径，如 D:/PMIC_Docs 或 D:/SOP/buck_check.md">
           <button type="button" class="secondary" data-do="scanExternalFolderPath">本机识别</button></div>
         <small class="muted">先在本机扫描，勾选后再导入。含参考文件的技能包请选择文件夹。支持 MD、TXT、JSON、CSV、XLSX、PDF、DOCX，单个文件 ≤ 2 MiB，最多 120 个文件、共 24 MiB。</small>
+        <div class="cols">${pdkTagSelector('导入知识卡的工艺标签')}
+          ${check('offlineOnly', '仅本机离线归纳（不调云端模型）')}</div>
       </div>
       <div class="stack" id="extLibResults"></div>
       <small id="extLibSelection" role="status"></small>`,
     '一键导入所选内容', async (fd) => {
       if (!preview || results.inert) throw Error('请先完成文件夹或文件识别。');
       const skills = fd.getAll('skill').map((i) => preview.skills[i]);
-      const cards = fd.getAll('card').map((i) => preview.cards[i]);
+      const pdkTag = fd.get('pdkTag');
+      const cards = fd.getAll('card').map((i) => {
+        const c = preview.cards[i];
+        // Keep source tags, including other PDK restrictions, without mutating the inspected items.
+        return pdkTag ? { ...c, tags: [...new Set([pdkTag, ...(c.tags || [])])] } : c;
+      });
       if (!skills.length && !cards.length) throw Error('请至少勾选一项。');
       const targetLibrary = cards.length ? fd.get('targetLibrary') : 'personal';
       if (targetLibrary !== 'personal' && (!project() || projectReadOnly())) throw Error(readOnlyHint);
       const current = guardUI();
-      const payload = { action: 'importExternalLibrary',
+      const payload = { action: 'importExternalLibrary', ...externalPdkOptions(),
         projectId: project() || '', targetLibrary, enableSkills: fd.has('enableSkills'), skills, cards };
       const signature = JSON.stringify(payload);
       const requestId = lastImport?.signature === signature ? lastImport.requestId : uid();
@@ -1374,6 +1683,21 @@
     }, true);
     const path = form.elements.folderPath, sources = $('extLibSources');
     const results = $('extLibResults'), submit = $('confirmAction'), selection = $('extLibSelection');
+    const { pdkTag, offlineOnly } = form.elements;
+    function externalPdkOptions() {
+      const local = pdkTag?.selectedOptions[0]?.dataset.localOnly === '1';
+      return {
+        ...(pdkTag?.value ? { pdkCode: pdkTag.value.slice(4) } : {}),
+        ...(local || offlineOnly?.checked ? { offlineOnly: true } : {}),
+      };
+    }
+    if (pdkTag) {
+      populatePdkTags(pdkTag);
+      pdkTag.onchange = () => {
+        offlineOnly.disabled = pdkTag.selectedOptions[0]?.dataset.localOnly === '1';
+        if (offlineOnly.disabled) offlineOnly.checked = true;
+      };
+    }
     function resetPreview() {
       preview = null;
       submit.disabled = true;
@@ -1453,7 +1777,7 @@
       try {
         const result = await post({ action: 'synthesizeExternalLibrary', projectId: project() || '',
           sourceDocs: found.sourceDocs, existingSkillNames: found.skills.filter((s) => !s.aiGenerated).map((s) => s.name),
-          confirmed: true });
+          ...externalPdkOptions(), confirmed: true });
         if (!current() || preview !== found) return;
         const merged = mergeExternalSynthesis(found, result);
         results.innerHTML = externalLibraryResults(merged, target);
@@ -1488,6 +1812,41 @@
       void inspectFolder();
     }
     return form;
+  }
+  const isPdkTag = (t) => typeof t === 'string' && /^pdk:/i.test(t) && t.length > 4;
+  function pdkTagKey(t) {
+    const code = t.slice(4).trim().toUpperCase();
+    return 'PDK:' + (['COMMON', '工艺无关'].includes(code) ? '通用' : code);
+  }
+  function localPdkTags() {
+    return new Set([...registryEntries('pdk'), state.projectProfile?.targetPdk]
+      .filter((p) => p?.visibility === 'local_only').map((p) => pdkTagKey('PDK:' + p.code)));
+  }
+  const otherTags = (tags, selected) => selected ? tags.filter((t) => t !== selected) : tags;
+  function pdkTagSelector(label = '适用工艺') {
+    return `<label class="form-group"><span>${h(label)}</span><select name="pdkTag">
+      ${option('', '未标工艺', '')}${option('PDK:通用', 'PDK:通用')}</select></label>`;
+  }
+  function populatePdkTags(select, selected = '', projectTag = '') {
+    const localTags = localPdkTags();
+    const tags = activePdkProfiles().filter((p) => p.code).map((p) => 'PDK:' + p.code);
+    // Preserve the visibility of bound and historical PDKs even after archival.
+    for (const value of new Set([...tags, selected, projectTag])) {
+      if (!value || value === 'PDK:通用') continue;
+      const local = localTags.has(pdkTagKey(value));
+      const opt = new Option(value + (local ? ' · 仅本机' : ''), value);
+      if (local) opt.dataset.localOnly = '1';
+      select.add(opt);
+    }
+    select.value = selected;
+  }
+  function previewPdkBadge(c) {
+    const target = state.projectProfile?.targetPdk?.code;
+    const source = card(c.id);
+    const tags = (c.tags?.length ? c.tags : source?.tags || []).filter(isPdkTag).map(pdkTagKey);
+    if (tags.includes('PDK:通用') || (target && tags.includes(pdkTagKey('PDK:' + target)))) return '';
+    return c.crossPdk || source?.crossPdk || (target && tags.length)
+      ? tag('⚠ 跨工艺参考', 'warn') : '';
   }
   function coreRouteGroups(initialSnapshot) {
     const groups = [
@@ -2624,6 +2983,233 @@
     picker.disabled = !state.project;
   }
   $('project').addEventListener('blur', syncProjectPicker);
+  function updateProfileChip() {
+    let chip = $('profileChip');
+    if (!chip) {
+      chip = document.createElement('button');
+      chip.type = 'button';
+      chip.id = 'profileChip';
+      chip.className = 'ghost mini pmic-profile-chip';
+      chip.dataset.do = 'openProjectProfile';
+      chip.setAttribute('aria-haspopup', 'dialog');
+      $('goalWrap').after(chip);
+    }
+    chip.hidden = !project();
+    const profile = state.projectProfile, code = profile?.targetPdk?.code;
+    const alerts = [profile?.pdkUpdateAvailable && '有新版工艺待核',
+      state.cadenceWatch?.status === 'changed' && 'Cadence 库有变更'].filter(Boolean);
+    chip.classList.toggle('has-update', !!alerts.length);
+    chip.textContent = '🧬 ' + (code || '工艺/档案');
+    chip.title = ['项目档案', code, ...alerts].filter(Boolean).join(' · ');
+    chip.setAttribute('aria-label', chip.title);
+  }
+  function targetPdkSelect(profiles, selected = '') {
+    return `<select name="targetPdkId" aria-label="目标工艺库">${option('', '不指定工艺', selected)}${profiles.map((p) =>
+      option(p.id, [p.code, p.name, 'R' + p.rev, p.archived && '已归档',
+        p.visibility === 'local_only' && '仅本机'].filter(Boolean).join(' · '), selected)).join('')}</select>`;
+  }
+  function pdkRevisionLabel() {
+    const rev = state.projectProfile?.latestPdkRev;
+    return rev ? `有新版 R${rev} 待核` : '有新版待核';
+  }
+  const cadenceChecks = pmic ? new Map() : null;
+  const cadenceBusy = pmic ? new Set() : null;
+  const profileWritable = () => !projectReadOnly() && canApproveKnowledge();
+  function cadenceIdentity() {
+    return state.projectCadence?.environmentIdentity || state.projectProfile?.environmentIdentity;
+  }
+  function cadenceDiff(watch) {
+    const changes = [
+      ['+ 新增', watch.addedCells], ['~ 修改', watch.modifiedCells],
+      ['− 移除', watch.removedCells], ['本机导出原件更新', watch.changedLocalFiles],
+    ];
+    return changes.filter(([, rows]) => rows?.length).map(([label, rows]) =>
+      `<div><b>${label} ${rows.length}</b>　${rows.map((r) =>
+        h(typeof r === 'string' ? r : [r.name || r.title || r.reviewId, r.views?.join(' / ') || r.kind].filter(Boolean).join(' · '))).join('，')}</div>`).join('');
+  }
+  function cadenceStatus() {
+    const watch = state.cadenceWatch, changed = watch?.status === 'changed';
+    const mismatch = cadenceIdentity() && cadenceIdentity() !== state.cadenceEnv?.environmentIdentity;
+    const label = { changed: '发现变更', clean: '快照一致', error: '检测失败', unknown: '待核对',
+      env_mismatch: '环境已变化', unbound: '未绑定' }[watch?.status];
+    const status = mismatch ? '环境已变化，请重新切入并确认绑定' :
+      [label, watch?.summary, watch?.checkedAt && smallDate(watch.checkedAt)].filter(Boolean).join(' · ');
+    return `<div class="${changed || mismatch ? 'amber' : 'muted'}">${h(status || '尚未检测')}</div>
+      ${changed ? `<div class="pmic-cadence-diff">${cadenceDiff(watch)}</div>` : ''}
+      <div class="buttonbar">${mismatch ? '' : btn('checkCadenceUpdates', '🔄 检测库变更', '', 'secondary mini')}
+      ${changed && !mismatch && profileWritable() ? btn('acceptObservedScan', '确认同步快照', '', 'primary mini') : ''}</div>`;
+  }
+  function updateCadenceStatus() {
+    if ($('panel').open && $('profileCadenceStatus')) $('profileCadenceStatus').innerHTML = cadenceStatus();
+    const busy = cadenceBusy.has(project());
+    for (const button of document.querySelectorAll('[data-do=checkCadenceUpdates], [data-do=acceptObservedScan]')) {
+      button.disabled = busy;
+      if (button.dataset.do === 'checkCadenceUpdates') button.textContent = busy ? '正在检测…' : '🔄 检测库变更';
+    }
+  }
+  // Only an explicit profile open or a check button may initiate a scan. Never scan from bar/render/poll.
+  async function checkCadenceUpdates(force) {
+    const projectId = project(), epoch = projectEpoch, identity = cadenceIdentity();
+    if (!pmic || !projectId || !state.projectCadence?.lib || cadenceBusy.has(projectId)) return;
+    const matches = identity && identity === state.cadenceEnv?.environmentIdentity;
+    if (identity && !matches) {
+      if (force) tell('Cadence 环境已变化，请重新切入并确认绑定。');
+      return;
+    }
+    if (!force && (!matches || window.__awHasDraft?.() || state.cadenceWatch?.status === 'changed' ||
+      Date.now() - (cadenceChecks.get(projectId) || 0) < 120000)) return;
+    cadenceChecks.set(projectId, Date.now());
+    cadenceBusy.add(projectId);
+    updateCadenceStatus();
+    const current = () => !stopped && projectEpoch === epoch && project() === projectId &&
+      identity === cadenceIdentity() && (!identity || identity === state.cadenceEnv?.environmentIdentity);
+    try {
+      const result = await post({ action: 'checkCadenceUpdates', projectId, force });
+      if (!current() || result.projectId !== projectId) return;
+      state.cadenceWatch = result.cadenceWatch;
+      updateProfileChip();
+      if ($('inboxRows') && !$('choiceSpot').contains(document.activeElement)) renderInbox();
+      if (force && !$('profileCadenceStatus')?.closest('dialog[open]'))
+        toast(result.cadenceWatch?.summary || '库变更检测已完成。');
+    } catch (e) {
+      if (force && current()) tell(e.message);
+    } finally {
+      cadenceBusy.delete(projectId);
+      if (current()) updateCadenceStatus();
+    }
+  }
+  function profilePlan({ cardPlan, budgetImpact }) {
+    const { mandatoryCharsBefore, mandatoryCharsAfter, defaultBudget, fitsDefaultBudget, warnings } = budgetImpact;
+    const labels = { create: '新增', revise: '修订', activate: '启用', retire: '撤回', unchanged: '不变' };
+    const diff = Object.entries(labels).map(([key, label]) => {
+      const rows = cardPlan[key] || [];
+      if (!rows.length) return tag(label + ' 0');
+      return `<details ${key === 'unchanged' ? '' : 'open'}><summary>${label} ${rows.length}</summary>
+        ${rows.map((c) => `<div>${h(c.title || c.slotKey)} ${c.rev ? '· R' + h(c.rev) : ''}</div>`).join('')}</details>`;
+    }).join('');
+    return `<h3>卡片变更预览</h3><div class="pmic-profile-plan">${diff}</div>
+      <div class="${fitsDefaultBudget ? '' : 'amber'}">必带字符　${h(mandatoryCharsBefore)} → <b>${h(mandatoryCharsAfter)}</b>
+        / ${h(defaultBudget)}（${fitsDefaultBudget ? '默认预算内' : '超出默认预算'}）</div>
+      ${(warnings || []).map((w) => `<small class="amber">${h(w)}</small>`).join('')}`;
+  }
+  function openProjectProfile(draft = null) {
+    if (!pmic || !project() || ($('panel').open && !discardPanel())) return;
+    const profile = state.projectProfile || {}, binding = state.projectCadence;
+    const selected = draft?.targetPdkId ?? profile.targetPdk?.id ?? '';
+    const attached = draft?.referenceLibIds ?? (profile.references || []).map((r) => r.id);
+    const pdks = activePdkProfiles(), refs = registryEntries('ref').filter((r) => !r.archived || attached.includes(r.id));
+    // Preserve the project's snapshot selection even when the global entry was archived.
+    if (selected && !pdks.some((p) => p.id === selected) && profile.targetPdk?.id === selected)
+      pdks.push({ ...profile.targetPdk, archived: true });
+    for (const r of profile.references || []) if (attached.includes(r.id) && !refs.some((x) => x.id === r.id))
+      refs.push({ ...r, archived: true });
+    const context = [binding?.lib, profile.topCell || binding?.topCell || binding?.cell, binding?.view].filter(Boolean).join(' / ');
+    const writable = profileWritable();
+    const body = `<div class="pmic-profile" id="projectProfile">
+      <section><div class="row"><h3>项目目标 · R${h(state.project.rev)}</h3>
+        ${btn('profileGoal', canEditGoal() ? '修订目标' : '查看目标', '', 'plain mini')}</div>
+        <div>${h(short(state.project.goal, 126))}</div></section>
+      <section><div class="row"><h3>目标工艺库（PDK）</h3>
+        ${profile.pdkUpdateAvailable ? tag(pdkRevisionLabel(), 'warn') : ''}</div>
+        ${profile.targetPdk ? `<small>已绑定 ${h(profile.targetPdk.code)} · R${h(profile.targetPdk.rev)}</small>` : ''}
+        ${targetPdkSelect(pdks, selected)}
+        <div class="buttonbar">${btn('profileRegister', '＋ 新建工艺库', 'pdk', 'plain mini')}
+          ${btn('previewProjectProfile', '预览变更', '', 'secondary mini')}</div></section>
+      <section><h3>Cadence 工程绑定与变更状态</h3><b>${h(context || '未绑定工程')}</b>
+        ${binding?.lib ? `<div id="profileCadenceStatus" aria-live="polite">${cadenceStatus()}</div>` : ''}
+        ${projectReadOnly() ? '' : btn('openCutIn', '⚡ 已有项目切入与接手', '', 'plain mini')}</section>
+      <section><div class="row"><h3>关联参考设计库</h3><small id="profileRefCount"></small></div>
+        <div class="pmic-profile-refs">${refs.map((r) => `<label class="check">
+          <input type="checkbox" name="referenceLibIds" value="${h(r.id)}" data-code="${h(r.pdkCode)}" ${attached.includes(r.id) ? 'checked' : ''}>
+          <span>${h([r.name || r.lib, r.pdkCode, r.archived && '已归档'].filter(Boolean).join(' · '))}
+            <span class="chip warn" hidden>跨工艺参考</span></span></label>`).join('') || '<small>还没有登记参考库</small>'}</div>
+        ${btn('profileRegister', '＋ 登记参考设计库', 'ref', 'plain mini')}</section>
+      </div><div id="profilePlan" role="status" class="stack compact" hidden></div>
+      ${writable ? '' : note('请由有知识审批权限的工程师确认应用变更。')}`;
+    let preview, previewSeq = 0;
+    const form = modal('项目档案', body, writable ? '确认应用' : '', async () => {
+      if (!preview || preview.key !== JSON.stringify(selection()) || preview.version !== revision())
+        throw Error('档案或卡片已变化，请重新预览。');
+      if (!profileWritable()) throw Error(readOnlyHint);
+      const current = guardUI();
+      const result = await mutation({ action: 'applyProjectProfile', ...preview.selection }, preview.rid);
+      if (!current()) return;
+      if (result.projectProfile) state.projectProfile = result.projectProfile;
+      if (result.cadenceWatch) state.cadenceWatch = result.cadenceWatch;
+      delete form.dataset.unsaved;
+      close();
+      const saved = await refresh(result.projectId, true, true);
+      if (project() === result.projectId) toast(saved ? '已应用项目档案，关联卡片已同步。' : '项目档案已保存，请刷新核对。');
+    }, true);
+    const plan = $('profilePlan'), confirm = $('confirmAction'), boxes = [...form.querySelectorAll('[name=referenceLibIds]')];
+    const selection = () => ({ targetPdkId: form.elements.targetPdkId.value,
+      referenceLibIds: boxes.filter((el) => el.checked).map((el) => el.value) });
+    const revision = () => JSON.stringify([state.version, state.projectProfile?.profileRev, state.projectProfile?.targetPdk?.rev,
+      ...['pdk', 'ref'].map((type) => registryEntries(type).map((e) => [e.id, e.rev, e.archived]))]);
+    function update() {
+      previewSeq++;
+      preview = null;
+      if (confirm) confirm.disabled = true;
+      plan.hidden = true;
+      const { targetPdkId, referenceLibIds } = selection();
+      const code = pdks.find((p) => p.id === targetPdkId)?.code;
+      for (const el of boxes) {
+        el.disabled = !el.checked && referenceLibIds.length >= 4;
+        el.closest('label').querySelector('.chip').hidden = !code || !el.dataset.code || el.dataset.code === code;
+      }
+      $('profileRefCount').textContent = referenceLibIds.length + ' / 4';
+      $('panelError').textContent = '';
+    }
+    form.previewProfile = async () => {
+      const current = guardUI(), seq = ++previewSeq, version = revision(), fields = selection();
+      if (confirm) confirm.disabled = true;
+      plan.hidden = true;
+      preview = null;
+      $('panelError').textContent = '';
+      const result = await post({ action: 'previewProjectProfile', projectId: project(), ...fields });
+      if (!current() || seq !== previewSeq || result.projectId !== project()) return;
+      if (version !== revision()) throw Error('预览期间档案或卡片已变化，请重新预览。');
+      plan.innerHTML = profilePlan(result);
+      plan.hidden = false;
+      preview = { key: JSON.stringify(fields), selection: fields, version, rid: uid() };
+      if (confirm) confirm.disabled = false;
+      plan.scrollIntoView({ block: 'nearest' });
+    };
+    form.registerProfile = (type) => {
+      const fields = selection();
+      openRegistryEditor(type, {}, (entry) => {
+        if (type === 'pdk' && entry?.id) fields.targetPdkId = entry.id;
+        if (type === 'ref' && entry?.id && fields.referenceLibIds.length < 4) fields.referenceLibIds.push(entry.id);
+        openProjectProfile(fields);
+      });
+    };
+    form.addEventListener('change', update);
+    update();
+    if (draft) form.dataset.unsaved = '1';
+    if (binding?.lib) {
+      updateCadenceStatus();
+      void checkCadenceUpdates(false);
+    }
+  }
+  async function acceptObservedScan() {
+    if (!pmic || !project() || !profileWritable() || state.cadenceWatch?.status !== 'changed' || cadenceBusy.has(project())) return;
+    const projectId = project(), epoch = projectEpoch, form = $('profileCadenceStatus')?.closest('dialog[open] form');
+    if (form?.dataset.unsaved) return tell('请先应用档案修改，或放弃修改后再同步快照。');
+    if (form) form.inert = true;
+    try {
+      const result = await mutation({ action: 'applyProjectProfile', acceptObservedScan: true });
+      if (projectEpoch !== epoch || projectId !== project() || result.projectId !== projectId) return;
+      state.cadenceWatch = result.cadenceWatch;
+      if (result.projectProfile) state.projectProfile = result.projectProfile;
+      updateProfileChip();
+      updateCadenceStatus();
+      if ($('inboxRows') && !$('choiceSpot').contains(document.activeElement)) renderInbox();
+      const synced = await refresh(projectId, true, true);
+      if (epoch === projectEpoch) toast(synced ? '已同步 Cadence 快照。' : '快照已同步，请刷新核对。');
+    } finally {
+      if (form) form.inert = false;
+    }
+  }
   function bar() {
     const p = state.project;
     syncProjectPicker();
@@ -2648,6 +3234,7 @@
     $('goalChip').textContent = '目标 R' + (p?.rev || 1) + archLabel;
     $('goalChip').setAttribute('aria-label', (canEditGoal() ? '修订目标 R' : '查看共同目标 R') + (p?.rev || 1) + archLabel);
     $('goalInfo').textContent = p?.goal || '';
+    if (pmic) updateProfileChip();
     $('teamBadge').textContent = team.badge(state.collab);
     const connection = team.connection(state.collab);
     if (connection) {
@@ -2803,6 +3390,8 @@
       const existingGoal = target === 'goal' ? fields.goal.value : '';
       const wasUnsaved = form.dataset.unsaved;
       const projectId = instant ? '' : project();
+      // A new project has no ID yet for the backend to look up its local-only policy.
+      const targetPdk = instant && activePdkProfiles().find((p) => p.id === fields.targetPdkId?.value);
       const current = () => boundToProject(form) && (form.id !== 'panelForm' || $('panel').open);
       const stem = file.name.replace(/\.[^.]+$/, '').trim();
       const controller = new AbortController();
@@ -2894,6 +3483,10 @@
         const signal = controller.signal;
         signal.throwIfAborted();
         const payload = { action: 'ingestDocument', projectId, fileName: file.name, contentBase64, mode, existingGoal };
+        if (targetPdk) {
+          payload.pdkCode = targetPdk.code;
+          if (targetPdk.visibility === 'local_only') payload.offlineOnly = true;
+        }
         return task.detached ? bgPost(payload, signal) : post(payload, signal, { detachSession: () => task.detached });
       }
       task.promise = ingest();
@@ -3069,10 +3662,12 @@
     initDocUpload(form);
   }
   function newProjectForm() {
+    const pdks = pmic ? activePdkProfiles() : [];
     return `${docUpload('project', pmic ? '上传规格书 / Datasheet 自动提炼硬边界与指标' : '上传 Word / PDF 指标与交付需求自动整理')}
       ${field('项目名称', 'name', '', 80, '例如 电源管理平台', 0, true)}
       ${field('长期目标与不可越过的边界', 'goal', '', 12000, '希望最终交付什么？哪几条约束不能改变？', 3, true)}
-      ${docPreview}
+      ${docPreview}${pdks.length ? `<details class="pmic-project-pdk"><summary>目标工艺库（可选）</summary>
+        ${targetPdkSelect(pdks)}<small class="muted">如需仅本机提炼，请先选择仅本机工艺，再上传规格书。</small></details>` : ''}
       <fieldset class="team-domains project-type"><legend>项目类型</legend>
         <label class="check"><input name="projectType" type="radio" value="personal" checked>个人项目</label>
         <label class="check"><input name="projectType" type="radio" value="team">团队项目</label>
@@ -3111,6 +3706,7 @@
         action: 'project',
         name: projectName,
         goal: fd.get('goal'),
+        ...(pmic && fd.get('targetPdkId') ? { targetPdkId: fd.get('targetPdkId') } : {}),
         requestId: (form.dataset.rid ||= uid()),
       });
       if (pending) pending.creating = creation.catch(() => {});
@@ -3339,7 +3935,7 @@
   }
   const promoteButton = (c) => cardLibrary(c) === 'personal' && c.state !== 'retired'
     ? btn('promoteCard', '转入项目知识 →', c.id, 'mini secondary') : '';
-  const allowsPersonalCopy = (c) => !(pmic && ['target', 'question'].includes(c.kind));
+  const allowsPersonalCopy = (c) => !pmic || (!isRefInventoryCard(c) && !['target', 'question'].includes(c.kind));
   const canAbsorb = (c) => cardLibrary(c) === 'project' && c.state !== 'retired' && allowsPersonalCopy(c);
   const absorbButton = (c) => canAbsorb(c)
     ? btn('absorbCard', '← 吸收到本人知识', c.id, 'mini secondary') : '';
@@ -3724,6 +4320,14 @@
   // Build in priority order, preserving the service's newest-first order within each class.
   function inboxItems() {
     const items = [];
+    if (pmic && project()) {
+      if (state.cadenceWatch?.status === 'changed')
+        items.push({ kind: 'profile', source: 'drawing', id: 'cadence', title: 'Cadence 工程库有变更',
+          detail: state.cadenceWatch.summary || '核对单元与本机导出原件的变化' });
+      if (state.projectProfile?.pdkUpdateAvailable)
+        items.push({ kind: 'profile', source: 'specs', id: 'pdk', title: '目标工艺库 · ' + pdkRevisionLabel(),
+          detail: state.projectProfile.targetPdk?.code });
+    }
     for (const r of state.runs) {
       for (const step of r.steps) {
         if (step.state === 'asking' && step.pendingChoice)
@@ -3780,7 +4384,15 @@
       return `<article ${attrs} data-step="${h(step.id)}">${badge}${choiceCard(step, r, true)}</article>`;
     const key = 'inbox:' + kind + ':' + (c?.id || r?.id || item?.id || entry.id);
     let urgency, title, detail = '', buttons = '';
-    if (kind === 'stale') {
+    if (pmic && kind === 'profile') {
+      urgency = '待核对';
+      title = titleLink('openProjectProfile', entry.title, entry.id, 'inbox');
+      detail = entry.detail;
+      const sync = entry.id === 'cadence' && profileWritable() &&
+        (!cadenceIdentity() || cadenceIdentity() === state.cadenceEnv?.environmentIdentity);
+      buttons = sync ? btn('acceptObservedScan', '确认同步快照', '', 'secondary mini') :
+        btn('openProjectProfile', entry.id === 'pdk' ? '核对新版工艺' : '查看变更', entry.id, 'secondary mini');
+    } else if (kind === 'stale') {
       urgency = '阻塞';
       title = titleLink('card', c.code + ' · ' + c.title + ' 需复查', c.id, 'inbox');
       detail = c.staleReasons?.[0]?.replace(/（K-[a-f0-9]{32}）/gi, '');
@@ -4157,7 +4769,7 @@
       const evidence = ['作业 ' + matchedRun.id, delivered?.id].filter(Boolean).join(' · ');
       return { block, matchedRun, tier, evidence };
     }
-    const experience = state.cards.find((c) => c.state !== 'retired' && isProjectExperience(c) &&
+    const experience = state.cards.find((c) => c.state !== 'retired' && !isRefInventoryCard(c) && isProjectExperience(c) &&
       (mentions(c.title) || mentions(c.tags) || inExcerpt(c.excerpt)));
     if (!experience) return { block, tier: 'pending' };
     return { block, tier: experience.stale || experience.state === 'draft' ? 'recheck' : 'designed',
@@ -4247,7 +4859,7 @@
         `当前有 ${count} 条待核规格与硬边界，一键批量查重采纳后可自动随附至后续每轮 AI 设计。`,
         btn('pendingSpecs', '去批量验核 →', '', 'secondary mini'));
     } else if (!reviewData.items.length && !reviewData.sandboxes?.length &&
-        (covered || state.cards.some((c) => isProjectExperience(c) && c.state !== 'retired'))) {
+        (covered || state.cards.some((c) => !isRefInventoryCard(c) && isProjectExperience(c) && c.state !== 'retired'))) {
       add('🔬 建立首份电路参数 / 波形验证沙盒稿',
         '已完成架构与模块方案推导，可将关键器件参数或 Spectre 仿真 CSV 录入图纸沙盒留证对比。',
         btn('relayFirstSandbox', '新建验证沙盒 →', '', 'secondary mini'));
@@ -4332,8 +4944,9 @@
   }
   function cockpitOverview() {
     const binding = state.projectCadence;
-    const context = [binding?.lib, binding?.cell, binding?.view].filter(Boolean).join(' / ');
-    return `${context ? `<div class="cadence-context"><span>Cadence · 当前模块</span><b>${h(context)}</b></div>` : ''}
+    const context = [binding?.lib, state.projectProfile?.topCell || binding?.topCell || binding?.cell, binding?.view].filter(Boolean).join(' / ');
+    return `${context ? `<div class="cadence-context"><span>Cadence · 当前模块</span><b>${h(context)}</b>
+      ${binding?.lib ? btn('checkCadenceUpdates', '🔄 检测库变更', '', 'plain mini') : ''}</div>` : ''}
       <nav class="pmic-lifecycle-strip" id="lifecycleStrip" aria-label="芯片正向研发进度总览"></nav>
       <div class="pmic-cockpit-grid">
         <div class="stack cockpit-col" id="cockpitLeft">
@@ -5550,11 +6163,59 @@
       filterChip('libFilter', label, counts[key], key, libraryFilter)).join('');
     return `<div class="filters" id="libraryFilters" role="group" aria-label="知识分区">${buttons}</div>`;
   }
+  let pdkRegistryOpen = false, memPdkFilter = '';
+  function registryButton() {
+    const count = registryEntries('pdk').length + registryEntries('ref').length;
+    return `<button type="button" id="openPdkRegistryBtn" class="secondary" data-do="openPdkRegistry"
+      aria-expanded="${pdkRegistryOpen}">🧬 工艺库与参考设计库 (${count})</button>`;
+  }
+  function filterByPdk(cards) {
+    const codes = new Map(registryEntries('pdk').map((p) => [pdkTagKey('PDK:' + p.code), 'PDK:' + p.code]));
+    for (const c of state.cards) for (const t of c.tags || []) if (isPdkTag(t)) {
+      const key = pdkTagKey(t);
+      if (!codes.has(key)) codes.set(key, t);
+    }
+    let strip = $('memPdkFilters');
+    if (!codes.size) {
+      strip?.remove();
+      memPdkFilter = '';
+      return cards;
+    }
+    const current = state.projectProfile?.targetPdk?.code;
+    const currentKey = current && pdkTagKey('PDK:' + current);
+    const choices = new Map([['', '全部']]);
+    if (current) choices.set('current', '当前项目工艺');
+    for (const [key, label] of codes) if (key !== 'PDK:通用') choices.set(key, label);
+    choices.set('PDK:通用', '通用 (PDK:通用)');
+    choices.set('untagged', '未标工艺');
+    if (!choices.has(memPdkFilter)) memPdkFilter = '';
+    if (!strip) {
+      $('memCatFilters').insertAdjacentHTML('beforebegin',
+        '<div class="filters" id="memPdkFilters" role="group" aria-label="适用工艺"></div>');
+      strip = $('memPdkFilters');
+    }
+    const counts = new Map([['', 0]]);
+    const selected = memPdkFilter === 'current' ? currentKey : memPdkFilter;
+    const shown = cards.filter((c) => {
+      const tags = new Set((c.tags || []).filter(isPdkTag).map(pdkTagKey));
+      if (!tags.size) tags.add('untagged');
+      if (matchesStatus(c, filter)) {
+        counts.set('', counts.get('') + 1);
+        for (const t of tags) counts.set(t, (counts.get(t) || 0) + 1);
+      }
+      return !selected || tags.has(selected);
+    });
+    counts.set('current', counts.get(currentKey));
+    strip.innerHTML = [...choices].map(([key, label]) =>
+      filterChip('memPdkFilter', label, counts.get(key) || 0, key, memPdkFilter)).join('');
+    return shown;
+  }
   function memoryPage() {
-    const folder = pmic ? btn('openExternalLibrary', '📁 导入知识库 / 技能文件夹', 'memory', 'secondary') : '';
+    const folder = pmic ? registryButton() + btn('openExternalLibrary', '📁 导入知识库 / 技能文件夹', 'memory', 'secondary') : '';
+    const tabs = pmic ? libraryTabs() + (pdkRegistryOpen ? pdkRegistryPanel() : '') : '';
     if (pmic && inArchive()) {
       return heading('知识库', '结项时封存的架构与知识仅供查阅。提取到当前项目或本人库时，需重新核实适用条件。',
-        folder + skillLibraryButton() + (project() ? '' : btn('project', '＋ 新建知识项目', '', 'primary'))) + libraryTabs() + archivePage();
+        folder + skillLibraryButton() + (project() ? '' : btn('project', '＋ 新建知识项目', '', 'primary'))) + tabs + archivePage();
     }
     const coreFilters = '<div class="filters" id="libraryFilters" role="group" aria-label="知识归属"></div>';
     return (
@@ -5567,7 +6228,7 @@
           btn('previous', pmic ? '从已有成果摘取经验' : '从已有成果摘取', '', 'ghost') + btn('newPersonalCard', '＋ 新建本人知识', '', 'secondary') +
           btn('newCard', pmic ? '＋ 新建项目经验' : '＋ 新建项目知识', '', 'primary'),
       ) +
-      (pmic ? libraryTabs() : '') + proposalPanel('memory') +
+      tabs + proposalPanel('memory') +
       (pmic ? `<section class="panel specs-deck-panel" id="memDeckPanel">
         <div class="filters" id="memCatFilters" role="group" aria-label="经验类型"></div>
         <div class="tools-row"><input id="lookup" type="search" aria-label="检索知识" maxlength="200" placeholder="检索标题、内容、标签、来源或编号" value="${h(search)}"></div>
@@ -5621,6 +6282,7 @@
     }
     if (libraryFilter !== 'all') candidates = candidates.filter((c) => cardLibrary(c) === libraryFilter);
     if (pmic) {
+      candidates = filterByPdk(candidates);
       const relevant = candidates.filter((c) => matchesStatus(c, filter));
       $('memCatFilters').innerHTML = Object.entries({ '': '全部', ...knowledgeKinds }).map(([k, label]) => {
         const count = k ? relevant.filter((c) => c.kind === k).length : relevant.length;
@@ -5672,6 +6334,11 @@
         throw Error('规格与边界条目最多填写 23 个自定义标签（系统自动保留「规格基线」标记）。');
       tags = baselineTags(tags);
     } else if (pmic && ['rule', 'note'].includes(kind)) tags = reusableTags(tags);
+    if (pmic && !spec && fd.get('pdkTag')) {
+      const selected = fd.get('pdkTag');
+      if (!tags.includes(selected)) tags.push(selected);
+      if (tags.length > 24) throw Error('含工艺标签在内，知识卡最多填写 24 个标签。');
+    }
     return { kind, title: fd.get('title'), body: fd.get('body'), scope: fd.get('scope'), source: fd.get('source'), tags };
   }
   function auditMarkup(a, library, allowMerge, editorKinds, spec) {
@@ -5808,6 +6475,11 @@
       ? `吸收后保留原项目卡 ${original.code}。请去除特定项目保密代号并核对跨项目通用条件；可直接存为本人待核草稿，或查重后与既有本人经验融合升版。`
       : `转入后保留 ${original.code} 本人知识原卡。请核对项目适用条件，查重前请去除私人信息。`);
     const ownership = spec ? '<div class="cardline">' + tag('本项目规格与边界', 'info') + '</div>' : libraryChoices(c, !!original || reviewExtraction);
+    const tags = c.tags || hint.tags || [];
+    const existingPdk = pmic && !spec && tags.find(isPdkTag);
+    const targetCode = pmic && !spec && !id && !original && !existingPdk && state.projectProfile?.targetPdk?.code;
+    const defaultPdk = targetCode ? 'PDK:' + targetCode : '';
+    const tagInput = field('标签，以逗号分隔', 'tags', otherTags(tags, existingPdk).join('，'), 840, '例如 电源，启动，量测');
     const mergeNote = prefill ? note(`融合预览 · ${draft.code} → ${c.code}。核对内容与依据后保存升版，源卡不会自动撤回。保存后可撤回 ${draft.code}。`) : '';
     const body = `${mergeNote}${conversion ? note(conversion) : ''}${hint.warning ? note(hint.warning, true) : ''}${ownership}
  ${warning}${pmic && (id || original) && initialKind !== selectedKind ? note('原类型不再用于工程知识库。保存前请确认新的知识类型。', true) : ''}
@@ -5821,7 +6493,7 @@
    spec ? '例如 VIN = 2.25~5.5V, TJ = -40~125°C, PWM 模式' : '适用版本、工况、不可外推的范围', 2)}
  ${field(spec ? '规格书页码与来源定位' : '依据与定位', 'source', c.source || '', 2000,
    spec ? '例如 TI-TPS628303.pdf · [p.4] / 立项需求书表 2' : '文件版次、页码、工单、证据编号', 2)}
- ${field('标签，以逗号分隔', 'tags', (c.tags || hint.tags || []).join('，'), 840, '例如 电源，启动，量测')}
+ ${pmic && !spec ? `<div class="cols">${tagInput}${pdkTagSelector()}</div>` : tagInput}
  <section class="card-audit">
    ${btn('auditCard', 'AI 分析分类与查重校验', '', 'secondary', 'id="auditCardBtn" aria-controls="cardAuditBox"')}
    <div id="cardAuditBox" role="status" aria-atomic="true"></div>
@@ -5910,6 +6582,8 @@
     );
     const fields = f.elements, box = $('cardAuditBox'), trigger = $('auditCardBtn'), mergeBox = $('cardMerge');
     const library = () => spec ? 'project' : fields.library?.value || cardLibrary(c);
+    let useProjectPdk = !!defaultPdk;
+    if (fields.pdkTag) populatePdkTags(fields.pdkTag, existingPdk || '', defaultPdk);
     const override = $('cardConflictOverride');
     function revealConflict() {
       if (!override || library() !== 'project' || fields.active.disabled || !approver) return;
@@ -5928,12 +6602,22 @@
       return library() === 'personal' || canApproveKnowledge() || (target?.shared && canProposeKnowledge());
     };
     const share = $('cardShare'), submit = $('confirmAction');
+    function syncShare() {
+      if (!fields.shared) return;
+      const localTags = pmic && localPdkTags();
+      const local = pmic && (fields.pdkTag?.selectedOptions[0]?.dataset.localOnly === '1' ||
+        tags.includes('NDA:仅本机') || listText(fields.tags.value).some((t) =>
+          t === 'NDA:仅本机' || (isPdkTag(t) && localTags.has(pdkTagKey(t)))));
+      fields.shared.disabled = fields.active.disabled || !canApproveKnowledge() || local;
+      if (local) fields.shared.checked = false;
+    }
     // Keep the normal save first in DOM order so Enter always submits the edited fields.
     if (original) submit.insertAdjacentHTML('afterend',
       '<button type="submit" class="secondary" id="convertKnowledgeCard" formnovalidate title="直接复制原卡，保留原卡版本">一键直接存为待核草稿</button>');
     function updateLibrary() {
       hideConflict();
       const personal = library() === 'personal';
+      if (useProjectPdk) fields.pdkTag.value = personal ? '' : defaultPdk;
       const draftOnly = reviewExtraction || (!!original && !mergeTarget);
       for (const radio of f.querySelectorAll('[name=library]')) {
         radio.disabled = !!mergeTarget || ((!!original || reviewExtraction) && !radio.checked) ||
@@ -5955,7 +6639,7 @@
       else if (shared) share.innerHTML = note(mergeTarget ? '结合升版后将同步给团队。' : '已共享，修订或撤回会同步给团队。');
       else {
         share.innerHTML = check('shared', '同步给协同团队（核实后生效，未共享的项目依据一并同步）', !draftOnly && !mergeTarget);
-        fields.shared.disabled = draftOnly;
+        syncShare();
       }
       for (const ref of f.querySelectorAll('[name=ref]')) {
         ref.disabled = (personal && ref.dataset.library !== 'personal') || ref.value === mergeTarget?.id;
@@ -5974,6 +6658,8 @@
       if (box.textContent) box.textContent = '内容已变更，请重新查重。';
     }
     f.addEventListener('input', (e) => {
+      if (e.target.name === 'pdkTag') useProjectPdk = false;
+      if (pmic && ['pdkTag', 'tags'].includes(e.target.name)) syncShare();
       if (e.target.name === 'library') {
         updateLibrary();
       }
@@ -5981,7 +6667,7 @@
       if (mergeTarget && ['title', 'body', 'scope', 'source', 'kind'].includes(e.target.name))
         fields.active.checked = false;
       if (e.target.name === 'active') updateLabel();
-      if (['library', 'title', 'body', 'scope', 'source', 'tags', 'kind'].includes(e.target.name)) invalidate();
+      if (['library', 'title', 'body', 'scope', 'source', 'tags', 'pdkTag', 'kind'].includes(e.target.name)) invalidate();
     });
     trigger.onclick = async () => {
       if (!boundToProject(f)) return tell(projectHint);
@@ -6021,7 +6707,9 @@
           refreshReasons?.();
           if (mergeTarget) fields.active.checked = false;
         }
-        if (audit.suggestedTags) fields.tags.value = (pmic ? reusableTags(audit.suggestedTags) : audit.suggestedTags).join('，');
+        if (audit.suggestedTags) fields.tags.value = (pmic ? otherTags(reusableTags(audit.suggestedTags),
+          fields.pdkTag?.value) : audit.suggestedTags).join('，');
+        if (pmic) syncShare();
         if (!spec && fields.library && !original && !reviewExtraction && !mergeTarget && library() !== 'personal' && Object.hasOwn(libraries, audit.suggestedLibrary) &&
             library() !== audit.suggestedLibrary) {
           fields.library.value = audit.suggestedLibrary;
@@ -6035,7 +6723,8 @@
             target.state !== 'active' || target.stale || cardLibrary(target) !== library())
           return tell('拟结合的' + libraries[library()] + '已变化，请重新查重。');
         preMergeSnapshot = {
-          values: ['title', 'body', 'scope', 'source', 'kind', 'tags', 'reason'].map((key) => [key, fields[key].value]),
+          values: ['title', 'body', 'scope', 'source', 'kind', 'tags', 'reason', ...(fields.pdkTag ? ['pdkTag'] : [])]
+            .map((key) => [key, fields[key].value]),
           checked: [...f.querySelectorAll('[name=pinned], [name=ref]')].map((el) => [el, el.checked]),
           active: fields.active.checked,
           shared: fields.shared?.checked,
@@ -6048,7 +6737,8 @@
         fields.body.value = m.body;
         fields.scope.value = m.scope;
         fields.source.value ||= target.source || '';
-        fields.tags.value = (spec ? m.tags.filter((t) => t !== '规格基线').slice(0, 23) : m.tags).join('，');
+        fields.tags.value = (spec ? m.tags.filter((t) => t !== '规格基线').slice(0, 23) :
+          otherTags(m.tags, fields.pdkTag?.value)).join('，');
         fields.title.value = m.title;
         fields.title.dispatchEvent(new Event('input', { bubbles: true }));
         fields.reason.value ||= m.summary || '融合补充知识';
@@ -6077,7 +6767,7 @@
           mergeBox.replaceChildren();
           $('panelError').textContent = '';
           updateLibrary();
-          if (fields.shared) fields.shared.checked = !!snapshot.shared;
+          if (fields.shared && !fields.shared.disabled) fields.shared.checked = !!snapshot.shared;
           fields.body.focus();
         };
         updateLibrary();
@@ -6577,7 +7267,8 @@
   const flowChoice = (k, id, on, s) =>
     `<label class="check"><input type="checkbox" value="${h(id)}" name="${k}" ${on ? 'checked' : ''}><span>${h(s)}</span></label>`;
   function canDistillNote(c) {
-    return c?.state === 'draft' && c.origin === 'human' && !c.stale && (!pmic || isProjectExperience(c));
+    return c?.state === 'draft' && c.origin === 'human' && !c.stale &&
+      (!pmic || (!isRefInventoryCard(c) && isProjectExperience(c)));
   }
   function flowNotes(selected) {
     const drafts = state.cards.filter(canDistillNote);
@@ -7101,7 +7792,7 @@
    <span class="model-label" data-channel="${h(s.resolvedModel.provider)}">${h(s.modelLabel)}</span></summary>
    ${pmic ? badges(s.preloadedSkills, '已预载', 'ok') + badges(s.availableSkills, '可调用', 'info') : ''}
    <div class="meter"><i style="width:${Math.min(100, (s.used * 100) / s.budget)}%"></i></div>${clamp(s.goal, 'preview:' + data.digest + ':' + i, 4, 'p')}
-   <div class="summaries">${s.selected.map((c) => `<div class="row tight">${sourceBadge(c)}<span>${h((card(c.id)?.code || '知识') + ' R' + c.rev + ' · ' + c.title)}</span><span class="mint">${h(c.why)}</span></div>`).join('')}</div>
+   <div class="summaries">${s.selected.map((c) => `<div class="row tight">${sourceBadge(c)}${pmic ? previewPdkBadge(c) : ''}<span>${h((card(c.id)?.code || '知识') + ' R' + c.rev + ' · ' + c.title)}</span><span class="mint">${h(c.why)}</span></div>`).join('')}</div>
    ${s.text ? `<details><summary>查看实际知识包和指纹</summary><pre class="word">${h(s.text)}</pre><div class="mono">${h(s.digest)}</div></details>` : ''}
    <details><summary>为什么没带入 · ${s.omitted.length}</summary><div class="sourceList">${s.omitted.map((c) => `<div class="lineage">${sourceBadge(c)}${h((card(c.id)?.code || '知识') + ' · ' + short(c.title, 95))}<div class="muted">${h(c.reason)}</div></div>`).join('')}</div></details></details>`;
       })
@@ -8789,6 +9480,7 @@
   function hasOtherDraft() {
     const fields = $('firstProject')?.elements;
     return ingestingOrCreating() || !!(fields?.name.value.trim() || fields?.goal.value.trim()) ||
+      (pmic && !!fields?.targetPdkId?.value) ||
       !!draftText.trim() || hasFlowDraft() || choiceDrafts.size > 0 ||
       ($('panel').open && !!$('panelForm')?.dataset.unsaved);
   }
@@ -8800,6 +9492,10 @@
   }
   window.__awHasDraft = hasDraft;
   function resetMemoryFilters(status = 'all') {
+    if (pmic) {
+      pdkRegistryOpen = false;
+      memPdkFilter = '';
+    }
     search = '';
     kind = '';
     libraryFilter = pmic ? 'project' : 'all';
@@ -9302,7 +9998,8 @@
           return current() && id === pid;
         }
       }
-      if (background && !pendingRender) {
+      const registryChanged = pmic && page === 'memory' && JSON.stringify(prev.pdkRegistry) !== JSON.stringify(state.pdkRegistry);
+      if (background && !pendingRender && !registryChanged) {
         if (sameReport || (inArchive() && JSON.stringify(prev.archiveStats) === JSON.stringify(state.archiveStats)) ||
             (page === 'review' && !cardsChanged && prev.project?.rev === state.project?.rev &&
               !sourcesChanged && drawingOptionsSignature(prevReviews) === drawingOptionsSignature(rd) &&
@@ -9426,6 +10123,24 @@
         if (current()) toast(result.cleared ? '协同密钥库已清理，请重新配对。' : '协同密钥库无需清理。');
         return;
       }
+      case 'openProjectProfile':
+        if (pmic) return openProjectProfile();
+        return;
+      case 'profileGoal':
+        if (pmic && discardPanel()) return goalEdit();
+        return;
+      case 'profileRegister':
+        if (pmic) return b.form?.registerProfile?.(key);
+        return;
+      case 'previewProjectProfile':
+        if (pmic) return b.form?.previewProfile?.();
+        return;
+      case 'acceptObservedScan':
+        if (pmic) return acceptObservedScan();
+        return;
+      case 'checkCadenceUpdates':
+        if (pmic) return checkCadenceUpdates(true);
+        return;
       case 'openCutIn':
         if (pmic && !ingestingOrCreating() && (!$('panel').open || discardPanel()))
           return assistant.openCutInModal({ existingProject: key !== 'new' && !!project() });
@@ -9849,8 +10564,26 @@
         resetMemoryFilters('draft');
         if (pmic && key === 'personal') libraryFilter = key;
         return nav('memory');
+      case 'openPdkRegistry':
+        if (pmic) {
+          pdkRegistryOpen = !pdkRegistryOpen;
+          render();
+          $('openPdkRegistryBtn')?.focus({ preventScroll: true });
+        }
+        return;
+      case 'pdkRegistryAction':
+        if (pmic) return handleRegistryAction(b);
+        return;
+      case 'memPdkFilter':
+        if (pmic) {
+          memPdkFilter = key;
+          limit = 32;
+          return listCards();
+        }
+        return;
       case 'libFilter':
         if (pmic) {
+          pdkRegistryOpen = false;
           if (!project() && key !== 'archive') return newProject();
           resetMemoryFilters();
           libraryFilter = key;
@@ -10141,6 +10874,7 @@
     getRun: (id) => get('run', { id }),
     openSignalFlowSynthesizer: (opts) => openSignalFlowModal(opts),
     openExternalLibrary: (opts) => openExternalLibraryModal(opts),
+    registryScan,
     focusTeamItem: async ({ kind, id } = {}) => {
       if (id && kind === 'proposal') return proposalAction('teamProposalFocus', id);
       if (id && kind === 'takeover') return team.action('teamTakeoverFocus', id);
