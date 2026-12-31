@@ -1633,7 +1633,13 @@ class Desk:
                         need(excerpt and digest(excerpt)==t["sourceDigest"], "资料摘录指纹已改变，暂停执行")
                         source_text+="\n只读资料摘录\n"+json.dumps(
                             dict(label=t["evidenceLabel"], version=t["evidenceVersion"],text=excerpt),ensure_ascii=False)
-                    prompt, sch = team.assignment(t, self.prior(t), source_text)
+                    peers = [
+                        m["worker"] for m in self.members(t)
+                        if m["phase"] == "work" and m["id"] != t["id"] and m["deps"] == t["deps"]
+                    ] if t.get("coreRun") and t["phase"] == "work" else []
+                    prompt, sch = team.assignment(
+                        t, self.prior(t), source_text, peers=peers, slim_prior=bool(getattr(self, "slim_prior", False))
+                    )
                     task = t.copy()
                 if task.get("coreRun"):
                     search = self.core_search

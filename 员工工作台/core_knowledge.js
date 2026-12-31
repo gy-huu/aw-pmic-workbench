@@ -2101,9 +2101,16 @@
         ? /版图|layout|寄生|过孔|匹配|金属|间距/i.test(text) ? 'layout'
           : /波形|瞬态|尖峰|跌落|振铃|psf|vcsv/i.test(text) ? 'waveform' : 'circuit'
         : selected;
+      const workers = choice === 'layout' ? ['layout', 'rd_floorplan', 'rd_interconnect', 'rd_parasitic']
+        : choice === 'waveform' ? ['design', 'rd_loop', 'rd_parasitic', 'rd_pvt']
+          : ['design', 'rd_power', 'rd_loop', 'rd_budget'];
+      if (choice === 'circuit') {
+        if (/保护|欠压|过流|过压|过温|时序|软启动|uvlo|ocp|ovp|otp/i.test(text)) workers.push('rd_protect');
+        if (/基准|带隙|偏置|温漂|静态电流|ldo|psrr|bgr|vref/i.test(text)) workers.push('rd_analog');
+      }
       return {
         projectId: project(), flow: 'design', deliveryTarget: 'analysis', task: text, accept: '',
-        researcher: choice === 'waveform' ? 'feasibility' : 'research', workers: [choice === 'layout' ? 'layout' : 'design'],
+        researcher: choice === 'waveform' ? 'feasibility' : 'research', workers: workers.slice(0, 5),
         include: [], exclude: [], notes: [], tags: [],
       };
     }

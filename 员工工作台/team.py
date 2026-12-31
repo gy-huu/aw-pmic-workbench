@@ -3,6 +3,7 @@
 from collections import deque
 import json
 from pathlib import Path
+import re
 
 staff = [
     ("lead", "青岚", "管理中心", "总控", "拆解目标、分配工作、判断何时要请人决定。"),
@@ -155,7 +156,62 @@ kind 仅取 lesson|decision|counterexample|rule|evidence|note。按以下字段�
 ```"""
 
 
-def _core_followup(t, fields):
+_PRIOR_BOUNDARY = re.compile(r"风险|待核|边界|反例|阈值|裕度|裕量|冲突|缺口|结论")
+_PRIOR_QUANTITY = re.compile(
+    r"\d|[=<>≤≥≈≠±×÷%℃°Ω]|(?<![A-Za-z])(?:[fpnuμµmkMG]?(?:V|A|W|F|H|Hz|s|Ohm)|dB|ppm)(?![A-Za-z])"
+)
+
+
+def compact_prior_text(text, limit=1100):
+    """Budget the prose only. Keep calculation fences intact for independent review."""
+    if not isinstance(text, str) or len(text) <= 1200:
+        return text
+
+    parts = re.split(r"(```aw-calc\b.*?```|~~~aw-calc\b.*?~~~)", text, flags=re.DOTALL)
+    blocks = dict.fromkeys(parts[1::2])
+    prose = "\n".join(parts[::2]).strip()
+    candidates = {}
+    in_summary = False
+    for index, line in enumerate(prose.splitlines()):
+        key = line.strip()
+        if not key:
+            in_summary = False
+            continue
+        if "【本岗交接摘要】" in key or "【核心结论】" in key:
+            in_summary = True
+        elif key.startswith(("#", "【")):
+            in_summary = False
+        if in_summary:
+            priority = 0
+        elif key.startswith("#") or _PRIOR_BOUNDARY.search(key):
+            priority = 1
+        elif _PRIOR_QUANTITY.search(key):
+            priority = 2
+        else:
+            priority = 3
+        if key not in candidates or priority < candidates[key][0]:
+            candidates[key] = (priority, index, line)
+
+    # Choose by priority, then restore the source order, counting newline separators.
+    selected = {}
+    remaining = limit
+    for _, index, line in sorted(candidates.values()):
+        if len(line) <= remaining:
+            selected[index] = line
+            remaining -= len(line) + 1
+    digest = "\n".join(selected[i] for i in sorted(selected)) if selected else prose[:limit]
+    digest += f"\n[…上游长文已自动提炼核心结论、算式与风险摘要，原文共 {len(text)} 字]"
+    return "\n".join([digest, *blocks])
+
+
+def compact_prior_map(t, prior, *, slim=False):
+    if not slim or not t.get("coreRun") or not isinstance(prior, dict):
+        return prior
+    limit = 2200 if t.get("phase") == "check" or t.get("coreTarget") == "architecture" else 1100
+    return {k: compact_prior_text(v, limit=limit) for k, v in prior.items()}
+
+
+def _core_followup(t, fields, *, slim=False):
     """Older queues stamp assign/result only. Track the contiguous input cycle, not result numbers."""
     versions = fields["输入版本"]
     aligned = False
@@ -190,10 +246,12 @@ def _core_followup(t, fields):
         raise ValueError("追问或退回的输入版本已变化，请核对当前交付。")
     fields["最新要求"] = recent.pop()["text"]
     fields["原交付"] = previous["text"]
+    if slim and t["mode"] == "ask" and len(previous["text"]) > 1800:
+        fields["原交付"] = compact_prior_text(previous["text"], limit=1600)
     fields["相关历史"] = [{"类型": e["kind"], "内容": e["text"][:1200]} for e in recent]
 
 
-def assignment(t, prior, source):
+def assignment(t, prior, source, *, peers=(), slim_prior=False):
     role = ROLES[t["worker"]]
     prompt = f"""你在一个由真人负责人和多个真实 AI 工作者组成的团队担任{role["name"]}，岗位是{role["role"]}。{role["brief"]}
 只完成本次明确的文本工作，并交付用户可使用的中文成果。直接解决问题，避免泛泛描述你将怎么做。不要虚构测试、数据来源、授权、执行情况、已验证或他人结论。
@@ -274,7 +332,7 @@ def assignment(t, prior, source):
         prompt += "\n关注本机独立算术核对记录，另查输入、单位换算和公式适用性。算术一致不能代替工程验证。"
     fields = {k: t[k] for k in ("id", "title", "goal", "accept", "phase")}
     fields["原始委派"] = t["mission"]
-    fields["输入工作成果"] = prior
+    fields["输入工作成果"] = compact_prior_map(t, prior, slim=slim_prior)
     fields["指定参考"] = source
     if t.get("coreRun"):
         fields["输入版本"] = t.get("coreInputs", {})
@@ -295,12 +353,21 @@ def assignment(t, prior, source):
         elif t.get("coreTarget") == "analysis" and mode != "ask":
             if t["phase"] == "work":
                 prompt = prompt.replace("通常不超过1100字。", "")
-                prompt += "\n本岗位建议 1500～5000 字，充分给出定量推导、表格与边界。"
+                if peers:
+                    prompt += "\n本轮多专员并行分工，开头先给 150 字内【本岗交接摘要】，正文仅聚焦本岗职责控制在 600～1600 字，给出定量推导、表格与边界，不重复同轮并行专员职责。"
+                else:
+                    prompt += "\n本岗位建议 1500～5000 字，充分给出定量推导、表格与边界。"
             elif t["phase"] == "check":
                 prompt = prompt.replace("，不超过600字", "")
                 prompt += "\n请在 report 中撰写完整《独立论证与专项分析结论》（建议 800～2400 字），汇总可靠结论、复算核对与待验证边界。"
         elif t["phase"] == "work":
             prompt += "\n本岗位输出控制在 1000 字内，完整保留条件、反例和需复验项。"
+        if t["phase"] == "work" and peers:
+            fields["同轮并行分工岗位"] = [
+                f"{ROLES[p]['name']}·{ROLES[p]['role']}({p})" if p in ROLES else p for p in peers
+            ]
+            if mode != "ask" and t.get("coreTarget") != "analysis":
+                prompt += "\n本轮多专员并行分工，开头先给 120 字内【本岗交接摘要】，仅聚焦本岗职责，不重复同轮并行专员内容。"
         if t["phase"] in ("summary", "manual") and mode != "ask":
             prompt += (
                 "\n作为知识岗，在 deliverable 中明确依据、适用条件、反例、取舍和复验触发条件。"
@@ -311,7 +378,7 @@ def assignment(t, prior, source):
             if t.get("coreTarget") == "cards":
                 prompt = prompt.replace("1500字以内，", "") + _CARDS
         if mode in ("ask", "return"):
-            _core_followup(t, fields)
+            _core_followup(t, fields, slim=slim_prior)
         elif t.get("coreCorrection"):
             fields["最新要求"] = t["coreCorrection"]
         return prompt + "\n工作包 JSON\n" + json.dumps(fields, ensure_ascii=False), schema

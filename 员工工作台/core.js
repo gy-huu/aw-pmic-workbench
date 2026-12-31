@@ -88,14 +88,16 @@
     stale: '需复查',
   };
   const flows = { design: '技术与研发', technical: '技术预研', distill: '整理意见' };
-  const roleIds = [
-    'architect',
-    'design',
-    'layout',
-    'rd_budget',
-    'rd_interface',
-    'rd_floorplan',
-    'rd_interconnect',
+  const roleIds = pmic
+    ? ['architect', 'design', 'rd_power', 'rd_loop', 'rd_analog', 'rd_protect', 'rd_budget', 'rd_interface',
+      'layout', 'rd_floorplan', 'rd_interconnect', 'rd_parasitic', 'rd_pvt']
+    : ['architect', 'design', 'layout', 'rd_budget', 'rd_interface', 'rd_floorplan', 'rd_interconnect'];
+  const squadPresets = [
+    ['power_drive', '⚡ 功率与驱动 4岗', ['design', 'rd_power', 'rd_protect', 'rd_budget']],
+    ['loop_analog', '📈 环路与基准 4岗', ['design', 'rd_loop', 'rd_analog', 'rd_budget']],
+    ['layout_pex', '🧱 版图与寄生 4岗', ['layout', 'rd_floorplan', 'rd_interconnect', 'rd_parasitic']],
+    ['wave_pvt', '🔬 波形与角落 4岗', ['design', 'rd_loop', 'rd_parasitic', 'rd_pvt']],
+    ['full_clinic', '🚀 全链路会诊 6岗', ['design', 'rd_power', 'rd_loop', 'layout', 'rd_parasitic', 'rd_pvt']],
   ];
   const names = pmic
     ? { home: '主控台', specs: '目标与规格', arch: '项目架构', review: '图纸与验证', flow: 'AI 作业', memory: '知识库', team: '团队协同' }
@@ -1516,6 +1518,10 @@
       ]],
       ['pmic-circuit', '电路设计与参数预算', [
         ['design', '昭明 · 电路实现', '子模块电路拓扑、器件参数推导与待验工况'],
+        ['rd_power', '钧雷 · 功率级与栅极驱动', '功率管尺寸/损耗折中、驱动强度与死区防直通'],
+        ['rd_loop', '澄波 · 环路补偿与瞬态', '小信号建模、零极点相位裕度与负载/输入阶跃恢复'],
+        ['rd_analog', '微澜 · 基准偏置与低功耗', '带隙基准、温漂失调、PSRR 与静态电流预算'],
+        ['rd_protect', '镇岳 · 保护阈值与时序', 'UVLO/OCP/OVP/OTP、软启动与多轨上下电状态机'],
         ['rd_budget', '衡岳 · 误差与功耗预算', '数量级、单位、精度/效率预算与补测判据'],
         ['rd_interface', '端宁 · 跨模块接口核查', '模块引脚信号、时序电平与上下游版本依赖'],
       ]],
@@ -1523,6 +1529,8 @@
         ['layout', '扶摇 · 版图物理实现', '功率大电流回路、对称匹配、面积与可制造性'],
         ['rd_floorplan', '疏影 · 布局与隔离规划', '模块摆位、开关噪声/热隔离与功率地回流路径'],
         ['rd_interconnect', '循迹 · 关键互连与寄生审查', 'SW/敏感走线寄生、过孔电流密度与可靠性检查'],
+        ['rd_parasitic', '析微 · 后仿寄生与热电', 'PEX 阻容感、IR-Drop/电迁移、热耦合与闩锁风险'],
+        ['rd_pvt', '观澜 · 极限工况与角落矩阵', 'PVT 工艺角组合、Monte Carlo 失配与必跑回归矩阵'],
       ]],
       ['pmic-verify', '独立复核与经验沉淀', [
         ['tech_challenge', '砚衡 · 独立复核与验算', '挑战设计假设、核验 aw-calc 公式与硬边界冲突'],
@@ -6585,7 +6593,10 @@
  ${pmic ? '<div class="row flow-step-title"><h2>② 分工与产出</h2><small id="sequenceInfo"></small></div>' + deliveryTargetPicker(d)
     : drawingPicker(d) + '</section><section class="panel"><div class="panel-head"><h2>分工与顺序</h2><small id="sequenceInfo"></small></div>'}
  <div class="stack compact"><label id="researchRow" class="form-group"><span>${pmic ? '预研岗 · 核对设计依据' : '技术中心 · 先形成依据'}</span><select name="researcher">${['research', 'feasibility'].map((id) => option(id, role(id).name + ' · ' + role(id).role + '　' + short(role(id).brief, 43), d.researcher)).join('')}</select></label>
- <div id="rdRow"><h3>${pmic ? '设计岗 · 按同版依据并行推导，选 1–3 岗' : '研发中心 · 同一版研究结果并行，选 1–3 岗'}</h3><div class="cols">${roleIds.map((id) => flowChoice('workers', id, d.workers.includes(id), role(id).name + ' · ' + role(id).role)).join('')}</div></div>
+ <div id="rdRow"><h3>${pmic ? '设计岗 · 多专员并行分工，选 1–6 岗（每岗自动按职责瘦身上下文）' : '研发中心 · 同一版研究结果并行，选 1–3 岗'}</h3>
+ ${pmic ? `<div class="row buttonbar" id="pmicSquadPresets" role="group" aria-label="一键多专员编组">
+   ${squadPresets.map(([key, label]) => btn('applySquadPreset', label, key, 'mini secondary')).join('')}</div>` : ''}
+ <div class="cols">${roleIds.map((id) => flowChoice('workers', id, d.workers.includes(id), role(id).name + ' · ' + role(id).role)).join('')}</div></div>
  <div id="graphPreview"></div></div></section>
  <section class="panel stack compact"><div class="panel-head"><h2>${pmic ? '③ 工作包与授权' : '哪些内容可以交给 AI'}</h2><small>${pmic ? '项目与本人知识' : '限当前项目'}</small></div>
  ${pmic ? drawingPicker(d) : ''}
@@ -6759,7 +6770,7 @@
       );
       $('sequenceInfo').textContent = rows.length + (analysis ? ' 岗 · 省去自动建卡汇总' : ' 岗 · 每岗每轮至多 6 步');
       for (const box of f.querySelectorAll('[name=workers]'))
-        box.disabled = !box.checked && d.workers.length >= 3;
+        box.disabled = !box.checked && d.workers.length >= (pmic ? 6 : 3);
       if (dis) $('flowNotes').open = true;
     }
     f.autoFitFormBudget = () => {
@@ -7718,7 +7729,8 @@
     };
     if (!current()) return;
     if (sandbox) {
-      const domain = { design: 'circuit', layout: 'layout', rd_floorplan: 'layout', rd_interconnect: 'layout',
+      const domain = { design: 'circuit', rd_power: 'circuit', rd_loop: 'circuit', rd_analog: 'circuit', rd_protect: 'circuit',
+        layout: 'layout', rd_floorplan: 'layout', rd_interconnect: 'layout', rd_parasitic: 'layout', rd_pvt: 'verification',
         architect: 'architecture', rd_budget: 'architecture', rd_interface: 'verification' }[step.worker];
       return sandboxEditor({ domain }, bound);
     }
@@ -9253,6 +9265,18 @@
       }
       case 'draftPlan':
         return draftPlan(b.form);
+      case 'applySquadPreset': {
+        const f = $('flowForm');
+        if (!pmic || !boundToProject(f)) return;
+        const preset = squadPresets.find(([id]) => id === key);
+        if (!preset) return;
+        for (const box of f.querySelectorAll('[name=workers]')) box.checked = preset[2].includes(box.value);
+        flowDirty = true;
+        updateDeliveryTarget(f);
+        f.autoFitFormBudget();
+        rememberTask();
+        return;
+      }
       case 'jumpFlowDetail':
         $('flowDetailPanel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         $('flowForm')?.elements.task?.focus({ preventScroll: true });

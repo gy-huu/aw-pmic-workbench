@@ -26,6 +26,12 @@ DESIGN = {
     "rd_budget",
     "rd_floorplan",
     "rd_interconnect",
+    "rd_power",
+    "rd_loop",
+    "rd_analog",
+    "rd_protect",
+    "rd_parasitic",
+    "rd_pvt",
 }
 UPSTREAM_LIMIT = 96000
 QUESTION_CHANGED = "追问时查阅的知识已变化。"
@@ -108,7 +114,7 @@ def order(flow, roles, delivery_target=None):
     final_roles = ["tech_challenge"] if analysis else ["tech_challenge", "knowledge"]
     work_count = len(roles) - len(final_roles)
     check(
-        work_count == 1 if flow == "technical" else 2 <= work_count <= 4,
+        work_count == 1 if flow == "technical" else 2 <= work_count <= 7,
         "核心任务阶段数不符合流程",
     )
     check(
@@ -205,7 +211,7 @@ def validate(spec, roster):
     string(spec["task"], 12000 if assigned else 4000)
     string(spec["accept"], 2000 if assigned else 1500, empty=True)
     steps = spec["steps"]
-    check(type(steps) is list and 1 <= len(steps) <= 6, "请核对核心步骤")
+    check(type(steps) is list and 1 <= len(steps) <= 9, "请核对核心步骤")
     check(
         all(type(s) is dict and STEP <= set(s) <= STEP | {"resolvedModel", "coreSkills", "corePreloads", "coreRefDigests"}
             and type(s["worker"]) is str for s in steps),

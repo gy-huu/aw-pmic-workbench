@@ -960,25 +960,33 @@ def module_label(binding):
 
 def build_cutin_preset_spec(project_id, preset, binding, note=""):
     _need(isinstance(preset, str) and preset in CUTIN_PRESETS, "专项类型无效。")
+    note = _text(note, 2000, "专项备注")
+    _need(not core_sysread._CREDENTIAL.search(core_sysread.normalized_for_scan(note)), "专项备注含有凭据。")
     if preset == "layout":
+        workers = ["layout", "rd_floorplan", "rd_interconnect", "rd_parasitic"]
         title = "局部版图寄生与匹配专项优化"
         default = "核查大电流路径寄生阻抗/电感、敏感节点屏蔽隔离、匹配器件对称性与过孔阵列裕量，给出改版检查清单。"
         accept = "明确版图层级走线/过孔/匹配/隔离改进项、关键测距与寄生控制判据及后仿回验工况。"
     elif preset == "waveform":
+        workers = ["design", "rd_loop", "rd_parasitic", "rd_pvt"]
         title = "仿真波形专项诊断"
         default = "定位瞬态尖峰、跌落、振荡或偏置异常的根因，区分电路参数与版图寄生影响并给出最小改动验证步骤。"
         accept = "给出异常机理拆解、待补观测节点/仿真工况清单与量化判据。"
     else:
         # shell_only provides the same editable template and never dispatches work.
+        workers = ["design", "rd_power", "rd_loop", "rd_budget"]
+        if re.search(r"保护|欠压|过流|过压|过温|时序|软启动|UVLO|OCP|OVP|OTP", note, re.I):
+            workers.append("rd_protect")
+        if re.search(r"基准|带隙|偏置|温漂|静态电流|LDO|PSRR|BGR|VREF", note, re.I):
+            workers.append("rd_analog")
+        workers = list(dict.fromkeys(workers))[:5]
         title = "局部电路专项优化"
         default = "核算关键工作点、环路/驱动裕量与极限 PVT 风险，给出可验证的参数调整方案与算式依据。"
         accept = "给出定量参数调整前后对比、关键角落（PVT）风险核查项及 aw-calc 复算式；不改写原始设计文件。"
-    note = _text(note, 2000, "专项备注")
-    _need(not core_sysread._CREDENTIAL.search(core_sysread.normalized_for_scan(note)), "专项备注含有凭据。")
     task = f"针对已有项目模块「{module_label(binding)}」开展{title}：{public_text(note, binding) or default}"
     return dict(projectId=project_id, flow="design", deliveryTarget="analysis", task=task, accept=accept,
                 researcher="feasibility" if preset == "waveform" else "research",
-                workers=["layout" if preset == "layout" else "design"])
+                workers=workers)
 
 
 # The first matching role is an interpretation of a name, never a measured function.

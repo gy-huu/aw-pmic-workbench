@@ -231,6 +231,12 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <li>只读扫描 <code>cds.lib</code> 或 <code>lib.defs</code>，选定库和单元，核对视图与保存版本。连接检查通过只说明环境可用。要核实器件尺寸或开关尖峰，仍需按<a href="#ch05">第 05 章</a>另行导出 OA 几何或仿真波形。</li>
 <li>新建局部项目或绑定到当前项目。预设包括电路 <code>circuit</code>、版图 <code>layout</code>、波形 <code>waveform</code> 和仅建项目 <code>shell_only</code>。专项派工使用 <code>deliveryTarget="analysis"</code>，仅建项目时不派工。</li>
 </ol>
+<p>「局部切入」和「芯助」的「直派局部专项」默认按专项类型自动编组，每组 4 位设计专员。</p>
+<ul>
+<li><strong>电路</strong>　电路、功率与驱动、环路与瞬态、预算。</li>
+<li><strong>版图</strong>　版图、布局、互连、寄生与热电。</li>
+<li><strong>波形</strong>　电路、环路与瞬态、寄生与热电、工况与角落。</li>
+</ul>
 <p>环境、绑定和对话仅存本机 <code>%LOCALAPPDATA%\AW-PMIC-Workbench\core\pmic_assistant\</code>，不经内网同步。<code>archiveAndDeleteProject</code> 会清理该项目的绑定和对话记录。</p>
 
 <h3>关闭窗口、重新打开与退出</h3>
@@ -382,6 +388,21 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <tr><td>沉淀模块经验卡<br><code>cards</code></td><td>要复用设计方法或失效反例。到「知识库 → 本项目模块经验」核实待核草稿。</td></tr>
 <tr><td>专项分析 · 不自动建卡<br><code>analysis</code></td><td>只需本轮对照、定位或复核。到作业详情阅读交付，需要复用时再手动提炼。</td></tr>
 </tbody></table></div>
+<h3>新建作业时选择设计专员</h3>
+<p>PMIC 工作台共 17 岗，其中 13 个研发设计岗可供选择，包括原有的架构、电路、预算、接口、版图、布局、互连和下列 6 个新增岗位。其余 4 岗分别负责资料调研、可行性预研、独立论证和知识汇总。</p>
+<div class="gridwrap"><table><thead><tr><th scope="col">新增设计岗</th><th scope="col">专员与岗位编号</th><th scope="col">重点核查</th></tr></thead><tbody>
+<tr><td>功率与驱动</td><td>钧雷 <code>rd_power</code></td><td>功率管尺寸、导通与开关损耗、驱动死区</td></tr>
+<tr><td>环路与瞬态</td><td>澄波 <code>rd_loop</code></td><td>零极点、相位裕度、负载与输入阶跃恢复</td></tr>
+<tr><td>基准与偏置</td><td>微澜 <code>rd_analog</code></td><td>温漂、失调、电源抑制、静态电流</td></tr>
+<tr><td>保护与时序</td><td>镇岳 <code>rd_protect</code></td><td>保护阈值与迟滞、软启动、多轨上下电顺序</td></tr>
+<tr><td>寄生与热电</td><td>析微 <code>rd_parasitic</code></td><td>寄生参数、压降、电迁移、热耦合</td></tr>
+<tr><td>工况与角落</td><td>观澜 <code>rd_pvt</code></td><td>工艺角、电压、温度与失配的最差组合</td></tr>
+</tbody></table></div>
+<ul>
+<li><strong>选岗或一键编组</strong>　在「新建作业」中选择 1–6 个设计岗同轮并行推导，或点选「功率与驱动」「环路与基准」「版图与寄生」「波形与角落」「全链路会诊（6岗）」。</li>
+<li><strong>预览各岗工作包</strong>　系统按岗位职责自动检索高度相关的项目经验卡，每岗最多 6 条。常驻硬边界规则与手选卡完整保留，不占这 6 条名额。</li>
+<li><strong>核对交接</strong>　多岗并行时，各岗以【本岗交接摘要】（不超过 150 字）开篇，聚焦本领域的定量结论和适用条件。上游交付超过 1200 字时，系统自动提炼核心结论、算式和风险边界，精简下游各岗的输入。所有 <code>aw-calc</code> 复算块均原样保留。</li>
+</ul>
 <h3>把已有交付存入项目架构</h3>
 <p>展开有交付的最后一步，在正文底部操作栏选择。</p>
 <ul>
