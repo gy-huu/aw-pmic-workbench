@@ -607,7 +607,8 @@ def _runs(raw, project, nodes, budget):
             "任务轮次重复或状态不明。",
         )
         run_ids.add(rid)
-        _need(type(r["steps"]) is list and len(r["steps"]) <= 6, "任务步骤数量或格式异常。")
+        # core_jobs.validate allows research, six parallel tasks, review and summary.
+        _need(type(r["steps"]) is list and 1 <= len(r["steps"]) <= 9, "任务步骤数量或格式异常。")
         run = dict(
             id=rid,
             flow=r["flow"],

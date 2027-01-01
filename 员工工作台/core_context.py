@@ -543,7 +543,8 @@ def impact(view, card_id):
     """Reverse reachability by stable ID, including stale and draft dependents.
 
     A revision change is precisely why older incoming revision pins matter.
-    Report one deterministic shortest path per affected current card.
+    Choose a deterministic shortest path per affected current card. If it has
+    more than 15 edges, keep the root and final 15 IDs and set truncated=True.
     """
     try:
         _, cards, _, _ = _latest(view)
@@ -564,8 +565,7 @@ def impact(view, card_id):
             parent[key] = source
             depth[key] = depth[source] + 1
             queue.append(key)
-            # Keep the root and the nearest 15 affected cards. Every displayed
-            # entry remains a real card ID, including on very deep chains.
+            # Walk back from the dependent. Only the middle of a long path is omitted.
             tail = []
             cursor = key
             while cursor != card_id and len(tail) < 15:

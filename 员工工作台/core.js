@@ -155,7 +155,7 @@
     'cleanupOrphans', 'answerChoice', 'operate', 'newFlow', 'distill', 'useCard', 'resume',
     'teamCoSync', 'teamPublish', 'teamCard', 'teamCommand', 'teamNew', 'teamAI', 'teamAdoptSketch',
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamRetarget', 'teamTakeoverReq', 'teamTakeoverDecide',
-    ...(pmic ? ['relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
+    ...(pmic ? ['directDispatch', 'relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
       'dismissRun', 'refreshRetryStep', 'openCompactChecklists', 'advanceMaturityRun', 'releaseRunDecision', 'returnRunFixes',
       'adoptVerdictSandbox', 'continueWinnerRun', 'captureVerdictCounterexamples', 'promoteSandboxBaseline', 'switchSandboxToProposal',
       'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
@@ -1999,7 +1999,8 @@
   const pmicRoutePresets = {
     all_global: { label: '全程统一继承全局', workers: {} },
     strict_review: {
-      label: '架构与独立复核加强（推荐）',
+      label: '敏捷研发 + 架构/复核高阶把关（推荐）',
+      global: { provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium', tier: 'priority' },
       workers: { architect: { effort: 'high' }, tech_challenge: { effort: 'high' } },
     },
     cross_review: {
@@ -2028,15 +2029,17 @@
   }
   function applyPmicPreset(form, id) {
     const preset = pmicRoutePresets[id], previous = pmicRouteValues(form);
-    const changed = Object.keys(previous.workers).filter((key) =>
+    const changedWorkers = Object.keys({ ...previous.workers, ...preset.workers }).filter((key) =>
       !sameRouting(previous.workers[key], preset.workers[key])).length;
-    if (changed) {
+    const changedGlobal = preset.global && !sameRouting(previous.global, preset.global);
+    if (changedWorkers || changedGlobal) {
       form.routeUndo = {
         previous, dirty: form.dataset.routeDirty,
         expanded: [...form.querySelectorAll('.pmic-route-group[open]')].map((group) => group.dataset.group),
       };
       const hint = form.querySelector('.pmic-preset-undo');
-      hint.querySelector('span').textContent = `已套用预设（覆盖 ${changed} 岗原配置）`;
+      const scope = [changedGlobal && '全局', changedWorkers && `${changedWorkers} 岗`].filter(Boolean).join('及');
+      hint.querySelector('span').textContent = `已套用预设（覆盖${scope}原配置）`;
       hint.hidden = false;
     } else clearPmicPresetUndo(form);
     setPmicRoutes(form, preset);
@@ -4611,7 +4614,7 @@
       return `<div class="idle-work">
         <span>${last ? '最近一轮' : pmic ? '暂无运行中的 AI 设计与复核任务' : '还没有运行中的工作'}</span>
         ${last ? titleLink('run', last.task, last.id, 'board', false) + status(last.state) :
-          pmic ? '<small>AI 作业会带入「目标与规格」中的现行硬边界和所选工程知识。先预览各岗工作包，确认后再派发。</small>' :
+          pmic ? '<small>AI 作业会带入「目标与规格」中的现行硬边界和所选工程知识。可直接派工，也可先预览各岗工作包。</small>' :
           '<small>先预览岗位与依据，确认后再派工。</small>'}
         ${btn('goal', '查看目标 R' + state.project.rev, '', 'mini plain')}</div>`;
     }
@@ -5038,16 +5041,29 @@
     nav('arch', { archRev: String(a.rev) });
     if ($('archPage')) $('archPage').pendingBlock = id;
   }
-  function runBasisIds(r) {
+  function reusablePersonalRevs(r) {
+    const revs = new Map();
+    if (!pmic || !project() || (r.projectId && r.projectId !== project())) return revs;
+    // Only explicit, revision-bound picks can follow a run within this project.
+    for (const ref of r.steps.flatMap((s) => s.coreRefs || [])) {
+      if (!Number.isInteger(ref.rev)) continue;
+      const c = card(ref.id);
+      if (c?.state === 'active' && !c.stale && cardLibrary(c) === 'personal' && ref.rev === c.rev)
+        revs.set(c.id, String(c.rev));
+    }
+    return revs;
+  }
+  function runBasisIds(r, personalRevs = reusablePersonalRevs(r)) {
     if (!pmic) return [...new Set(r.steps.flatMap((s) => [...s.coreRefs, ...(s.coreDynamicRefs || [])].map((ref) => ref.id)))];
-    // Keep explicit picks ahead of retrieved cards. Personal cards require fresh consent.
+    // Keep explicit picks, including matching personal revisions, ahead of retrieved project cards.
     const refId = (ref) => ref.id || ref;
-    const picks = [...(r.include || []), ...r.steps.flatMap((s) => s.coreRefs || [])].map(refId);
+    const picks = [...(r.include || []), ...r.steps.flatMap((s) => s.coreRefs || [])].map(refId)
+      .filter((id) => personalRevs?.has(id) || cardLibrary(card(id)) === 'project');
     const hits = r.steps.flatMap((s) => s.coreDynamicRefs || []).map(refId).filter((id) => {
       const c = card(id);
       return c && isProjectExperience(c);
     });
-    return [...new Set([...picks, ...hits])].filter((id) => cardLibrary(card(id)) === 'project');
+    return [...new Set([...picks, ...hits])];
   }
   function reusableBasis(ids) {
     const active = ids.filter((id) => {
@@ -5055,6 +5071,20 @@
       return c?.state === 'active' && !c.stale && (!pmic || !fixedBasis(c));
     });
     return pmic ? active.slice(0, 64) : active;
+  }
+  function reusableRunBasis(r, withNotes = false) {
+    const personalIncludeRevs = reusablePersonalRevs(r);
+    const ids = runBasisIds(r, personalIncludeRevs);
+    const include = reusableBasis(ids);
+    const basis = { include };
+    if (pmic) {
+      for (const id of personalIncludeRevs.keys()) if (!include.includes(id)) personalIncludeRevs.delete(id);
+      basis.personalIncludeRevs = personalIncludeRevs;
+    }
+    if (withNotes) basis.notes = ids.filter(
+      (id) => card(id)?.state === 'draft' && card(id).origin === 'human' && !card(id).stale,
+    );
+    return basis;
   }
   function relayNextStep(id) {
     const r = state.runs[0];
@@ -5066,7 +5096,7 @@
     return startFlow({ ...defaultTask('design'), ...pmicContextualSubtasks(tier, r.nextStep),
       maturityStage: r.decisionDesk?.recommendedNextStage || maturityOf(r) || 'm1',
       deliveryTarget: tier === 'system' ? 'architecture' : 'cards',
-      basis: r.steps[0]?.coreBasis || '', include: reusableBasis(runBasisIds(r)),
+      basis: r.steps[0]?.coreBasis || '', ...reusableRunBasis(r),
       task: `接续上一轮「${milestoneTitle(r)}」的下一步建议：\n${r.nextStep}` });
   }
   function renderWork(previousDiagram) {
@@ -6818,7 +6848,7 @@
  <details ${c.stale ? 'open' : ''}><summary>关联依据 · ${spec ? '勾选现行依据或填写规格书页码与来源定位' : recheck ? '勾选现行依据卡，或在“依据与定位”写明核实后的外部依据' : '反例请勾选它要核对的结论'}</summary><div class="sourceList">${linked || '<p class="muted">还没有可引用的现行卡。</p>'}</div></details>
  ${field(id ? '本次修订或采纳的理由' : '判断理由（可选）', 'reason', mergeReason, 1000, '说明为什么这样选，哪种情况需要推翻', 2, !!id)}
           ${check('pinned', spec ? '作为常驻依据。规格指标与硬边界规则生效后始终随附。' : pmic
-    ? '固定此卡。项目经验核实后随附，本人知识仍需手动随包带入。' : '作为常驻依据。工作规范生效后始终随附。', c.pinned)}
+    ? '固定此卡。项目经验核实后随附，固定本人知识不会自动授权外发。' : '作为常驻依据。工作规范生效后始终随附。', c.pinned)}
  ${original ? '<div id="conversionHint">' + note('转化首次保存统一存为待核草稿且不自动共享；保存后可在目标库核对条件后再启用或共享，也可先查重结合至既有现行卡') + '</div>' : ''}
  ${check('active', '我已核实这条内容，允许后续工作在适用范围内引用。', current)}
  <div id="cardShare"></div>
@@ -7218,7 +7248,8 @@
  ${blocked ? '' : btn('edit', c.stale ? '重验修订' : '修订或采纳', id, 'primary')}
  ${!blocked ? btn('retire', '撤回', id, 'danger', 'data-rev="' + h(c.rev) + '"') : ''}
  ${!blocked && cardLibrary(c) === 'project' && state.collab?.enabled && canApproveKnowledge() && c.state === 'active' && !c.stale && !c.shared ? btn('teamCard', '同步给协同团队', id, 'secondary', 'data-rev="' + h(c.rev) + '"') : ''}
- ${c.state === 'active' && !c.stale ? btn('useCard', '用于新任务', id) : ''}
+ ${c.state === 'active' && !c.stale ? btn('useCard', '用于新任务', id, '',
+   pmic && cardLibrary(c) === 'personal' ? 'data-rev="' + h(c.rev) + '"' : '') : ''}
  ${canDistillNote(c) ? btn('distill', '整理这条意见', id) : ''}</div>`;
     modal(c.code + ' · ' + c.title, desc);
     $('panelForm').dataset.cardid = id;
@@ -7403,6 +7434,7 @@
     for (const c of state.cards) {
       const personal = pmic && cardLibrary(c) === 'personal';
       if (personal ? !include.has(c.id) && !notes.has(c.id) : c.projectId !== pid) continue;
+      if (personal && d.personalIncludeRevs && d.personalIncludeRevs.get(c.id) !== String(c.rev)) continue;
       if (pmic && isLocalOnlyCard(c) && !include.has(c.id) && !notes.has(c.id)) continue;
       if (c.stale || c.staleReasons?.length || exclude.has(c.id)) continue;
       if (c.state === 'draft' && c.origin === 'human' && notes.has(c.id)) mandatory.add(c);
@@ -7586,7 +7618,8 @@
       'AI 已整理细节方案' + (engine ? '（' + engine + '）' : '');
     return `${report}<strong>${h(label)}</strong>${rationale ? '<p>' + h(rationale) + '</p>' : ''}
       ${warning ? '<p class="amber">' + h(warning) + '</p>' : ''}
-      <p>请在下方直接确认或手动修补细节，无误后点击「预览各岗工作包」派工。</p>
+      <p>${pmic ? '核对下方方案后，可点击「预览工作包」或「直接派工」。' :
+        '请在下方直接确认或手动修补细节，无误后点击「预览各岗工作包」派工。'}</p>
       <div class="row plan-quick-actions">${btn('jumpFlowDetail', '↓ 查看下方细节方案', '', 'secondary mini')}${btn('quickPreviewFlow', '直接预览各岗工作包 →', '', 'primary mini')}</div>`;
   }
   function planComposer() {
@@ -7595,7 +7628,8 @@
       <textarea id="roughIdea" name="roughIdea" maxlength="4000" rows="3" placeholder="${pmic ? '例如 4.5~18V 输入、1.2V/3A 同步 Buck 环路补偿与效率预算' : '用几句话说个大概即可，例如：版图完成后 40~60V 输入、48V 输出做后仿发现启动过冲偏大，想结合当前电路与寄生排查原因并给出微调方案…'}">${h(planDraft.idea)}</textarea>
       <label class="form-group"><span>补充修补意见 · 可选</span>
         <input type="text" id="planTweak" maxlength="2000" value="${h(planDraft.tweak)}" placeholder="对下方方案还有补充要求？例如：加上版图岗，验收增加 -40~125°C 相位裕度 ≥ 55°"></label>
-      <div class="row"><small class="muted">也可直接填写下方方案。预览并确认后才会派工。</small>
+      <div class="row"><small class="muted">也可直接填写下方方案。${pmic ? '直接派工时会合并顶部补充内容，授权本地目录时需先核对范围。' :
+        '预览并确认后才会派工。'}</small>
         <label class="doc-upload-btn" tabindex="0" for="planDocInput">📄 上传 Word / PDF 指标与需求文档</label>
         <input id="planDocInput" type="file" accept="${docTypes}" hidden>
         <button type="button" class="primary" id="draftPlanBtn" data-do="draftPlan">AI 整理细节方案</button></div>
@@ -7649,7 +7683,7 @@
       return `<div class="row lineage"><span>${h(basisLabel(c))}</span>${policy}</div>`;
     }).join('');
     return `<details ${open ? 'open' : ''}><summary>${title} · ${cards.length} 条</summary>
-      ${personal ? '<p class="notice-text">默认不外发，仅手动选为「手动随包带入」时随工作包发给所选模型。</p>' : ''}
+      ${personal ? '<p class="notice-text">新作业默认不外发。手动随包带入的本人卡在同项目接力时沿用，升版后需重新选择。</p>' : ''}
       <div class="sourceList">${rows || '<p>暂时没有现行依据。</p>'}</div></details>`;
   }
   function skillPicker(d) {
@@ -7806,7 +7840,8 @@
     const live = state.cards.filter((x) => x.state === 'active' && !x.stale);
     const warning = !state.enabled ? note(state.warning || '模型不可用。仍可预览、记录知识和审图。', true) : '';
     return (
-      heading(pmic ? '新建作业' : '技术与研发', '整理想法，确认任务与验收条件，再预览各岗工作包。') +
+      heading(pmic ? '新建作业' : '技术与研发', pmic ? '确认任务与验收条件后，可预览工作包或直接派工。' :
+        '整理想法，确认任务与验收条件，再预览各岗工作包。') +
       `${pmic ? '' : '<div class="grid">'}<form id="flowForm" class="stack">${pmic ? warning : ''}
  ${pmic ? '<div id="workPackageSummary" aria-label="工作包摘要" role="status"></div>' : ''}
  ${planComposer()}
@@ -7833,7 +7868,7 @@
  ${pmic ? `<details id="pmicAdvancedPackage" class="stack compact" ${(d.tags?.length || d.notes?.length || d.include?.length || d.exclude?.length || d.preloadSkills?.length || d.excludeSkills?.length || d.systemRoots) ? 'open' : ''}>
    <summary>高级工作包与只读目录设置（每岗预算 ${h(d.budget)} 字 · 规格与硬边界自动常驻）</summary>` : ''}
  <div class="cols">${field('检索标签', 'tags', d.tags.join('，'), 840, '用逗号分隔')}<label class="form-group"><span>每岗知识预算 · 字符</span><input type="number" id="budget" name="budget" min="${MIN_CONTEXT_BUDGET}" max="${MAX_CONTEXT_BUDGET}" value="${d.budget}" required></label></div>
- <p class="notice-text">${pmic ? '项目目标、现行规格指标、硬边界规则与项目固定卡自动带入。其他项目条目按相关性选取。本人知识默认不外发，须手动选择。派发前请核对工作包。' :
+ <p class="notice-text">${pmic ? '项目目标、现行规格指标、硬边界规则与项目固定卡自动带入。其他项目条目按相关性选取。派工前请核对本人卡和目录授权。' :
    '预算包含首轮目标、规则和检索正文，岗位指令、前置成果与中途查阅另计。模型可二次检索本项目的现行卡，本次手动排除的条目不会返回。'}</p>
  <details id="flowNotes" ${d.notes.length || d.flow === 'distill' ? 'open' : ''}>${flowNotes(d.notes)}</details>
  ${pmic ? basisPicker(d, live.filter(isSpecBaselineCard), '本项目现行规格与硬边界标尺') +
@@ -7848,7 +7883,9 @@
      <p class="notice-text">预览和浏览目录只核对文件元数据。搜索与精读会检查正文。每批最多 8 个片段、24,000 字，每岗每轮最多 64,000 字。所选模型可能收到工程文件内容，请核对保密边界。</p>
    </div></details>
  ${pmic ? '</details></section>' : ''}
- <div class="row${pmic ? ' pmic-preview-bar' : ''}"><span class="muted tight">预览不调用模型${pmic ? ' · 可逐岗核对外发上下文与预算' : ''}</span><button class="primary" id="preview" type="submit">预览各岗工作包　→</button></div>${pmic ? '' : '</section>'}
+ <div class="row${pmic ? ' pmic-preview-bar' : ''}"><span class="muted tight">预览不调用模型${pmic ? ' · 可逐岗核对外发上下文与预算' : ''}</span>${pmic ?
+    '<button class="secondary" id="preview" type="submit">预览工作包</button><button class="primary" id="directDispatch" type="button" data-do="directDispatch">⚡ 直接派工</button>' :
+    '<button class="primary" id="preview" type="submit">预览各岗工作包　→</button>'}</div>${pmic ? '' : '</section>'}
  </form>` + (pmic ? '' : `<div class="stack">${goalPanel()}<section class="panel"><h2>上下文如何分配</h2>
  <div class="workflow-row"><b>始终带入</b><p>目标、现行规则、已固定内容。直接关联的反例与结论同行。</p></div>
  <div class="workflow-row"><b>按本轮取用</b><p>按岗位、标签和问题选择资料。自动检索只能辅助判断，请核对工况。</p></div>
@@ -7879,9 +7916,11 @@
   }
   async function draftPlan(f) {
     if (!boundToProject(f)) return tell(projectHint);
-    if ($('preview').disabled) return toast('请等工作包预览结束后再整理方案。');
+    if ($('preview').disabled || $('directDispatch')?.disabled)
+      return toast(pmic ? '请等工作包预览或派工结束后再整理方案。' : '请等工作包预览结束后再整理方案。');
     const epoch = projectEpoch, button = $('draftPlanBtn'), ideaBox = $('roughIdea'), tweakBox = $('planTweak');
     const { flow, task, accept, researcher, workers, taskTier, subtasks, basis, include, includeRevs, exclude } = getSpec();
+    const hasCurrent = task.trim() || subtasks?.length || (pmic && (accept.trim() || flow === 'distill'));
     const planInclude = pmic ? include.slice(0, 64) : include;
     const idea = ideaBox.value.trim() || short(task.trim(), 4000, 4000, ''), tweak = tweakBox.value.trim();
     if (!idea) {
@@ -7897,13 +7936,14 @@
     try {
       const { plan, rationale, warning, source, engine } = await post({
         action: 'planTask', projectId: project(), idea,
+        ...(pmic && flow !== 'distill' ? { maturityStage: maturityOf({ flow, maturityStage: f.elements.maturityStage?.value }) } : {}),
         ...(tweak ? { tweak } : {}),
         ...(basis ? { basis } : {}),
         ...(planInclude.length ? { include: planInclude } : {}),
         ...(includeRevs ? { includeRevs: Object.fromEntries(
           Object.entries(includeRevs).filter(([id]) => planInclude.includes(id))) } : {}),
         ...(exclude.length ? { exclude: pmic ? exclude.slice(0, 64) : exclude } : {}),
-        ...(task.trim() || subtasks?.length ? { current: { flow, task, accept, researcher, workers,
+        ...(hasCurrent ? { current: { flow, task, accept, researcher, workers,
           ...(subtasks?.length ? { taskTier, subtasks } : {}) } } : {}),
       });
       if (!current()) return;
@@ -7943,6 +7983,7 @@
       updateDeliveryTarget(f, plan.deliveryTarget);
       planDraft.result = { rationale, warning, source, engine };
       if (pmic) {
+        delete f._directDispatchTicket;
         planDraft.syncedIdea = ideaBox.value.trim();
         planDraft.syncedTweak = tweak;
         if (fields.tags.value || plan.include?.length) $('pmicAdvancedPackage').open = true;
@@ -7968,8 +8009,9 @@
   function updatePackageSummary(d = getSpec()) {
     const summary = $('workPackageSummary');
     if (!summary) return;
-    const personal = Object.keys(d.includeRevs || {}).length;
     const included = new Set(d.include);
+    const personal = d.personalIncludeRevs ? state.cards.filter((c) => c.state === 'active' && !c.stale &&
+      included.has(c.id) && d.personalIncludeRevs.get(c.id) === String(c.rev)).length : Object.keys(d.includeRevs || {}).length;
     const projectCards = state.cards.filter((c) => cardLibrary(c) === 'project' && c.state === 'active' && !c.stale &&
       (fixedBasis(c) || included.has(c.id))).length;
     const items = [packageWorkers(d).length + ' 岗', targetName(d), '项目卡 ' + projectCards, '本人卡 ' + personal,
@@ -7988,11 +8030,12 @@
       f._activeTierPreset = planDraft.activeTierPreset || '';
       f._subtasksEdited = !!planDraft.subtasksEdited;
       f._prevRdAssignment = planDraft.prevRdAssignment;
-      const markSubtask = (e) => {
+      const markFlowEdit = (e) => {
+        delete f._directDispatchTicket;
         if (e.target.matches('[data-subtask-title], [data-subtask-goal], [data-subtask-worker]')) f._subtasksEdited = true;
       };
-      f.addEventListener('input', markSubtask);
-      f.addEventListener('change', markSubtask);
+      f.addEventListener('input', markFlowEdit);
+      f.addEventListener('change', markFlowEdit);
     }
     const { task, accept } = f.elements;
     const planButton = $('draftPlanBtn');
@@ -8016,7 +8059,7 @@
       if (indexedSpecs !== lean) {
         indexedSpecs = lean;
         budgetNotice.textContent = lean ?
-          '项目目标、全局硬边界和项目固定卡自动带入。现行规格按模块带入全文或索引。本人知识默认不外发，须手动选择。派发前请核对工作包。' : systemNotice;
+          '项目目标、全局硬边界和项目固定卡自动带入。现行规格按模块带入全文或索引。派工前请核对本人卡和目录授权。' : systemNotice;
         for (const badge of f.querySelectorAll('[data-tier-spec]')) badge.textContent = lean ? '按模块带入' : '常驻必带';
       }
     }
@@ -8120,17 +8163,17 @@
       if (e.target === task && !planButton.disabled) planButton.textContent = planButtonLabel(task.value);
       flowDirty = true;
     };
-    // Native required validation fires before submit, while whitespace-only fields reach onsubmit.
+    // Native validation runs on submit, or via reportValidity for the direct action.
     if (pmic) f.addEventListener('invalid', (e) => {
       if ($('pmicAdvancedPackage').contains(e.target)) $('pmicAdvancedPackage').open = true;
       if (e.target.matches('[data-subtask-title], [data-subtask-goal]') && e.target.validity.valueMissing)
         toast('请填写每个并行执行岗的子任务名称和具体目标。');
     }, true);
-    f.onsubmit = async (e) => {
-      e.preventDefault();
+    function prepareFlowSpec(direct) {
       if (!boundToProject(f)) return tell(projectHint);
-      if ($('preview').disabled) return;
-      if (planButton.disabled) return toast('请等方案整理完成后再预览。');
+      if ($('preview').disabled || $('directDispatch')?.disabled) return;
+      if (planButton.disabled) return toast(direct ? '请等方案整理完成后再派工。' : '请等方案整理完成后再预览。');
+      if (direct && !f.reportValidity()) return;
       if (pmic) {
         const idea = $('roughIdea').value.trim(), tweak = $('planTweak').value.trim();
         const text = task.value.trim();
@@ -8142,17 +8185,20 @@
           task.focus();
           return toast('请填写设计任务或下方任务说明。');
         }
-        if (extra && (!text || confirm('顶部「设计任务 / 补充修补意见」有尚未合并到下方任务说明的内容，是否自动追加到本次任务后再预览？'))) {
+        const merge = extra && (direct || !text ||
+          confirm('顶部「设计任务 / 补充修补意见」有尚未合并到下方任务说明的内容，是否自动追加到本次任务后再预览？'));
+        if (merge) {
           const merged = text ? text + '\n' + extra : extra;
-          if (text && merged.length > 4000 && text.length >= 3998)
-            return toast('任务说明已满，请精简后再追加。顶部内容已保留。');
-          task.value = text && merged.length > 4000 ? short(merged, 3999, 3999) : merged;
-          if (task.value !== merged) toast('合并内容超过 4000 字，仅追加了部分内容。顶部原文已保留，请核对预览。');
+          if (merged.length > task.maxLength)
+            return toast('合并后任务说明超过 ' + task.maxLength + ' 字，请精简后再' + (direct ? '派工' : '预览') + '。已保留原文。');
+          task.value = merged;
           task.dispatchEvent(new Event('input', { bubbles: true }));
           updateTask();
         }
-        planDraft.syncedIdea = idea;
-        planDraft.syncedTweak = tweak;
+        if (!extra || merge) {
+          planDraft.syncedIdea = idea;
+          planDraft.syncedTweak = tweak;
+        }
       }
       // Setting .value or changing maxlength never guarantees a native tooLong error.
       const over = updateTask() ? task : updateAccept() ? accept : null;
@@ -8182,31 +8228,77 @@
       }
       if (spec.preloadSkills?.length > 8 || spec.excludeSkills?.length > 64)
         return toast('请调整本轮技能策略，最多预载 8 项、排除 64 项。');
-      $('preview').disabled = true;
-      const original = $('preview').textContent;
+      return spec;
+    }
+    f.onsubmit = (e) => {
+      e.preventDefault();
+      return submitFlow(false);
+    };
+    if (pmic) f.submitDirectFlow = () => submitFlow(true);
+    async function submitFlow(direct) {
+      const spec = prepareFlowSpec(direct);
+      if (!spec) return;
+      const preview = $('preview'), dispatch = $('directDispatch');
+      preview.disabled = true;
+      if (dispatch) dispatch.disabled = true;
+      const original = preview.textContent;
       const current = guardUI(true);
-      if (spec.systemRoots) $('preview').textContent = '正在核对目录与可读文件…';
+      // The two plan inputs aren't part of getSpec() after merging.
+      const idea = $('roughIdea').value, tweak = $('planTweak').value;
+      if (spec.systemRoots) preview.textContent = '正在核对目录与可读文件…';
       try {
         const data = await post({ action: 'preview', spec });
         if (current() && boundToProject(f) && project() === spec.projectId) {
-          if (JSON.stringify({ ...getSpec(), projectId: project() }) !== JSON.stringify(spec))
+          if ((pmic && (idea !== $('roughIdea').value || tweak !== $('planTweak').value)) ||
+              JSON.stringify({ ...getSpec(), projectId: project() }) !== JSON.stringify(spec))
             return toast('预览期间已修改输入，请按新内容重新预览。');
-          if (!$('panel').open) confirmPreview(data, spec);
+          if ($('panel').open) return;
+          if (!direct || data.blockers?.length || !data.enabled || !data.steps?.length || spec.systemRoots?.length)
+            return confirmPreview(data, spec);
+          // A lost dispatch receipt can be retried only for this exact preview.
+          const key = JSON.stringify({ spec, digest: data.digest });
+          if (f._directDispatchTicket?.key !== key) f._directDispatchTicket = { key, rid: uid() };
+          f.inert = true;
+          await dispatchFlow(spec, data.digest, f._directDispatchTicket.rid, f);
         }
       } catch (e) {
         tell(e.message);
       } finally {
         if (f.isConnected) {
-          $('preview').disabled = false;
-          $('preview').textContent = original;
+          const dispatched = f.dataset.dispatched === '1';
+          preview.disabled = dispatched;
+          preview.textContent = original;
+          if (dispatch) dispatch.disabled = dispatched;
+          if (direct) f.inert = dispatched;
         }
       }
-    };
+    }
+  }
+  async function dispatchFlow(spec, digest, requestId, directForm) {
+    const result = await post({ action: 'dispatch', spec, digest, requestId, confirmed: true });
+    if (directForm) {
+      directForm.dataset.dispatched = '1';
+      delete directForm._directDispatchTicket;
+      if (!boundToProject(directForm)) return;
+    } else close();
+    flowDirty = false;
+    taskDraft = null;
+    planDraft = {};
+    if (pmic) {
+      page = 'flow';
+      flowView = 'run';
+      selectedRunId = result.id;
+    } else page = 'runs';
+    if (!(await refresh(project(), true))) return;
+    toast('本轮已受理，按实际回执显示进度。');
+    if (!pmic) await openRun(result.id);
   }
   function confirmPreview(data, spec) {
+    const systemRoots = data.systemRoots || [], blockers = data.blockers || [];
+    const warnings = data.warnings || [], steps = data.steps || [];
     const badges = (names, label, css) => names?.length ?
       `<div class="hgroup skill-badges">${names.map((name) => tag(label + ' · ' + name, css)).join('')}</div>` : '';
-    const sections = data.steps
+    const sections = steps
       .map((s, i) => {
         const w = role(s.worker);
         return `<details ${i === 0 ? 'open' : ''} class="task-block" data-preview-worker="${h(s.worker)}"><summary>${i + 1}. ${h(w.name + ' · ' + w.role)}${pmic && s.subtask ? ' · ' + h(s.subtask) : ''}　${s.used} / ${s.budget} 字　·　带入 ${s.selected.length} 条　·　略过 ${s.omitted.length} 条
@@ -8218,14 +8310,19 @@
    <details><summary>为什么没带入 · ${s.omitted.length}</summary><div class="sourceList">${s.omitted.map((c) => `<div class="lineage">${sourceBadge(c)}${h((card(c.id)?.code || '知识') + ' · ' + short(c.title, 95))}<div class="muted">${h(c.reason)}</div></div>`).join('')}</div></details></details>`;
       })
       .join('');
-    const blocked = data.blockers.length > 0 || !data.enabled;
-    const required = Number(data.requiredBudget) || Math.max(0, ...(data.blockers || []).map((t) =>
+    const blocked = blockers.length > 0 || !data.enabled;
+    const required = Number(data.requiredBudget) || Math.max(0, ...blockers.map((t) =>
       Number(String(t).match(/共需(?:至少)?\s*(\d+)\s*字/)?.[1] || 0)));
     let budgetFix = '';
     if (required > spec.budget && required <= MAX_CONTEXT_BUDGET && $('flowForm')) {
       const raised = Math.min(MAX_CONTEXT_BUDGET, Math.max(required, Math.ceil((required + 1200) / 500) * 500));
       budgetFix = `<div class="row preview-budget-fix">${btn('raiseBudgetPreview', '一键将每岗预算上调至 ' + raised + ' 字并重新预览', String(raised), 'primary mini')}</div>`;
     }
+    const notices = blockers.map((t) => note(t, true)).join('') + budgetFix + warnings.map((t) => note(t, true)).join('');
+    const title = '工作包预览 · ' + flows[data.flow || spec.flow];
+    if (!steps.length) return modal(title, notices || note('未收到岗位工作包，请检查模型配置后重新预览。', true));
+    if (pmic && spec.systemRoots?.length && spec.systemRoots.length !== systemRoots.length)
+      return modal(title, notices + note('只读目录预览不完整，请重新预览并核对目录范围。', true));
     const architecture = pmic && spec.deliveryTarget === 'architecture';
     const analysis = pmic && spec.deliveryTarget === 'analysis';
     const targetTag = pmic ? tag(analysis ? '产出归宿：专项分析 · 不自动建卡' : architecture ?
@@ -8238,44 +8335,28 @@
  ${note('使用 ' + data.model + '。共 ' + data.count + ' 岗，每岗每轮至多 6 步，查库与读文件合计至多 4 次，' +
     (pmic && spec.maturityStage === 'm1' ? '本轮不中途提问。' : '提问至多 2 次。') +
     '含一次自动返工及复核，上限 ' + data.maxCalls + ' 次模型调用。主动追问、退回和重试另计。')}
- ${data.systemRoots.length ? `<section class="grant-preview"><b>本轮只读授权 · ${data.systemRoots.length} 个目录</b>
-   ${data.systemRoots.map((g) => `<div class="grant-line">${tag(g.alias, 'warn')}<code>${h(g.path)}</code><span>${g.limited ? '至少 ' : ''}${g.count} 个候选工程文件</span></div>`).join('')}
+ ${systemRoots.length ? `<section class="grant-preview"><b>本轮只读授权 · ${systemRoots.length} 个目录</b>
+   ${systemRoots.map((g) => `<div class="grant-line">${tag(g.alias, 'warn')}<code>${h(g.path)}</code><span>${g.limited ? '至少 ' : ''}${g.count} 个候选工程文件</span></div>`).join('')}
    <small>仅统计元数据，搜索和精读时另行拦截二进制文件与疑似凭据。</small></section>` : ''}
- ${data.steps.some((s) => s.resolvedModel.provider === 'gemini')
+ ${steps.some((s) => s.resolvedModel.provider === 'gemini')
    ? note('包含 Gemini 岗位。其工作包、必要前置成果与按需查阅的资料会发送到 Google Interactions API。', true) : ''}
- ${data.blockers.map((t) => note(t, true)).join('')}${budgetFix}${data.warnings.map((t) => note(t, true)).join('')}
+ ${notices}
  ${sections}
- ${blocked ? note(data.enabled ? '请按提示调整范围、预算或模型设置后重新预览。' : '当前模型不可用，仍可查看上下文。', true) : check('allow', '已核对岗位模型、调用额度和资料范围' + (data.systemRoots.length ? '，同意本轮只读上述目录并按需将片段提交给所列模型' : '') + '，确认派发。' + deliveryNote)}`;
+ ${blocked ? note(data.enabled ? '请按提示调整范围、预算或模型设置后重新预览。' : '当前模型不可用，仍可查看上下文。', true) :
+   pmic ? note('确认无误后点击「确认派工」即可启动。' + deliveryNote + (systemRoots.length ? ' 本轮已开放上述本地目录只读权限。' : '')) :
+   check('allow', '已核对岗位模型、调用额度和资料范围' + (systemRoots.length ? '，同意本轮只读上述目录并按需将片段提交给所列模型' : '') + '，确认派发。' + deliveryNote)}`;
     const rid = uid();
     const fm = modal(
-      '工作包预览 · ' + flows[data.flow],
+      title,
       body,
       blocked ? '' : '确认派工',
-      async (fd) => {
-        if (!fd.has('allow')) throw Error('请确认材料与额度。');
-        const result = await post({
-          action: 'dispatch',
-          spec,
-          digest: data.digest,
-          requestId: rid,
-          confirmed: true,
-        });
-        close();
-        flowDirty = false;
-        taskDraft = null;
-        planDraft = {};
-        if (pmic) {
-          page = 'flow';
-          flowView = 'run';
-          selectedRunId = result.id;
-        } else page = 'runs';
-        if (!(await refresh(project(), true))) return;
-        toast('本轮已受理，按实际回执显示进度。');
-        if (!pmic) await openRun(result.id);
+      pmic && blocked ? null : async (fd) => {
+        if (!pmic && !fd.has('allow')) throw Error('请确认材料与额度。');
+        await dispatchFlow(spec, data.digest, rid);
       },
       true,
     );
-    if (!blocked) {
+    if (!pmic && !blocked) {
       $('confirmAction').disabled = true;
       fm.elements.allow.onchange = () => {
         $('confirmAction').disabled = !fm.elements.allow.checked;
@@ -8312,7 +8393,7 @@
     if (flowView === 'run' && !run(selectedRunId)) selectedRunId = state.runs[0]?.id || '';
     const canvas = flowView === 'compose' ? flowPage() :
       `<article id="flowReader" data-runid="${h(selectedRunId)}" tabindex="-1" aria-label="作业详情与交付">
-        ${selectedRunId ? '<p role="status">正在读取作业…</p>' : empty('尚未派工', '新建 AI 作业，预览各岗工作包后确认派发。')}
+        ${selectedRunId ? '<p role="status">正在读取作业…</p>' : empty('尚未派工', '新建 AI 作业后，可预览工作包或直接派工。')}
       </article>`;
     return `<div class="pmic-flow-workspace">
       <nav class="flow-rail" aria-label="项目 AI 作业">${flowRail()}</nav>
@@ -8378,17 +8459,14 @@
       }
     }
     if (pmic) input.deliveryTarget = r.deliveryTarget || inferDeliveryTarget(input, '');
-    const reusable = runBasisIds(r);
-    input.include = reusableBasis(reusable);
-    input.notes = reusable.filter(
-      (k) => card(k)?.state === 'draft' && card(k).origin === 'human' && !card(k).stale,
-    );
+    Object.assign(input, reusableRunBasis(r, true));
     if (!startFlow(input)) return;
     if (pmic && input.subtasks?.length) {
       planDraft.subtasksEdited = true;
       if ($('flowForm')) $('flowForm')._subtasksEdited = true;
     }
-    toast('已带入任务和当前可用依据。旧版不自动沿用，请重新预览。');
+    toast(pmic ? '已带入任务和可用依据。本人卡仅沿用同版，请核对后派工。' :
+      '已带入任务和当前可用依据。旧版不自动沿用，请重新预览。');
   }
   const stepRawSteps = new Set();
   function hasStepMarkdown(text) {
@@ -8542,7 +8620,7 @@
   }
   async function captureVerdictCounterexamples(r, verdict) {
     const pid = project(), epoch = projectEpoch;
-    const refs = runBasisIds(r).slice(0, 8).map(card)
+    const refs = runBasisIds(r, null).slice(0, 8).map(card)
       .filter((c) => c?.state === 'active' && !c.stale && cardLibrary(c) === 'project')
       .map(({ id, rev }) => ({ id, rev }));
     let saved = 0;
@@ -8591,7 +8669,7 @@
         maturityStage: r.decisionDesk?.recommendedNextStage || maturityOf(r),
         task: short(`仅深化「${title}」，按本方案交付复算并优化关键参数。\n${excerpt}`, 3999, 3999),
         subtasks: [{ worker: step.worker, title, goal: '在所选方案内优化，按统一工况给出参数差异、裕量及复验步骤。' }],
-        basis: r.steps[0]?.coreBasis || '', include: reusableBasis(runBasisIds(r)) });
+        basis: r.steps[0]?.coreBasis || '', ...reusableRunBasis(r) });
     }
     const why = step === verdict.picked ? '依据胜出方案的裁决建议，待独立验证。' : '裁决建议值，请核对是否适用于所选方案。';
     return sandboxEditor({
@@ -8644,11 +8722,11 @@
       ...points, '本轮重点：' + scope + '。', '逐项给出工况、依据、实算裕量和复验位置。',
       maturityStage === 'm4' ? '全部挂账与算式差异清零后再提交签核。' : '区分已核销项、阻塞项和仍待补证的假设。'].join('\n');
     const input = { ...defaultTask(r.flow), maturityStage, task, basis: r.steps[0]?.coreBasis || r.basis || '',
-      include: reusableBasis(runBasisIds(r)), deliveryTarget: r.deliveryTarget || inferDeliveryTarget(r, ''),
+      ...reusableRunBasis(r), deliveryTarget: r.deliveryTarget || inferDeliveryTarget(r, ''),
       accept: '按上一轮挂账逐项列出结论、验证证据及剩余风险，注明与上一轮的差异。' };
     if (r.flow === 'design' && r.taskTier) Object.assign(input, pmicContextualSubtasks(r.taskTier, { moduleName: subject },
       r.steps.some((s) => s.worker === 'layout') ? 'layout' : 'circuit'));
-    if (startFlow(input)) toast('已带入本轮挂账与可用依据，请核对后预览派工。');
+    if (startFlow(input)) toast('已带入本轮挂账与可用依据，请核对后派工。');
   }
   function decisionButtons(r, desk) {
     if (projectReadOnly()) return '';
@@ -8699,6 +8777,7 @@
       const targetStepIds = fd.getAll('targetStepIds');
       if (!release && !targetStepIds.length) throw Error('请至少选择一个需要重核的执行步骤。');
       const payload = { action: 'resolveRunDecision', runId: r.id, decision,
+        expectedStepRevs: Object.fromEntries(r.steps.map((s) => [s.id, s.rev])),
         ...(!release ? { targetStepIds } : {}), note: fd.get('note').trim(), confirmed: true };
       const signature = JSON.stringify(payload);
       if (request?.signature !== signature) {
@@ -8951,9 +9030,9 @@
         4,
         ['ask', 'return', 'approve'].includes(op),
       ) +
-      check('confirm', pay ? '已核对输入与额外模型调用。' : '已核对本次操作和版本。');
+      (pmic ? '' : check('confirm', pay ? '已核对输入与额外模型调用。' : '已核对本次操作和版本。'));
     subModal(id + ' · ' + label, body, label, async (fd, f) => {
-      if (!fd.has('confirm')) throw Error('请先确认本次操作。');
+      if (!pmic && !fd.has('confirm')) throw Error('请先确认本次操作。');
       await mutation(
         { action: 'work', op, id, rev: t.rev, note: fd.get('note'), confirmed: true },
         (f.dataset.rid ||= uid()),
@@ -9341,14 +9420,14 @@
  ${reviewGroup('checks', pmic ? '验证记录 · 标明推导、仿真或实测工况' : '验证记录 · 不能用预测替代实测', join ? join.checks : fromBase ? d.checks.map((v) => ({ name: v.name, status: 'unverified' })) : d.checks || [])}
  ${attachmentFields(d, false, join?.sketchGeometry, fromSandbox)}
  ${field('补充说明', 'note', restore ? '提议恢复 V' + d.major + ' 材料 · SHA-256 ' + d.sha : d.note || '', 4000, '记录结果来源、修订理由和局限', 2)}
- ${check('attested', '已核对附件所属版本，明确区分实测、估计和缺失证据。提交后进入待审阅。')}`;
+ ${pmic ? '' : check('attested', '已核对附件所属版本，明确区分实测、估计和缺失证据。提交后进入待审阅。')}`;
     const fm = modal(
       editing ? '修订候选材料' : fromBase ? '从接收版开始优化' : '提交候选材料',
       body,
       editing ? '重提审阅' : '生成审阅网页',
       async (fd, f) => {
         if (pid !== project()) throw Error('项目已变，请重新提交。');
-        if (!fd.has('attested')) throw Error('请核对这次提交的证据范围。');
+        if (!pmic && !fd.has('attested')) throw Error('请核对这次提交的证据范围。');
         const proposal = {
           subject: fd.get('subject'),
           title: fd.get('title'),
@@ -9409,7 +9488,7 @@
     if (restore && d.geometry) fm.elements.keepDrawings.checked = true;
     window.CoreReview.bindAttachments(fm, d, readLocal, fromSandbox ? fromSandbox.localSource || {} : null);
     fm.oninput = (ev) => {
-      if (ev.target.name !== 'attested') fm.elements.attested.checked = false;
+      if (fm.elements.attested && ev.target.name !== 'attested') fm.elements.attested.checked = false;
       if (!ev.target.checked || (!fromSandbox && !(join?.sketchGeometry && d.geometry))) return;
       const choices = ['adoptSketchGeometry', 'keepDrawings', 'removeDrawings'];
       if (!choices.includes(ev.target.name)) return;
@@ -10296,6 +10375,10 @@
   }
   // Confirm all inputs that this action will discard before changing either surface.
   function confirmDraftExit(extra = '', { reviewHandled = false, carryingReview = false, action = '继续' } = {}) {
+    if (pmic && $('flowForm')?.inert && $('directDispatch')?.disabled) {
+      toast($('flowForm').dataset.dispatched === '1' ? '本轮已受理，请刷新查看作业进度。' : '正在派工，请等本轮回执到达后再切换。');
+      return false;
+    }
     const source = drawerHasDraft() || (!reviewHandled && viewing?.hasSourceDraft?.());
     const review = !reviewHandled && !carryingReview && viewing?.hasReviewDraft?.();
     if (!extra && !review) return !source || confirmSourceDiscard();
@@ -10775,7 +10858,7 @@
         if ($('panel').open && form?.dataset.runid) await openRun(form.dataset.runid, true);
         return current() && id === pid;
       }
-      const flowBusy = was === id && Boolean($('draftPlanBtn')?.disabled || $('preview')?.disabled ||
+      const flowBusy = was === id && (!pmic || flowView === 'compose') && Boolean($('draftPlanBtn')?.disabled || $('preview')?.disabled ||
         ($('flowForm') && planDraft.doc?.saving));
       if (!flowBusy && ((force && !preserveFocus && !$('firstProject')) || was !== id || !isWriting())) {
         if (was === id) rememberTask();
@@ -11088,8 +11171,14 @@
           task: '整理勾选的意见，分别标明原话、设计理由、适用条件、反例和未决项。',
           notes: key ? [key] : [],
         });
-      case 'useCard':
-        return startFlow({ ...defaultTask(), include: [key] });
+      case 'useCard': {
+        const c = pmic && card(key);
+        if (pmic && b.dataset.rev && (c?.state !== 'active' || c.stale || b.dataset.rev !== String(c.rev)))
+          return tell('本人知识已变化，请重新打开最新版并核对后再用于新任务。');
+        return startFlow({ ...defaultTask(), include: [key],
+          ...(c?.state === 'active' && !c.stale && cardLibrary(c) === 'personal' ?
+            { personalIncludeRevs: new Map([[c.id, String(c.rev)]]) } : {}) });
+      }
       case 'newFlow':
         return startFlow();
       case 'filterCockpitTier':
@@ -11230,6 +11319,9 @@
       }
       case 'draftPlan':
         return draftPlan(b.form);
+      case 'directDispatch':
+        if (pmic) return b.form.submitDirectFlow();
+        break;
       case 'applyTierPreset':
       case 'undoTierPreset':
       case 'addSubtask':

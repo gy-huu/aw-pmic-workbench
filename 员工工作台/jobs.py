@@ -130,13 +130,17 @@ def _core_error(exc, task, protect):
 
 def arithmetic(msg):
     """Only opt-in, fenced numeric rows. Treat all other model text as inert."""
-    if "~~~aw-calc" not in msg and chr(96) * 3 + "aw-calc" not in msg:
+    header = r"(```|~~~)[ \t]*aw-calc\b"
+    heads = re.findall(header, msg, re.IGNORECASE)
+    if not heads:
         return []
     import calc_verify
-    fence = chr(96) * 3
-    parts = re.findall(r"(?ms)^[ \t]*(" + fence + r"|~~~)aw-calc[ \t]*\r?\n(.*?)^[ \t]*\1[ \t]*\r?$",msg)
     try:
-        if len(parts)!=1 or msg.count(fence+"aw-calc")+msg.count("~~~aw-calc")!=1:
+        if len(heads) != 1:
+            raise ValueError
+        block = re.search(r"^[ \t]*" + header + r"[ \t]*\r?\n(.*?)^[ \t]*\1[ \t]*\r?$",
+                          msg, re.MULTILINE | re.DOTALL | re.IGNORECASE)
+        if not block:
             raise ValueError
         def unique(pairs):
             row=dict(pairs)
@@ -144,7 +148,7 @@ def arithmetic(msg):
                 raise ValueError
             return row
         # Preserve decimal literals until calc_verify checks their exact value and exponent.
-        rows=json.loads(parts[0][1],object_pairs_hook=unique,parse_float=str)
+        rows=json.loads(block[2],object_pairs_hook=unique,parse_float=str)
         if type(rows) is not list or not 1<=len(rows)<=32:
             raise ValueError
         return calc_verify.verify_rows(rows)
@@ -1351,7 +1355,7 @@ class Desk:
                     m.pop("inboxDismissed", None)
         return [t["id"]]
 
-    def _continue_summary(self, check, confirmed, *, release_after_summary=False):
+    def _continue_summary(self, check, confirmed, *, release_after_summary=False, note=""):
         need(confirmed is True, "继续汇总将使用额外模型额度，请明确确认")
         # Older PMIC inbox dismissals cleared the pause bit but kept the review open.
         pmic = bool(getattr(self, "slim_prior", False) and check.get("coreRun"))
@@ -1383,15 +1387,17 @@ class Desk:
         check["summaryAuthorization"] = current(check)["version"]
         if release_after_summary:
             check["releaseAuthorized"] = check["summaryAuthorization"]
-            note = "已带挂账授权汇总，汇总算式通过后自动放行，未决项转入挂账清单。"
+            message = "已带挂账授权汇总，汇总算式通过后自动放行，未决项转入挂账清单。"
+            if note:
+                message += f" 备注：{note}"
         else:
             check.pop("releaseAuthorized", None)
-            note = (
+            message = (
                 "已授权继续汇总，未决项转入挂账清单供后续核销。"
                 if pmic else "本机负责人同意按本次复核额外运行一轮汇总。保留未决缺陷，不代表通过复核或工程签核。"
             )
         self.log(
-            check, "continueSummary", note, "本机负责人", "done", source_versions=versions, summaryId=summary["id"],
+            check, "continueSummary", message, "本机负责人", "done", source_versions=versions, summaryId=summary["id"],
         )
 
     def _cancel_question(self, t):
@@ -1950,8 +1956,23 @@ class Desk:
         except OSError:
             LOG.warning("未清除已处理的本地回执")
 
+    @staticmethod
+    def _read_stage(path):
+        # Use stat directly so even Python versions that suppress OSError in
+        # is_file() distinguish a sharing violation from a missing receipt.
+        for delay in (0.02, 0.05, None):
+            try:
+                return path.read_bytes() if stat.S_ISREG(path.stat().st_mode) else None
+            except FileNotFoundError:
+                return None
+            except OSError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
+
     def _recover(self, resume):
         recovered = []
+        deferred = set()
         for t in list(self.rows.values()):
             if t["state"] != "running":
                 continue
@@ -1959,10 +1980,17 @@ class Desk:
             if not re.fullmatch("[0-9a-f]{24}", key):
                 continue
             path = self.pending_dir / (key + ".json")
-            if not path.is_file():
+            try:
+                data = self._read_stage(path)
+            except OSError as exc:
+                # Preserve the running state and key for the next startup.
+                deferred.add(t["id"])
+                LOG.warning("暂存回执读取失败，保留工作卡 %s 待下次启动恢复（%s）", t["id"], type(exc).__name__)
+                continue
+            if data is None:
                 continue
             try:
-                obj = json.loads(path.read_bytes(), object_pairs_hook=runner._unique_fields)
+                obj = json.loads(data, object_pairs_hook=runner._unique_fields)
                 need(
                     obj["id"] == t["id"] and obj["key"] == key and type(obj["output"]) is dict,
                     "回执不匹配",
@@ -1983,7 +2011,7 @@ class Desk:
         self._dirty.extend(self.rows)
         self.propagate()
         for t in list(self.rows.values()):
-            if t["id"] in self._pending:
+            if t["id"] in self._pending or t["id"] in deferred:
                 continue
             if t["state"] == "queued" and t.get("coreRun") and t.get("agentState"):
                 # Committed tool result or answer. No next model request was issued.
