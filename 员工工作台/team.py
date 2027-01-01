@@ -147,12 +147,31 @@ side 取 left|right|top|bottom，引脚 kind 取 power|sw|sense|control|status|g
 ```""",
 }
 
-_CARDS = """
+_CORE_CARDS = """
 在 deliverable 中先写简述（≤400 字），随后只附一个 aw-cards 代码块，块内是含 1～6 张小型知识卡片的严格 JSON 数组。
 每张卡只写一条可独立复用的知识，严禁写入厂商料号或单个项目的规格书参数表，禁止标注规格基线或文档导入。
 kind 仅取 lesson|decision|counterexample|rule|evidence|note。按以下字段填写真实内容。
 ```aw-cards
 [{"kind":"lesson","title":"≤60字","body":"200～700字，含结论、机理依据、失效反例边界、验证方法","scope":"适用模块与工况","tags":["标签"]}]
+```"""
+
+
+PMIC_CARD_GOAL = (
+    "宁缺毋滥，只提炼 0～3 张可跨项目复用的 IC 电路或版图设计机理、失效反例卡片草稿。"
+    "若仅做了常规模块参数核对，未发现可复用的设计机理或失效反例，aw-cards 必须返回空数组 []。"
+    "每张卡须带一个“模块:<模块名>”标签，模块名限基准与偏置、环路与调制、功率与滤波、保护与时序、"
+    "版图与寄生、架构与接口。仅模块特有的易错点用 rule 并加“注意事项”标签。"
+)
+_CARDS = "\n" + PMIC_CARD_GOAL + """
+在 deliverable 中先写简述（≤400 字），随后只附一个 aw-cards 代码块，块内为严格 JSON 数组。
+每张卡只写一条知识，严禁写入厂商料号或单个项目的规格书参数表，禁止标注规格基线或文档导入。
+kind 取 lesson|counterexample|decision|evidence 或上述限定的 rule。示例格式
+```aw-cards
+[{"kind":"lesson","title":"≤60字","body":"200～700字，含结论、机理依据、失效反例边界、验证方法","scope":"适用模块与工况","tags":["模块:基准与偏置"]}]
+```
+无可提炼知识时用下列代码块收尾
+```aw-cards
+[]
 ```"""
 
 
@@ -497,7 +516,7 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
             if t["coreFlow"] == "distill":
                 prompt += "\n仅整理本次明确选中的意见，记录分歧与采纳边界，不推断未提供的意见或身份。"
             if t.get("coreTarget") == "cards":
-                prompt = prompt.replace("1500字以内，", "") + _CARDS
+                prompt = prompt.replace("1500字以内，", "") + (_CARDS if slim_prior else _CORE_CARDS)
         if mode in ("ask", "return"):
             _core_followup(t, fields, slim=slim_prior)
         elif t.get("coreCorrection"):

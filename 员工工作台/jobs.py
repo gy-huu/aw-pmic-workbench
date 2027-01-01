@@ -802,7 +802,20 @@ class Desk:
             stamp=stamp,
         )
 
-    def submit_core(self, spec):
+    def _dismiss_core(self, members):
+        """Close an entire inbox item in the caller's queue transaction."""
+        for task in members:
+            if task["state"] in WAITING | {"running", "asking"}:
+                self.cancel(task)
+                self._interrupted(task, "stop", "本机负责人已终止并关闭本轮待办", "本机负责人", "stopped")
+            self.touch(task)
+            task["inboxDismissed"] = True
+            if task.get("summaryPaused"):
+                task["summaryPaused"] = False
+                task.pop("summaryAuthorization", None)
+        return [t["id"] for t in sorted(members, key=lambda t: t.get("coreStep", 0))]
+
+    def submit_core(self, spec, *, replaces_run_id=""):
         """Only service-side frozen bundles may enter this path; no HTTP action accepts this structure."""
         spec = copy.deepcopy(spec)
         rid, phases = core_jobs.validate(spec, team.ROLES)
@@ -816,7 +829,17 @@ class Desk:
                 return json.loads(seen[1])
             need(not self.shutdown and self.core_enabled, "当前无法派发知识项目工作")
             need(not self._core_groups.get(spec["runId"]), "该轮已派工，请查原工作卡")
-            return self.change(lambda: self._create_core(spec, phases), receipt)
+
+            def commit():
+                ids = self._create_core(spec, phases)
+                if replaces_run_id and replaces_run_id != spec["runId"]:
+                    old = [self.rows[k] for k in self._core_groups.get(replaces_run_id, ())
+                           if self.rows[k].get("coreProject") == spec["projectId"]]
+                    if old and not any(t["state"] in ("running", "queued") for t in old):
+                        self._dismiss_core(old)
+                return ids
+
+            return self.change(commit, receipt)
 
     def _create_core(self, spec, phases):
         ids = ["W-%03d" % (self._next + i) for i in range(len(phases))]
@@ -1027,6 +1050,15 @@ class Desk:
             ids = self.change(commit, (rid, signature))
             return dict(ok=True, ids=ids, replayed=False)
 
+    def replay_request(self, receipt):
+        """Read a committed result while holding the same lock as the next change."""
+        rid, signature = receipt
+        with closing(self.connect()) as db:
+            seen = db.execute("SELECT digest,ids FROM requests WHERE rid=?", (rid,)).fetchone()
+        if seen:
+            need(seen[0] == signature, "这个请求已使用，不可改动后重放")
+            return json.loads(seen[1])
+
     def action(self, d):
         need(type(d) is dict, "操作格式不正确")
         need(not any(type(k) is not str or k.startswith("core") or k in core_jobs.RESERVED for k in d),
@@ -1041,12 +1073,9 @@ class Desk:
                         d, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")
                     )
                 )
-                with closing(self.connect()) as c:
-                    seen = c.execute("select digest,ids from requests where rid=?", (rid,)).fetchone()
-                if seen:
-                    need(seen[0] == sig, "这个请求已使用，不可改动后重放")
-                    return json.loads(seen[1])
                 receipt = (rid, sig)
+                if (ids := self.replay_request(receipt)) is not None:
+                    return ids
             if d.get("action") in ("approve", "continueSummary") and type(d.get("id")) is str:
                 card = self.rows.get(d["id"])
                 if card and card.get("coreRun") and card["rev"] == d.get("rev") and not card.get("staleSource"):
@@ -1222,10 +1251,9 @@ class Desk:
 
         t = self.rows.get(text(d, "id", 60))
         need(t and type(d.get("rev")) is int and t["rev"] == d.get("rev"), "工作卡有新变化，请刷新复查")
-        need(
-            not t.get("supersededBy") and not t.get("staleSource"),
-            "已有新版本，仅保留历史，可按当前版另行交接。",
-        )
+        need(not t.get("supersededBy"), "已有新版本，仅保留历史，可按当前版另行交接。")
+        if op != "stop":
+            need(not t.get("staleSource"), "已有新版本，仅保留历史，可按当前版另行交接。")
         note = text(d, "note", 5000, op in ("ask", "return"))
         if op == "continueSummary":
             self._continue_summary(t, d.get("confirmed"))
@@ -1294,6 +1322,11 @@ class Desk:
                 self.log(t, "question" if op == "ask" else "feedback", note, "本机负责人", "queued")
         else:
             raise ValueError("操作不支持")
+        if t.get("coreRun") and op in ("continueSummary", "retry", "ask", "return"):
+            for m in self.members(t):
+                if m.get("inboxDismissed"):
+                    self.touch(m)
+                    m.pop("inboxDismissed", None)
         return [t["id"]]
 
     def _continue_summary(self, check, confirmed):

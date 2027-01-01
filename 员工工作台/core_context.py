@@ -10,6 +10,7 @@ from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 import re
+import unicodedata
 
 import core_intake
 from core_store import _match as fresh
@@ -20,9 +21,45 @@ MIN_BUDGET = 800
 DEFAULT_BUDGET = 3200
 MAX_BUDGET = 32000
 MAX_PMIC_SPECIALIST_AUTO_CARDS = 6
+MAX_PMIC_MODULE_AUTO_CARDS = 3
 _SPECIALIST_ROLES = frozenset({
     "architect", "design", "layout", "rd_interface", "rd_budget", "rd_floorplan", "rd_interconnect",
 })
+_MODULE_SPECIALIST_ROLES = _SPECIALIST_ROLES | {"feasibility", "research", "tech_challenge"}
+_MODULE_KEYWORDS = {
+    "基准与偏置": (
+        "基准 带隙 偏置 参考电压 参考源 温漂 曲率 修调 简并",
+        "bandgap bgr vref vfb_eq ptat ctat ibias",
+    ),
+    "环路与调制": (
+        "环路 补偿 误差放大 调制 斜坡 零点 极点 相位裕度 增益裕度 穿越频率 纹波 瞬态 前馈 分压 反馈网络",
+        "cot pwm pfm dcs loop ea cff vfb",
+    ),
+    "功率与滤波": (
+        "功率管 开关管 功率级 功率回路 栅极 驱动 死区 自举 导通电阻 电感 滤波 续流 效率 压差 半桥 占空比",
+        "ron rds fet mosfet sw lc cout cin bootstrap dcr",
+    ),
+    "保护与时序": (
+        "保护 限流 过流 过压 欠压 过温 热关断 短路 打嗝 软启动 使能 上电 掉电 时序 开漏 上拉 监测窗口 迟滞",
+        "uvlo ocp ovp otp scp pg pgood en tss ilim ilimn",
+    ),
+    "版图与寄生": (
+        "版图 布局 布线 匹配 共心 护环 隔离 寄生 金属 过孔 电迁移 压降 热阻 封装 走线 功率地",
+        "layout floorplan drc lvs erc pex ir-drop irdrop",
+    ),
+    "架构与接口": (
+        "总体架构 系统架构 电源树 电源轨 多相 均流 总线 寄存器 引脚映射 状态机",
+        "i2c spi pmbus",
+    ),
+}
+PMIC_MODULE_DOMAINS = tuple(_MODULE_KEYWORDS)
+_MODULE_PATTERNS = {
+    name: (cn.split(), re.compile(r"(?<![a-z0-9])(?:" + "|".join(en.split()) + r")(?![a-z0-9])"))
+    for name, (cn, en) in _MODULE_KEYWORDS.items()
+}
+_GLOBAL_REDLINE = re.compile(
+    r"绝对最大|耐压|极限|推荐工作范围|供电范围|工作与存储温度|温度红线|结温|存储温度|ESD|闩锁", re.I
+)
 _CARD = re.compile(r"K-[a-f0-9]{32}")
 _PROJECT = re.compile(r"P-[a-f0-9]{32}")
 _CODE = re.compile(r"[KM][0-9]{3,}")
@@ -137,6 +174,36 @@ def extract_pdk_codes(tags) -> list[str]:
 
 def is_reference_inventory_card(card) -> bool:
     return "参考设计清单" in card.get("tags", ())
+
+
+def infer_pmic_modules(title="", body="", scope="", tags=()) -> list[str]:
+    """Use explicit labels first, otherwise score distinct terms as in the PMIC UI."""
+    tags = [unicodedata.normalize("NFKC", t).strip() for t in tags or ()]
+    assigned = [name for name in PMIC_MODULE_DOMAINS if f"模块:{name}" in tags]
+    if assigned:
+        return assigned
+    primary = unicodedata.normalize("NFKC", " ".join((title, *tags))).lower()
+    secondary = unicodedata.normalize("NFKC", scope + " " + body).lower()
+
+    def hits(text, words, pattern):
+        return sum(word in text for word in words) + len(set(pattern.findall(text)))
+
+    scores = {name: 3 * hits(primary, *terms) + hits(secondary, *terms)
+              for name, terms in _MODULE_PATTERNS.items()}
+    threshold = max(2, max(scores.values()) * 0.6)
+    return [name for name in sorted(scores, key=scores.get, reverse=True) if scores[name] >= threshold][:2]
+
+
+def is_pmic_checklist_card(card) -> bool:
+    return card.get("kind") in ("rule", "note") or bool(
+        {"注意事项", "模块检查单"}.intersection(card.get("tags") or ())
+    )
+
+
+def _is_global_chip_redline(card):
+    tags = card.get("tags", ())
+    return bool(any(t.casefold().startswith("pdk:") for t in tags) or "器件选型表" in tags
+                or _GLOBAL_REDLINE.search(" ".join((card["title"], *tags))))
 
 
 def is_local_only_card(card, local_only_codes=()) -> bool:
@@ -273,14 +340,47 @@ def _terms(raw):
     return cjk - _GENERIC, signals, numbers
 
 
+# Split common phrases before n-gram extraction so "输出电压" does not
+# produce spurious shared terms such as "出电" and "出电压".
+_MODULE_GENERIC = re.compile(
+    r"输入|输出|电压|电流|模块|电路|设计|核查|仿真|验证|参数|指标|规格|范围|工况|本轮|验收|要求|项目|芯片|信号|任务"
+)
+_NON_SIGNALS = frozenset("pmic ic pdk pvt tt ff ss fs sf typ min max mv ma ua na uv khz mhz hz ns us ms".split())
+
+
+def _module_terms(raw):
+    cjk, signals, _ = _terms(_MODULE_GENERIC.sub(" ", raw))
+    return cjk, signals - _NON_SIGNALS
+
+
+def _is_module_relevant_spec(card, focus_text, focus_modules, *, focus_terms=None):
+    title, body = card["title"], card["body"]
+    scope, tags = card.get("scope", ""), card.get("tags", ())
+    if focus_modules and not set(focus_modules).isdisjoint(infer_pmic_modules(title, body, scope, tags)):
+        return True
+    terms, signals = focus_terms or _module_terms(focus_text)
+    card_terms, card_signals = _module_terms(" ".join((title, body, scope, *tags)))
+    return bool(signals & card_signals) or len(terms & card_terms) >= 2
+
+
 def _rank(card, task_terms, role_terms, tags, *, specialist=False, subtask_terms=(set(), set(), set()),
-          target_pdk_code=""):
+          target_pdk_code="", module_focus=None):
     """Lexical hints never turn a draft into evidence or override a dependency."""
     card_tags = {_normal(t).strip() for t in card.get("tags", [])}
     hits = len(tags & card_tags)
     primary = _terms(card["title"] + " " + " ".join(sorted(card_tags)))
     body = _terms(card["body"] + " " + card.get("scope", ""))
     merged = [a | b for a, b in zip(primary, body, strict=True)]
+    if module_focus and not hits and _source_tier(card)[0] == "project_experience":
+        domains, (terms, signals) = module_focus
+        if signals.isdisjoint(merged[1]):
+            other = infer_pmic_modules(card["title"], card["body"], card.get("scope", ""), card.get("tags", ()))
+            if domains and other and domains.isdisjoint(other):
+                return 0, f"属其他模块经验/注意事项（{'/'.join(other)}），跨模块自动隔离"
+            # A lone task keyword scores too little to establish a domain.
+            # Broad role vocabulary alone must not substitute for a task match.
+            if not domains and other and terms.isdisjoint(merged[0]):
+                return 0, "与当前模块相关性不足，已按上下文瘦身略过"
     links = [len(a & b) for a, b in zip(task_terms, merged, strict=True)]
     title_bonus = sum(min(4, len(a & b)) for a, b in zip(task_terms, primary, strict=True))
     role_hits = sum(len(a & b) for a, b in zip(role_terms, merged, strict=True))
@@ -312,14 +412,18 @@ def _rank(card, task_terms, role_terms, tags, *, specialist=False, subtask_terms
         )
         if n
     ]
+    penalty = ""
     target = target_pdk_code.strip().casefold()
     if target:
         if target in {c.casefold() for c in extract_pdk_codes(card.get("tags", ()))}:
             score += 2
             why.append("同工艺")
         elif score > 0 and cross_pdk_banner(card, target_pdk_code):
-            return max(1, score // 3), "、".join(why) + " · 跨工艺降权参考"
-    return score, "、".join(why)
+            score = max(1, score // 3)
+            penalty = " · 跨工艺降权参考"
+    if module_focus and not hits and score < 30:
+        return 0, "与当前模块相关性不足，已按上下文瘦身略过"
+    return score, "、".join(why) + penalty
 
 
 def _name(card):
@@ -755,7 +859,7 @@ def _envelope(project, version, task, role):
 def build_context(
     view, *, task, role="custom", budget=DEFAULT_BUDGET, tags=None, include=None, include_revs=None,
     exclude=None, notes=None, auto=True, pmic_only=False, subtask="", architecture_contract="",
-    target_pdk_code="", local_only_codes=(),
+    target_pdk_code="", local_only_codes=(), task_tier="",
 ):
     """Build a bounded, auditable context. A blocked result never contains a partial prompt."""
     result = dict(
@@ -819,7 +923,15 @@ def build_context(
             warnings.append(f"已按本机保密设置略过 {skipped_count} 张仅本机工艺卡，未外发模型。")
     picker = _Picker(cards, role, task, notes, exclude, unselected_personal=unselected_personal,
                      pmic_only=pmic_only, target_pdk_code=target_pdk_code, local_only=local_only)
+    scoped = pmic_only and task_tier in ("module", "subblock_opt")
+    module_focus = None
+    if scoped:
+        focus_text = "\n".join((task, subtask, architecture_contract))
+        focus_modules = set(infer_pmic_modules(title=subtask, body=task + "\n" + architecture_contract, tags=tags))
+        focus_terms = _module_terms(focus_text)
+        module_focus = focus_modules, focus_terms
     mandatory = {}
+    deferred_specs = {}
     ordered = sorted(cards, key=lambda k: _name(cards[k]))
     eligible = [k for k in ordered if k not in local_only]
     for key in eligible:
@@ -827,6 +939,11 @@ def build_context(
         if reason := _mandatory_reason(card, pmic_only):
             if card.get("stale") or card.get("staleReasons"):
                 warnings.append(_name(card) + " 的规则或固定内容已过期，已排除，请复核。")
+            elif (scoped and key not in explicit and key not in picker.invalid and not card.get("pinned")
+                  and _source_tier(card)[0] == "spec_boundary" and not _is_global_chip_redline(card)
+                  and not _is_module_relevant_spec(card, focus_text, focus_modules, focus_terms=focus_terms)):
+                deferred_specs[key] = card
+                picker.omitted[key] = "非本模块直接规格，已附短号目录（可用 search_knowledge 按需调阅）"
             else:
                 mandatory[key] = reason
     for key in include:
@@ -844,6 +961,14 @@ def build_context(
             error = _name(cards[key]) + " 必选内容不完整。" + str(exc) + "。"
             blockers.append(error)
             picker.omitted[key] = str(exc)
+    # A full-text rule may still depend on a card from another module.
+    # Keep that dependency in full and skip its duplicate index entry.
+    directory = [
+        f"{_name(c).split('@')[0]} {_quoted(c['title'][:34])[1:-1]}"
+        for key, c in deferred_specs.items() if key not in picker.selected and key not in picker.excluded
+    ]
+    if directory:
+        prefix += "\n【其他现行规格目录（需跨模块核对时用 search_knowledge 按短号调阅）】\n" + "；".join(directory)
     used = len(prefix) + len(suffix) + picker.size(picker.selected)
     if used > budget:
         solution = f"请将预算提高至至少 {used} 字，或" if used <= MAX_BUDGET else f"已超过 {MAX_BUDGET} 字上限，请"
@@ -855,15 +980,16 @@ def build_context(
     ranks = []
     if not blockers:
         query = _terms(task)
-        specialist = pmic_only and role in _SPECIALIST_ROLES
-        # Subtasks influence optional retrieval only, never the prompt or scope checks.
+        specialist = pmic_only and role in (_MODULE_SPECIALIST_ROLES if scoped else _SPECIALIST_ROLES)
+        auto_limit = MAX_PMIC_MODULE_AUTO_CARDS if scoped else MAX_PMIC_SPECIALIST_AUTO_CARDS
+        # Subtasks influence retrieval but never change operating-point checks.
         subtask_terms = _terms(subtask) if specialist and subtask.strip() else (set(), set(), set())
         words = _ROLE_WORDS if specialist else _CLASSIC_ROLE_WORDS
         role_terms = _terms(
             " ".join([role, *_ROLES[role], words.get(role, "")]) if role != "custom" else ""
         )
         for key in eligible:
-            if key in picker.selected or key in picker.invalid or key in picker.excluded:
+            if key in picker.selected or key in picker.invalid or key in picker.excluded or key in deferred_specs:
                 continue
             if key in unselected_personal:
                 picker.omitted[key] = "本人知识仅在手动选择后带入"
@@ -876,7 +1002,7 @@ def build_context(
                 continue
             score, reason = _rank(
                 cards[key], query, role_terms, tags, specialist=specialist, subtask_terms=subtask_terms,
-                target_pdk_code=target_pdk_code,
+                target_pdk_code=target_pdk_code, module_focus=module_focus,
             )
             if score:
                 ranks.append((-score, _name(cards[key]), key, reason))
@@ -886,9 +1012,9 @@ def build_context(
         for _, _, key, reason in sorted(ranks):
             if key in picker.selected:
                 continue
-            if specialist and auto_bundles >= MAX_PMIC_SPECIALIST_AUTO_CARDS:
+            if (specialist or scoped) and auto_bundles >= auto_limit:
                 picker.omitted[key] = (
-                    f"已达单专员自动检索精简上限（{MAX_PMIC_SPECIALIST_AUTO_CARDS} 条），避免无关上下文膨胀"
+                    f"已达单专员自动检索精简上限（{auto_limit} 条），避免无关上下文膨胀"
                 )
                 continue
             try:

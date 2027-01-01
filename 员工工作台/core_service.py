@@ -981,6 +981,46 @@ def _reusable_tags(tags):
     return [t for t in (tags or ()) if t not in _BASELINE_MARKERS]
 
 
+def _merged_module_checklist(dom, targets, cards, local_codes):
+    def concise(text, limit):
+        text = " ".join(text.split())
+        if len(text) <= limit:
+            return text
+        return (_clip_spec_text(text, limit - 1)[0] or text[:limit - 1]) + "…"
+
+    count = len(targets)
+    source_ids = {c["id"] for c in targets}
+    tags = ["注意事项", "模块检查单", f"模块:{dom}"]
+    if any(_local_card(c, local_codes) for c in targets):
+        tags.append("NDA:仅本机")
+    frequent = collections.Counter(tag for c in targets for tag in _reusable_tags(c["tags"])
+                                   if not tag.startswith(("模块:", "模块：")))
+    tags.extend(tag for tag in frequent if tag.upper().startswith("PDK:"))
+    tags.extend(tag for tag, _ in frequent.most_common())
+    scopes = dict.fromkeys(c["scope"] for c in targets if c["scope"])
+    scope = "；".join(concise(s, 1800 // len(scopes) - 1) for s in scopes)
+    lines = []
+    for i, card in enumerate(targets, 1):
+        prefix = f"{i}. 【{card['code']} · {' '.join(card['title'].split())}】"
+        lines.append(prefix + concise(card["body"], 8000 // count - len(prefix) - 1))
+
+    # Drop pins that would be invalidated directly or transitively by this very merge.
+    heads = {c["id"]: dict(c, state="retired") if c["id"] in source_ids else c for c in cards}
+    _, stale = core_store._staleness(heads)
+    refs = {}
+    for c in targets:
+        for ref in c["refs"]:
+            parent = heads.get(ref["id"])
+            if (parent and parent["library"] == "project" and parent["state"] == "active"
+                    and parent["rev"] == ref["rev"] and not parent["stale"] and ref["id"] not in stale):
+                refs[ref["id"]] = ref
+    active = all(c["state"] == "active" and not c["stale"] for c in targets)
+    return dict(kind="rule", state="active" if active else "draft",
+                title=f"{dom} · 模块设计注意事项与核查清单（合并 {count} 项）"[:60],
+                scope=scope, tags=list(dict.fromkeys(tags))[:24],
+                body="\n".join(lines), refs=list(refs.values())[:64])
+
+
 _EXTERNAL_TYPES = {".md", ".txt", ".json", ".csv", ".xlsx", ".pdf", ".docx"}
 _EXTERNAL_FILES, _EXTERNAL_TOTAL = 120, 24 * 1024 * 1024
 
@@ -1622,7 +1662,7 @@ def _delivery_markdown(result):
     return (result.get("structured") or {}).get("deliverable") or result["text"]
 
 
-def _delivery_cards(detail, pmic_only, normalizer):
+def _delivery_cards(detail, pmic_only, normalizer, *, allow_empty=False):
     latest = current_result(detail)
     text = _delivery_markdown(latest)
     for match in _CARD_FENCE.finditer(text):
@@ -1630,6 +1670,8 @@ def _delivery_cards(detail, pmic_only, normalizer):
             rows = json.loads(match[1], object_pairs_hook=runner._unique_fields)
         except (ValueError, RecursionError):
             continue
+        if allow_empty and rows == []:
+            return []
         if cards := _small_cards(rows, pmic_only):
             return cards
     cards = _small_cards(_split_into_small_cards(text, pmic_only=pmic_only), pmic_only)
@@ -2252,6 +2294,42 @@ def mandatory(view, *, pmic_only=False, local_only_codes=()):
             ),
         ]
     )
+
+
+def _is_followup_failure(task):
+    return bool(core_jobs.followup(task)
+                or (task.get("mode") == "ask" and task.get("resume_state") in ("done", "review")
+                    and current_result(task) is not None))
+
+
+def _goal_blocker(view):
+    goal = view["project"]["goal"]
+    if not goal.strip():
+        return "请先补充项目目标。"
+    if _PENDING_GOAL_RE.match(goal):
+        return "规格书后台提炼尚未完成，请等待目标自动更新或先手动修订确认项目目标后再派工。"
+    return ""
+
+
+def _mandatory_blockers(view, pmic_only, local_codes):
+    for card in view["cards"]:
+        if pmic_only and _local_card(card, local_codes):
+            continue
+        if card["stale"] and core_context.is_mandatory(card, pmic_only=pmic_only):
+            yield card["code"] + " 是失效的常驻依据。请先重验、改版或撤回。"
+
+
+def _step_context(view, options, *, expand_budget=False):
+    pack = core_context.build_context(view, **options)
+    if expand_budget:
+        _, required = _preview_blockers(pack["blockers"])
+        if required:
+            options["budget"] = min(core_context.MAX_BUDGET, required + 800)
+            pack = core_context.build_context(view, **options)
+    if "architecture_contract" in options and any(_BUDGET_OVERFLOW_RE.match(b) for b in pack["blockers"]):
+        del options["architecture_contract"]
+        pack = core_context.build_context(view, **options)
+    return pack
 
 
 _PROFILE_REASON = "采纳项目工艺与参考档案"
@@ -3259,6 +3337,64 @@ class CoreService:
             producedCardCount=sum(card_counts[key] for key in {r["id"] for r in run["steps"]}),
         )
 
+    def _retry_inputs_ready(self, task):
+        return all((dep := self.desk.rows.get(key)) and dep["state"] in TERMINALS and current_result(dep) is not None
+                   for key in task.get("deps", ()))
+
+    def _run_human_reason(self, run, members, view, lookup, guard):
+        if not run["stale"] and run["state"] not in ("failed", "blocked"):
+            return ""
+        parts = []
+        old, new = members[0]["coreGoalRev"], view["project"]["rev"]
+        if old != new:
+            parts.append(f"派工后项目目标已升版（R{old} → R{new}）")
+
+        changed = {}
+        for ref in chain.from_iterable(core_jobs.refs(t) for t in members):
+            key = ref["id"]
+            card = lookup.get(key)
+            if not card:
+                changed[None] = "原资料已撤回或不再可用"
+            elif card["state"] == "retired":
+                changed[key] = card["code"] + " 已撤回"
+            elif card["rev"] != ref["rev"]:
+                changed[key] = f"{card['code']} R{ref['rev']}→R{card['rev']}"
+            elif card["stale"]:
+                changed[key] = card["code"] + " 需复查"
+            if len(changed) == 2:
+                break
+        if changed:
+            parts.append("派工后所引资料已变更（如 " + "、".join(changed.values()) + "）")
+        if any(t.get("coreGuard") not in (None, guard) for t in members):
+            pinned = {ref["id"] for t in members for ref in t.get("coreRefs", ())}
+            added = [c["code"] for c in lookup.values() if c["id"] not in pinned and not c["stale"]
+                     and core_context.is_mandatory(c, pmic_only=True)]
+            if added:
+                parts.append(f"派工后新增了 {len(added)} 项现行规格/规则卡（{'、'.join(added[:3])}），旧快照已停用")
+            elif not parts:
+                parts.append("派工后项目常驻规格或规则卡有更新，旧快照已停用")
+
+        errors = (next((e for e in reversed(t["history"]) if e["kind"] == "error"), {})
+                  for t in reversed(members) if t["state"] == "failed")
+        error = max(errors, key=lambda e: e.get("at", ""), default={}).get("text", "")
+        if "模型步骤格式或授权范围无效" in error or "模型未返回结构化步骤" in error:
+            parts.append("模型返回格式异常（未按约定 JSON 结构收尾）")
+        elif "交付字段为空或过长" in error:
+            parts.append("模型交付内容为空或超出长度上限")
+        elif error and "项目依据、版本或授权已变化" not in error and "本轮已停止沿用旧依据" not in error:
+            sentence = _SENTENCE_END.split(error.strip(), 1)[0].partition("\n")[0]
+            if clean := self._milestone_text(sentence.rstrip("。；"), 160, error):
+                parts.append(clean)
+        if not parts:
+            if run["stale"]:
+                parts.append("本轮使用的资料或授权已失效，请核对项目和图纸版本")
+            elif run["state"] == "blocked":
+                parts.append("上游步骤尚未完成，请先处理上游任务")
+            else:
+                parts.append("本轮有步骤执行失败，请查看该步骤的工作记录")
+        tail = "（可按最新依据重试或关闭此待办）" if run["stale"] or run["state"] == "failed" else ""
+        return "；".join(parts) + tail
+
     def _runs(self, view, check_basis=None):
         if not view["project"]:
             return []
@@ -3286,17 +3422,29 @@ class CoreService:
             first = self.desk.rows[rows[0]["id"]]
             paused = next((r for r in rows if r["phase"] == "check" and r.get("summaryPaused")
                            and not r.get("staleSource")), None)
+            any_running = self.pmic_only and any(
+                r["id"] in self.desk.active or r["id"] in self.desk._pending or r["state"] in ("running", "asking")
+                or _is_followup_failure(self.desk.rows[r["id"]])
+                for r in rows
+            )
             reasons = []
             for row in rows:
                 task = self.desk.rows[row["id"]]
-                why = _context_reason(task, view, lookup,
-                                      guard=guard if _generating_delivery(task) else None) or check_basis(row)
+                check_guard = _generating_delivery(task) or (self.pmic_only and task["state"] in ("failed", "stopped"))
+                why = _context_reason(task, view, lookup, guard=guard if check_guard else None) or check_basis(row)
                 if (pid in self.collab.rooms and row["coreProject"] == pid and type(row.get("coreGoalRev")) is int
                         and row["coreGoalRev"] < view["project"]["rev"]):
                     # A binding can adopt the team's name. Keep the original job and seal
                     # untouched while presenting it under this project's current UUID/name.
                     row["project"] = view["project"]["name"]
                 row["stale"] = bool(why or row.get("staleSource"))
+                if self.pmic_only:
+                    row["canRefreshRetry"] = bool(not any_running
+                                                  and row["state"] in ("failed", "stopped")
+                                                  and not task.get("supersededBy")
+                                                  and not _is_followup_failure(task)
+                                                  and (row["stale"] or task.get("staleSource"))
+                                                  and self._retry_inputs_ready(task))
                 if why:
                     reasons.append(why)
                 if row.get("staleSource"):
@@ -3324,6 +3472,9 @@ class CoreService:
                 )
             )
             if self.pmic_only:
+                members = [self.desk.rows[r["id"]] for r in rows]
+                out[-1]["dismissed"] = bool(members and all(t.get("inboxDismissed") for t in members))
+                out[-1]["humanReason"] = self._run_human_reason(out[-1], members, view, lookup, guard)
                 self._run_milestone(out[-1], card_counts)
         return sorted(out, key=lambda x: (x["created"], int(x["steps"][0]["id"][2:])), reverse=True)
 
@@ -3508,7 +3659,9 @@ class CoreService:
                     _ingest_profile(advisory, routing=models["routing"], fast_model=fast_model)
                 ) if advisory else ""
                 snapshot.extend((data["ingestReady"], data["ingestModel"], data["assistantModel"]))
-                snapshot.append([(r["milestoneTitle"], r["producedCardCount"], r["conclusionBrief"], r["nextStep"])
+                # Closing a terminal inbox item changes no step revision.
+                snapshot.append([(r["milestoneTitle"], r["producedCardCount"], r["conclusionBrief"], r["nextStep"],
+                                  r["dismissed"], r["humanReason"], [s["canRefreshRetry"] for s in r["steps"]])
                                  for r in runs])
             # Keep the local snapshot consistent with its stamp even during an unlocked model reply.
             assist = self.pmic_assist
@@ -4798,6 +4951,80 @@ class CoreService:
             refined.append({k: advice[k] for k in item})
         return self._protect_material(dict(ok=True, source="ai", engine=plain(engine, 180), items=refined))
 
+    def _compact_module_checklists(self, pid, d):
+        core_store._identifier(pid, "P")
+        dom, dry = d.get("moduleDomain"), d.get("dryRun", False)
+        need(set(d) <= {"action", "projectId", "moduleDomain", "cardIds", "dryRun", "expectedRevs",
+                        "requestId", "confirmed"} and type(dry) is bool, "合并模块检查单参数有误。")
+        need(type(dom) is str and dom in core_context.PMIC_MODULE_DOMAINS, "请选择有效的模块。")
+        ids = d.get("cardIds")
+        if "cardIds" in d:
+            need(type(ids) is list and len(ids) <= 24 and all(core_jobs.match(core_jobs.ENTRY, k) for k in ids)
+                 and len(ids) == len(set(ids)), "请选择最多 24 张不重复的项目知识卡。")
+        if not dry:
+            need(d.get("confirmed") is True, "请核对合并预览，确认后再撤回原卡。")
+            request = request_uuid(d.get("requestId")).hex
+            fingerprint = core_jobs.fingerprint({k: v for k, v in d.items() if k != "requestId"})
+
+        def result_for(db, receipt):
+            # The global request ledger outlives the project. Keep only a revision
+            # locator there, never a second copy of the checklist or NDA material.
+            row = db.execute("SELECT * FROM card_revisions WHERE project_id=? AND id=? AND rev=?",
+                             (pid, receipt["id"], receipt["rev"])).fetchone()
+            fresh(row, "原模块检查单已不在当前项目，请刷新。")
+            created = core_store._card(row)
+            return self._protect_material(dict(ok=True, dryRun=False, created=created, retiredIds=receipt["retiredIds"]))
+
+        with self.desk.lock:
+            self._ensure_task_access(pid)
+            member = self.collab.identity(pid)
+            need(pid not in self.collab.rooms or core_collab.can_approve_knowledge(member),
+                 "团队协同下合并模块检查单需负责人或架构席位权限。")
+            with self.store._open(write=not dry) as db:
+                fresh(db is not None, "项目不存在，请刷新后重新选择。")
+                if not dry and (prior := self.store._receipt(db, request, fingerprint)) is not None:
+                    return result_for(db, prior)
+                # Read heads and source-job validity under the same locks as capture and retirement.
+                cards = self._annotate_sources(self.store._snapshot(pid, _db=db))["cards"]
+                self.router.protect(cards)
+                targets = []
+                for c in cards:
+                    if (c["projectId"] != pid or c["library"] != "project" or c["state"] == "retired"
+                            or (ids is not None and c["id"] not in ids) or _is_pmic_spec_card(c)
+                            or not core_context.is_pmic_checklist_card(c)):
+                        continue
+                    # A non-host peer edit is provisional until echoed by the host.
+                    if c.get("pending") or (c.get("peerReadOnly") and not (
+                            member and member.get("isHost") and self.collab.can_edit_shared_card(pid, c))):
+                        continue
+                    if dom in core_context.infer_pmic_modules(c["title"], c["body"], c["scope"], c["tags"]):
+                        targets.append(c)
+                revs = {c["id"]: c["rev"] for c in targets}
+                if not dry:
+                    expected = d.get("expectedRevs")
+                    fresh(type(expected) is dict and expected == revs and all(type(v) is int for v in expected.values()),
+                          "待合并的知识卡或版次已变化，请重新预览。")
+                count = len(targets)
+                need(2 <= count <= 24, "该模块至少需要 2 条待合并的注意事项或规则卡。" if count < 2
+                     else "一次最多合并 24 条，请分批选择。")
+                codes = [c["code"] for c in targets]
+                _, local_codes = self._project_pdk_guard(pid)
+                merged = _merged_module_checklist(dom, targets, cards, local_codes)
+                if dry:
+                    return self._protect_material(dict(ok=True, dryRun=True, moduleDomain=dom, sourceCount=count,
+                                                       sourceCodes=codes, sourceIds=list(revs), expectedRevs=revs,
+                                                       mergedCard=merged))
+                capture = dict(merged, action="capture", projectId=pid, origin="human", shared=False,
+                               reason=f"合并同模块注意事项：{', '.join(codes)}")
+                result = self._store_change(capture, db=db, request=request, slot=dom, existing=None, member=member)
+                for c in targets:
+                    retire = dict(action="retire", projectId=pid, id=c["id"], rev=c["rev"],
+                                  reason=f"已合并归入模块检查单 {result['code']}")
+                    self._store_change(retire, db=db, request=request, slot=c["id"], existing=c, member=member)
+                receipt = dict(id=result["id"], rev=result["rev"], retiredIds=list(revs))
+                db.execute("INSERT INTO requests VALUES(?,?,?)", (request, fingerprint, core_store._dump(receipt)))
+                return result_for(db, receipt)
+
     def _batch_adopt_cards(self, d):
         need(self.pmic_only, "仅 PMIC 工作台支持批量采纳。")
         share = d.get("shareAdopted", False)
@@ -4983,7 +5210,11 @@ class CoreService:
         return result
 
     def _choose(self, d):
-        need(type(d) is dict and set(d) <= SPEC_FIELDS, "工作范围有未知参数。")
+        fields = SPEC_FIELDS | {"replacesRunId"} if self.pmic_only else SPEC_FIELDS
+        need(type(d) is dict and set(d) <= fields, "工作范围有未知参数。")
+        if "replacesRunId" in d:
+            need(d["replacesRunId"] == "" or core_jobs.match(core_jobs.RUN, d["replacesRunId"]),
+                 "请指定有效的原工作轮次。")
         need("includeRevs" not in d or type(d["includeRevs"]) is dict, "请提供知识卡编号与版次。")
         core_jobs.validate_skill_selection(d)
         pid = d.get("projectId")
@@ -5137,6 +5368,14 @@ class CoreService:
         except ValueError:
             return ""
 
+    def _module_architecture(self, view, flow, task_tier, local_codes):
+        pid = view["project"]["id"]
+        if (self.pmic_only and flow == "design" and task_tier in ("module", "subblock_opt")
+                and self.store.list_architectures(pid)):
+            latest = self.store.get_architecture(pid)["architecture"]
+            if not self._private_references(pid, latest.get("refs"), local_codes, view["cards"]):
+                return latest
+
     def preview(self, d, *, grants=None, _dispatch=False):
         with self.desk.lock:
             self._ensure_task_access(d.get("projectId") if type(d) is dict else None)
@@ -5150,14 +5389,9 @@ class CoreService:
             skills = self._skill_bindings(d, roles)
             target, local_codes = self._project_pdk_guard(pid)
             pdk_options = _context_options(target, local_codes) if self.pmic_only else {}
-            latest_arch = None
-            if (self.pmic_only and flow == "design" and task_tier in ("module", "subblock_opt")
-                    and self.store.list_architectures(pid)):
-                latest_arch = self.store.get_architecture(pid)["architecture"]
-                if self._private_references(pid, latest_arch.get("refs"), local_codes, view["cards"]):
-                    latest_arch = None
-        accepts_contract = (latest_arch
-                            and "architecture_contract" in inspect.signature(core_context.build_context).parameters)
+            latest_arch = self._module_architecture(view, flow, task_tier, local_codes)
+        parameters = inspect.signature(core_context.build_context).parameters if self.pmic_only and task_tier else {}
+        accepts_contract = latest_arch and "architecture_contract" in parameters
         contracts = {}
         embedded = "demandId" in d and task.endswith("\n回验条件\n" + accept)
         context_task = task + ("\n本轮验收要求 " + accept if accept and not embedded else "")
@@ -5180,19 +5414,13 @@ class CoreService:
                 + " 材料。只向岗位发送工作包列明的摘要，图纸与波形附件留在本机。"
                 + (f" 已略去 {omitted} 项，请核对缺口。" if omitted else "")
             )
-        if not view["project"]["goal"].strip():
-            blockers.append("请先补充项目目标。")
-        elif _PENDING_GOAL_RE.match(view["project"]["goal"]):
-            blockers.append("规格书后台提炼尚未完成，请等待目标自动更新或先手动修订确认项目目标后再派工。")
+        if problem := _goal_blocker(view):
+            blockers.append(problem)
         if flow == "distill" and not d.get("notes") and not d.get("include"):
             blockers.append("请选出本次想整理的意见或依据。")
         if self.pmic_only and not pdk_options:
             view = dict(view, cards=_model_cards(view["cards"], target, local_codes))
-        for c in view["cards"]:
-            if self.pmic_only and _local_card(c, local_codes):
-                continue
-            if c["stale"] and core_context.is_mandatory(c, pmic_only=self.pmic_only):
-                blockers.append(c["code"] + " 是失效的常驻依据。请先重验、改版或撤回。")
+        blockers.extend(_mandatory_blockers(view, self.pmic_only, local_codes))
         steps = []
         selected = set()
         digests = {}
@@ -5203,6 +5431,8 @@ class CoreService:
             goal = DISTILL if flow == "distill" else GOALS[worker]
             step_subtask = ""
             context_options = dict(pdk_options)
+            if "task_tier" in parameters:
+                context_options["task_tier"] = task_tier
             if i == 0 and task_tier:
                 step_subtask, goal = _TIER_FRAMING[task_tier]
             elif 1 <= i <= len(subtasks):
@@ -5229,11 +5459,7 @@ class CoreService:
                     contracts[subtask] = self._extract_module_architecture_contract(latest_arch, task, subtask)
                 if contracts[subtask]:
                     context_options["architecture_contract"] = contracts[subtask]
-            pack = core_context.build_context(view, **context_options)
-            if ("architecture_contract" in context_options
-                    and any(_BUDGET_OVERFLOW_RE.match(b) for b in pack["blockers"])):
-                del context_options["architecture_contract"]
-                pack = core_context.build_context(view, **context_options)
+            pack = _step_context(view, context_options)
             if step_subtask:
                 pack["subtask"] = step_subtask
             role = team.ROLES.get(worker)
@@ -5241,7 +5467,8 @@ class CoreService:
             if worker == "knowledge" and d.get("deliveryTarget") == "architecture":
                 goal = "汇总完整的项目架构文档与典型应用拓扑图，列出模块接口、定量预算、风险和验证顺序。"
             elif worker == "knowledge" and d.get("deliveryTarget") == "cards":
-                goal = "提炼 1～6 张可跨项目复用的小型知识卡片草稿，逐项说明机理、适用条件、反例和验证方法。"
+                goal = (team.PMIC_CARD_GOAL if self.pmic_only else
+                        "提炼 1～6 张可跨项目复用的小型知识卡片草稿，逐项说明机理、适用条件、反例和验证方法。")
                 if (profile.get("effort") == "xhigh"
                         and "effort" not in (models["routing"].get("workers", {}).get("knowledge") or {})):
                     profile = dict(profile, effort="high")
@@ -5417,17 +5644,194 @@ class CoreService:
             if grants:
                 spec["systemRoots"] = grants
             spec["excluded"] = selected.get("exclude") or []
-            ids = self.desk.submit_core(
-                dict(
-                    **spec,
-                    runId=key,
-                    requestId=req.hex,
-                    steps=steps,
-                    previewDigest=pack["digest"],
-                    specHash=core_jobs.fingerprint(selected),
-                )
-            )
+            spec.update(runId=key, requestId=req.hex, steps=steps, previewDigest=pack["digest"],
+                        specHash=core_jobs.fingerprint(selected))
+            if self.pmic_only and selected.get("replacesRunId"):
+                ids = self.desk.submit_core(spec, replaces_run_id=selected["replacesRunId"])
+            else:
+                ids = self.desk.submit_core(spec)
             return dict(ok=True, id=key, ids=ids, replayed=False)
+
+    def _dismiss_run(self, pid, d):
+        need(set(d) <= {"action", "projectId", "runId", "requestId"} and core_jobs.match(core_jobs.PROJECT, pid)
+             and core_jobs.match(core_jobs.RUN, d.get("runId")), "请选择项目和待关闭的工作轮次。")
+        req = request_uuid(d.get("requestId"))
+        run_id = d["runId"]
+        receipt = ("dismiss:" + req.hex, core_jobs.fingerprint(["dismissRun", pid, run_id]))
+        with self.desk.lock:
+            self._ensure_open(pid)
+            fresh(not self.collab.is_removed_member(pid), "已退出协同项目，本机副本只读。")
+            members = [m for m in self.desk.rows.values() if m.get("coreProject") == pid and m.get("coreRun") == run_id]
+            need(members, "未找到该轮工作记录。")
+            ids = self.desk.replay_request(receipt)
+            if ids is None:
+                ids = self.desk.change(lambda: self.desk._dismiss_core(members), receipt=receipt)
+            return dict(ok=True, runId=run_id, ids=ids)
+
+    def _refresh_contexts(self, t, members, affected, view, lookup, target, local_codes):
+        pid = t["coreProject"]
+        arch = self._module_architecture(view, t.get("coreFlow"), t.get("coreTaskTier"), local_codes)
+        drawing = core_basis.describe(self._drawing(pid, t["coreBasis"]))[0] if t.get("coreBasis") else ""
+        rebuilt = {}
+        for m in members:
+            if m["id"] not in affected:
+                continue
+            task = m["mission"]
+            accept = m.get("coreAcceptance") or ""
+            embedded = bool(m.get("coreDemand") and accept and task.endswith("\n回验条件\n" + accept))
+            if accept and not embedded:
+                task += "\n本轮验收要求 " + accept
+            if drawing:
+                task += "\n" + drawing
+            subtask = m.get("coreSubtask") or ""
+            tier = m.get("coreTaskTier") or ""
+            scoped_tier = tier in ("module", "subblock_opt")
+            contract = (self._extract_module_architecture_contract(arch, m["mission"], subtask)
+                        if arch else "")
+            focus_text = "\n".join((task, subtask, contract))
+            focus_mods = (set(core_context.infer_pmic_modules(title=subtask, body=task + "\n" + contract))
+                          if scoped_tier else set())
+            # Preserve exact-revision opt-ins for personal cards, human draft notes,
+            # distill selections, and explicit cross-module spec inclusions.
+            include = {}
+            notes = []
+            for ref in m.get("coreRefs", ()):
+                card = lookup.get(ref["id"])
+                if not card or _local_card(card, local_codes) or card["stale"] or card["rev"] != ref["rev"]:
+                    continue
+                if card["state"] == "draft" and card.get("origin") == "human":
+                    notes.append(card["id"])
+                elif card["state"] == "active":
+                    is_personal = card["library"] == "personal" or card["code"].startswith("M")
+                    if is_personal or m.get("coreFlow") == "distill":
+                        include[card["id"]] = card["rev"]
+                    elif (scoped_tier and _is_pmic_spec_card(card)
+                          and not core_context._is_global_chip_redline(card)
+                          and not core_context._is_module_relevant_spec(card, focus_text, focus_mods)):
+                        include[card["id"]] = card["rev"]
+            need(m.get("coreFlow") != "distill" or include or notes,
+                 "所选待整理的意见或依据已变化，请重新预览派工。")
+            options = dict(
+                task=task, role=m["worker"], budget=max(3200, len(m.get("coreContext") or "")),
+                include=list(include), include_revs=include, notes=notes, exclude=m.get("coreExcluded") or [],
+                auto=m.get("coreFlow") != "distill", pmic_only=True, task_tier=tier,
+                subtask=subtask, target_pdk_code=target, local_only_codes=local_codes,
+            )
+            if contract:
+                options["architecture_contract"] = contract
+            pack = _step_context(view, options, expand_budget=True)
+            need(not pack["blockers"], pack["blockers"][0] if pack["blockers"] else "")
+            rebuilt[m["id"]] = self._protect_material(pack)
+        selected = {c["id"] for pack in rebuilt.values() for c in pack["selected"]}
+        selected.update(r["id"] for m in members if m["id"] not in affected for r in core_jobs.refs(m))
+        need(len(selected) <= 64, "本轮涉及超过 64 个知识条目，请按交付物拆分。")
+        return rebuilt
+
+    def _refresh_and_retry_step(self, pid, d):
+        step_id = d.get("id")
+        need(set(d) <= {"action", "projectId", "id", "rev", "requestId", "confirmed"}
+             and core_jobs.match(core_jobs.PROJECT, pid) and type(step_id) is str and type(d.get("rev")) is int,
+             "工作步骤已变化，请刷新后重试。")
+        need(d.get("confirmed") is True, "请先确认按最新项目依据重试此步骤。")
+        req = request_uuid(d.get("requestId"))
+        receipt = ("refresh_retry:" + req.hex, core_jobs.fingerprint(["refreshAndRetryStep", pid, step_id, d["rev"]]))
+        with self.desk.lock:
+            self._ensure_task_access(pid)
+            t = self.desk.rows.get(step_id)
+            need(t and t.get("coreProject") == pid and t.get("coreRun"), "工作步骤已变化，请刷新后重试。")
+            if (ids := self.desk.replay_request(receipt)) is not None:
+                return dict(ok=True, ids=ids)
+            need(t["rev"] == d["rev"], "工作步骤已变化，请刷新后重试。")
+            need(not t.get("supersededBy") and t["state"] in ("failed", "stopped"),
+                 "仅已停止或失败的步骤可按最新依据重试。")
+            members = sorted(self.desk.members(t), key=lambda m: m.get("coreStep", 0))
+            need(not any(_is_followup_failure(m) for m in members),
+                 "追问未完成，请先停止追问保留原交付，或发起新一轮。")
+            need(not any(m["id"] in self.desk.active or m["id"] in self.desk._pending for m in members),
+                 "原进程仍在收尾，请稍后重试。")
+            need(not any(m["state"] in ("running", "asking") for m in members),
+                 "本轮仍有步骤在执行或待答复，请先停止或完成后再按最新依据重试。")
+            need(self._retry_inputs_ready(t), "上游步骤尚无有效交付，请先重试上游步骤。")
+            need(not self.desk.shutdown and self.desk.core_enabled, "服务正在退出或执行已禁用。")
+            # Only stale markers may be lifted. Never sign over altered roles, grants or graph edges.
+            frozen = [dict(m, staleSource=None) for m in members]
+            need(core_jobs.bound(t, frozen, team.ROLES), "工作步骤与原派工记录不一致，请重新预览派工。")
+            has_summary = any(m.get("phase") == "summary" for m in members)
+            affected = {step_id}
+            for m in members:  # core_jobs.bound verifies topological order.
+                check_unready = (
+                    has_summary and m.get("phase") == "check" and (
+                        m.get("summaryPaused")
+                        or m.get("reviewedVersions") != self.desk._versions(m)
+                        or (m.get("open_findings")
+                            and m.get("summaryAuthorization") != (current_result(m) or {}).get("version"))
+                    )
+                )
+                if affected.intersection(m["deps"]):
+                    need(m["state"] != "approved", "已有下游确认，需引用旧成果发起新一轮。")
+                    affected.add(m["id"])
+                elif m["state"] not in TERMINALS or current_result(m) is None or check_unready:
+                    need(m["state"] != "approved", "已有下游确认，需引用旧成果发起新一轮。")
+                    affected.add(m["id"])
+            for m in members:
+                if m["id"] in affected:
+                    need(all(dep in affected or self._retry_inputs_ready(dict(deps=[dep]))
+                             for dep in m.get("deps", ())),
+                         "上游步骤尚无有效交付，请先重试上游步骤。")
+            if t.get("coreDemand"):
+                self.collab.check_assignment(pid, t["coreDemand"])
+            view = self._live_view(pid)[0]
+            target, local_codes = self._project_pdk_guard(pid)
+            problem = _goal_blocker(view) or next(_mandatory_blockers(view, True, local_codes), "")
+            need(not problem, problem)
+            guard = mandatory(view, pmic_only=True, local_only_codes=local_codes)
+            lookup = {c["id"]: c for c in view["cards"]}
+            # The scheduler checks every member. A completed upstream deliverable
+            # must never be silently re-pinned to a goal or card version it did not use.
+            if len(affected) != len(members):
+                visible = {key: c for key, c in lookup.items() if not _local_card(c, local_codes)}
+                for m in members:
+                    if m["id"] not in affected:
+                        if reason := _context_reason(m, view, visible):
+                            raise Conflict(f"第 {m['coreStep']} 步的交付不能复用，{reason}。请按最新依据重新派工。")
+            rebuilt = self._refresh_contexts(t, members, affected, view, lookup, target, local_codes)
+
+            def commit():
+                queued_ids = []
+                for m in members:
+                    self.desk.touch(m)
+                    m.pop("staleSource", None)
+                    m.pop("inboxDismissed", None)
+                    m["coreGuard"] = guard
+                    m["coreGoalRev"] = view["project"]["rev"]
+                    if m["id"] in affected:
+                        pack = rebuilt[m["id"]]
+                        ready = not affected.intersection(m["deps"])
+                        if m is not t:
+                            self.desk.cancel(m)
+                            self.desk._cancel_question(m)
+                        self.desk._clear_agent(m)
+                        m["mode"] = "normal"
+                        m["cycles"] = 0
+                        for flag in ("coreCorrection", "coreDynamicRefs", "summaryAuthorization", "summaryPaused",
+                                     "resume_state", "open_findings", "pendingFixes", "reviewedVersions", "mathPending"):
+                            m.pop(flag, None)
+                        m["coreContext"] = pack["text"]
+                        m["coreDigest"] = pack["digest"]
+                        m["coreRefs"] = [dict(id=c["id"], rev=c["rev"]) for c in pack["selected"]]
+                        m["coreRefDigests"] = {c["id"]: core_store.card_digest(lookup[c["id"]])
+                                               for c in pack["selected"]}
+                        if ready:
+                            queued_ids.append(m["id"])
+                        else:
+                            self.desk.log(m, "retry", "上游步骤按最新依据重跑，恢复等待", "本机负责人", "waiting")
+                    m["coreSeal"] = core_jobs.seal(m)
+                for qid in queued_ids:
+                    self.desk.log(self.desk.rows[qid], "retry", "已对齐最新项目规格与知识快照并重新执行",
+                                  "本机负责人", "queued")
+                return queued_ids
+
+            return dict(ok=True, ids=self.desk.change(commit, receipt=receipt))
 
     def _refs_for(self, t, view, check_basis=None):
         if not t.get("coreProject"):
@@ -5772,14 +6176,17 @@ class CoreService:
         need(cards, "未找到可复用的文字，请选择原理说明、反例或验证方法。")
         return [dict(c, source=provenance) for c in cards], source, engine
 
-    def _collect_cards(self, task, seen=()):
+    def _collect_cards(self, task, seen=(), *, allow_empty=False):
         pid, tid = task["coreProject"], task["id"]
         self._ensure_task_access(pid)
         detail = self.desk.detail(tid)
         latest = current_result(detail)
         ver, sha = latest["version"], digest(latest["text"])
         prefix = f"job|{tid}|{ver}|{sha}|c"
-        cards = _delivery_cards(detail, self.pmic_only, self.normalizer)
+        cards = _delivery_cards(detail, self.pmic_only, self.normalizer, allow_empty=allow_empty)
+        if self.pmic_only and allow_empty:
+            # Bound automatic collection even if the model ignored the requested count.
+            cards = cards[:3]
         missing = [(prefix + str(i), c) for i, c in enumerate(cards) if prefix + str(i) not in seen]
         receipts = []
         if missing:
@@ -5852,7 +6259,7 @@ class CoreService:
                 if architecture:
                     self._save_run_architecture(t)
                 elif t.get("coreTarget") == "cards":
-                    self._collect_cards(t, seen)
+                    self._collect_cards(t, seen, allow_empty=self.pmic_only)
                 else:
                     self._collect(pid, tid, automatic=True)
             except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
@@ -6292,6 +6699,12 @@ class CoreService:
                 return dict(ok=True, gemini={k: status[k] for k in ("configured", "source")})
         self.router.protect(d, allow_unreadable=action in ("saveModelRouting", "setModelRouting", "collabClearCorruptKeys"))
         if self.pmic_only:
+            if action == "dismissRun":
+                return self._dismiss_run(pid, d)
+            if action == "refreshAndRetryStep":
+                return self._refresh_and_retry_step(pid, d)
+            if action == "compactModuleChecklists":
+                return self._compact_module_checklists(pid, d)
             if action == "project" and _PROFILE_IDS.intersection(d):
                 return self._create_profile_project(d)
             if action == "saveRegistryEntry":

@@ -145,6 +145,7 @@
     'teamCoSync', 'teamPublish', 'teamCard', 'teamCommand', 'teamNew', 'teamAI', 'teamAdoptSketch',
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamRetarget', 'teamTakeoverReq', 'teamTakeoverDecide',
     ...(pmic ? ['relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
+      'dismissRun', 'refreshRetryStep', 'openCompactChecklists',
       'adoptVerdictSandbox', 'continueWinnerRun', 'captureVerdictCounterexamples', 'promoteSandboxBaseline', 'switchSandboxToProposal',
       'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
   ]);
@@ -514,6 +515,7 @@
       'stage', 'wave', 'stageSandbox', 'saveSandbox',
       'convertKnowledgeCard', 'updateLocalSource', 'previewProjectArchive', 'archiveAndDeleteProject'].includes(data?.action) ||
       (pmic && ['batchAnalyzeKnowledge', 'askAssistant', 'scanCadenceProject', 'testCadenceEnv',
+        'dismissRun', 'refreshAndRetryStep', 'compactModuleChecklists',
         'quickCutInProject', 'bindProjectCadence',
         'saveRegistryEntry', 'previewProjectProfile', 'applyProjectProfile', 'checkCadenceUpdates',
         'inspectExternalLibrary', 'synthesizeExternalLibrary', 'importExternalLibrary'].includes(data?.action)) ||
@@ -4022,8 +4024,8 @@
     ? btn('promoteCard', '转入项目知识 →', c.id, 'mini secondary') : '';
   const allowsPersonalCopy = (c) => !pmic || (!isRefInventoryCard(c) && !['target', 'question'].includes(c.kind));
   const canAbsorb = (c) => cardLibrary(c) === 'project' && c.state !== 'retired' && allowsPersonalCopy(c);
-  const absorbButton = (c) => canAbsorb(c)
-    ? btn('absorbCard', '← 吸收到本人知识', c.id, 'mini secondary') : '';
+  const absorbButton = (c, highlight = false) => canAbsorb(c)
+    ? btn('absorbCard', highlight ? '← 转入本人知识' : '← 吸收到本人知识', c.id, 'mini secondary') : '';
   const lineageButton = (c) => pmic && c.state !== 'retired'
     ? btn('source', '依据与变更影响', c.id, 'mini ghost') : '';
   function tile(c) {
@@ -4414,6 +4416,7 @@
           detail: state.projectProfile.targetPdk?.code });
     }
     for (const r of state.runs) {
+      if (pmic && r.dismissed) continue;
       for (const step of r.steps) {
         if (step.state === 'asking' && step.pendingChoice)
           items.push({ kind: 'choice', source: 'ai', run: r, step });
@@ -4436,7 +4439,7 @@
       if (item.state === 'proposed') items.push({ kind: 'review', source: 'drawing', item });
     }
     for (const r of state.runs) {
-      if (['failed', 'blocked'].includes(r.state) || (pmic && r.summaryPaused))
+      if ((['failed', 'blocked'].includes(r.state) || (pmic && r.summaryPaused)) && !(pmic && r.dismissed))
         items.push({ kind: 'run', source: 'ai', run: r });
     }
     if (pmic) {
@@ -4508,8 +4511,12 @@
     } else {
       urgency = pmic && r.summaryPaused ? '汇总暂停' : labels[r.state];
       title = clamp(r.task, key, 2, 'h3', '');
-      detail = r.reasons?.[0] || flows[r.flow];
-      buttons = btn('run', '查看工作', r.id, 'mini');
+      detail = (pmic && r.humanReason) || r.reasons?.[0] || flows[r.flow];
+      const refreshStep = pmic && !projectReadOnly() ? r.steps?.find((s) => s.canRefreshRetry) : null;
+      if (refreshStep) buttons += refreshRetryButton(refreshStep, r, '↻ 按最新依据重试');
+      buttons += btn('run', '查看工作', r.id, 'mini');
+      if (pmic && !projectReadOnly() && !r.dismissed && (['failed', 'blocked'].includes(r.state) || r.stale || r.summaryPaused))
+        buttons += btn('dismissRun', '关闭待办', r.id, 'mini ghost');
     }
     return `<div ${attrs}${c ? ' data-card="' + h(c.id) + '"' : ''}>
       <span class="urgency">${h(urgency)}</span><div class="inbox-subject">${title}
@@ -6151,7 +6158,7 @@
       .map((text) => text.trim()).filter(Boolean);
     return parts.find((text) => /\d\s*(?:[μµmunpkMG]?(?:V|A|W|F|Hz|Ω|s)|℃|°|%|~|～|±)|[≤≥<>]/i.test(text)) || parts[0] || '';
   }
-  function indexHeader(c, { action, key = c.id, bodyId, open, category, badges, checkbox = '' }) {
+  function indexHeader(c, { action, key = c.id, bodyId, open, category, badges, checkbox = '', classification = '' }) {
     const preview = pmic && action !== 'toggleArchiveCard' ? cardPreview(c) : '';
     return `<div class="spec-index-top">${checkbox}
       <button type="button" class="spec-index-head" data-do="${action}" data-key="${h(key)}"
@@ -6159,7 +6166,7 @@
         <span class="spec-file-no mono">${h(c.code)} · R${h(c.rev)}</span>
         ${tag(category, 'spec-kind')}
         <span class="spec-index-copy"><span class="spec-index-title">${h(c.title)}</span>
-          ${preview ? `<span class="spec-index-preview" title="${h(preview)}">${h(preview)}</span>` : ''}</span>
+          ${preview ? `<span class="spec-index-preview" title="${h(preview)}">${h(preview)}</span>` : ''}${classification}</span>
         <span class="spec-index-status">${badges}<i class="spec-chevron" aria-hidden="true">▾</i></span>
       </button></div>`;
   }
@@ -6175,10 +6182,16 @@
       ((c.pinned || (spec && fixedBasis(c))) && c.state === 'active' ? tag(spec ? '常驻' : '固定', 'ok') : '') +
       (c.shared ? tag('共享', 'info') : '') + statusCard(c);
     const tags = spec ? c.tags.filter((t) => t !== '规格基线').slice(0, 4) : c.tags;
+    const experience = pmic && !spec && cardLibrary(c) === 'project';
+    const checklist = experience && isPmicChecklistCard(c);
+    const classification = experience ? `<span class="pmic-card-classification">
+      ${checklist ? tag('模块注意事项', 'warn') : tag('通用设计知识', 'ok')}
+      ${inferPmicModules(c).slice(0, 2).map((m) => tag(m, 'info')).join('')}</span>` : '';
+    const promote = experience && !checklist && c.state === 'active' && !c.stale && !isLocalOnlyCard(c);
     return `<article class="tile spec-index-card${open ? ' is-open' : ''}${c.stale ? ' stale' : ''}"
         data-card="${h(c.id)}" data-kind="${h(c.kind)}" data-state="${h(c.state)}" data-library="${cardLibrary(c)}" style="order:${index}">
       ${indexHeader(c, { action: spec ? 'toggleSpecCard' : 'toggleMemCard', bodyId, open, category, badges,
-        checkbox: batchCheckbox(c, audit) })}
+        checkbox: batchCheckbox(c, audit), classification })}
       <div class="spec-index-body" id="${bodyId}"${open ? '' : ' hidden'}>
         ${team.cardFlag(c)}
         ${audit ? batchDetail(c, audit) : ''}
@@ -6186,7 +6199,7 @@
         ${c.scope ? '<div class="muted tight">适用　' + h(short(c.scope, 140)) + '</div>' : ''}
         ${!spec && c.source ? '<div class="muted tight">来源　' + h(short(c.source, 100)) + '</div>' : ''}
         <div class="tail">${h(smallDate(c.at))}${tags.map((v) => tag(v)).join('')}
-          ${absorbButton(c)}${spec ? '' : promoteButton(c)}${btn('card', '详情与版本', c.id, 'mini ghost')}${lineageButton(c)}
+          ${absorbButton(c, promote)}${spec ? '' : promoteButton(c)}${btn('card', '详情与版本', c.id, 'mini ghost')}${lineageButton(c)}
           ${!spec && canDistillNote(c) ? btn('distill', '整理', c.id, 'mini ghost') : ''}
           ${canProposeChange(c) ? btn('proposeCardEdit', '提议修订', c.id, 'mini secondary') : ''}
           ${writable ? btn('edit', c.stale ? '重验修订' : c.state === 'draft' ? '核对' : '修订', c.id, c.stale || c.state === 'draft' ? 'mini primary' : 'mini secondary') : ''}
@@ -6292,6 +6305,132 @@
     return `<div class="filters" id="libraryFilters" role="group" aria-label="知识分区">${buttons}</div>`;
   }
   let pdkRegistryOpen = false, memPdkFilter = '';
+  let memRoleFilter = '', memModuleFilter = '';
+  // Keep the order, weights and word boundaries in sync with the PMIC context builder.
+  const PMIC_MODULE_WORDS = {
+    基准与偏置: '基准 带隙 偏置 参考电压 参考源 温漂 曲率 修调 简并 bandgap bgr vref vfb_eq ptat ctat ibias',
+    环路与调制: '环路 补偿 误差放大 调制 斜坡 零点 极点 相位裕度 增益裕度 穿越频率 纹波 瞬态 前馈 分压 反馈网络 cot pwm pfm dcs loop ea cff vfb',
+    功率与滤波: '功率管 开关管 功率级 功率回路 栅极 驱动 死区 自举 导通电阻 电感 滤波 续流 效率 压差 半桥 占空比 ron rds fet mosfet sw lc cout cin bootstrap dcr',
+    保护与时序: '保护 限流 过流 过压 欠压 过温 热关断 短路 打嗝 软启动 使能 上电 掉电 时序 开漏 上拉 监测窗口 迟滞 uvlo ocp ovp otp scp pg pgood en tss ilim ilimn',
+    版图与寄生: '版图 布局 布线 匹配 共心 护环 隔离 寄生 金属 过孔 电迁移 压降 热阻 封装 走线 功率地 layout floorplan drc lvs erc pex ir-drop irdrop',
+    架构与接口: '总体架构 系统架构 电源树 电源轨 多相 均流 总线 寄存器 引脚映射 状态机 i2c spi pmbus',
+  };
+  const PMIC_MODULE_DOMAINS = Object.keys(PMIC_MODULE_WORDS);
+  const modulePatterns = pmic && PMIC_MODULE_DOMAINS.map((name) => PMIC_MODULE_WORDS[name].split(' ').map((word) =>
+    new RegExp(/^[a-z]/.test(word) ? '(^|[^a-z0-9])' + word + '($|[^a-z0-9])' : word)));
+  function inferPmicModules({ title = '', body, excerpt = '', scope = '', tags = [] }) {
+    const normalized = tags.map((t) => t.normalize('NFKC').trim());
+    const explicit = PMIC_MODULE_DOMAINS.filter((m) => normalized.includes('模块:' + m));
+    if (explicit.length) return explicit;
+    const primary = (title + ' ' + normalized.join(' ')).normalize('NFKC').toLowerCase();
+    const secondary = (scope + ' ' + (body ?? excerpt)).normalize('NFKC').toLowerCase();
+    const scored = PMIC_MODULE_DOMAINS.map((name, i) => {
+      let score = 0;
+      for (const pattern of modulePatterns[i]) {
+        if (pattern.test(primary)) score += 3;
+        if (pattern.test(secondary)) score++;
+      }
+      return { name, score };
+    }).sort((a, b) => b.score - a.score);
+    return scored.slice(0, 2).filter(({ score }) => score >= Math.max(2, scored[0].score * 0.6)).map(({ name }) => name);
+  }
+  function isPmicChecklistCard(c) {
+    return ['rule', 'note'].includes(c.kind) || (c.tags || []).some((t) => t === '注意事项' || t === '模块检查单');
+  }
+  function isLocalOnlyCard(c) {
+    const local = localPdkTags();
+    return c.localOnly || c.tags?.some((t) => t === 'NDA:仅本机' || (isPdkTag(t) && local.has(pdkTagKey(t))));
+  }
+  function filterProjectKnowledge(cards) {
+    const roles = { '': '全部', mechanism: '通用设计知识', checklist: '模块注意事项' };
+    const roleCounts = { '': 0, mechanism: 0, checklist: 0 };
+    const modules = new Map([['', 0], ...PMIC_MODULE_DOMAINS.map((m) => [m, 0]), ['unclassified', 0]]);
+    const shown = cards.filter((c) => {
+      const role = isPmicChecklistCard(c) ? 'checklist' : 'mechanism';
+      const domains = inferPmicModules(c);
+      if (!domains.length) domains.push('unclassified');
+      const byRole = !memRoleFilter || memRoleFilter === role;
+      const byModule = !memModuleFilter || domains.includes(memModuleFilter);
+      // Count the choices in each group with the other filters applied.
+      if ((!kind || kind === c.kind) && matchesStatus(c, filter)) {
+        if (byModule) {
+          roleCounts['']++;
+          roleCounts[role]++;
+        }
+        if (byRole) {
+          modules.set('', modules.get('') + 1);
+          for (const m of domains) modules.set(m, modules.get(m) + 1);
+        }
+      }
+      return byRole && byModule;
+    });
+    $('memRoleFilters').innerHTML = Object.entries(roles).map(([key, label]) =>
+      filterChip('memRoleFilter', label, roleCounts[key], key, memRoleFilter)).join('');
+    $('memModuleFilters').innerHTML = [...modules].filter(([key, n]) => !key || n || key === memModuleFilter)
+      .map(([key, n]) => filterChip('memModuleFilter', key === 'unclassified' ? '未归类' : key || '全部模块',
+        n, key, memModuleFilter)).join('');
+    return shown;
+  }
+  function moduleChecklistGroups() {
+    if (!pmic || libraryFilter !== 'project' || projectReadOnly() || !canApproveKnowledge()) return [];
+    const groups = new Map(PMIC_MODULE_DOMAINS.map((m) => [m, 0]));
+    for (const c of state.cards) {
+      if (!isProjectExperience(c) || c.state === 'retired' || !isPmicChecklistCard(c) || !cardWritable(c)) continue;
+      if (c.pending || (c.peerReadOnly && state.collab?.enabled && !state.collab.me?.isHost)) continue;
+      for (const m of inferPmicModules(c)) groups.set(m, groups.get(m) + 1);
+    }
+    return [...groups].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]);
+  }
+  function openCompactChecklists() {
+    const groups = moduleChecklistGroups();
+    if (!groups.length) return toast('当前没有可合并的同模块注意事项。');
+    const selected = groups.some(([m]) => m === memModuleFilter) ? memModuleFilter : groups[0][0];
+    let preview, request = 0;
+    const form = modal('合并同模块注意事项',
+      `<label class="form-group"><span>功能模块</span><select name="moduleDomain" id="compactModuleSelect">
+        ${groups.map(([m, n]) => option(m, m + ' · ' + n + ' 条', selected)).join('')}</select></label>
+        <section id="compactPreviewBox" class="stack compact" aria-live="polite"></section>`,
+      '确认合并瘦身', async (fd, f) => {
+        const moduleDomain = fd.get('moduleDomain');
+        if (!preview || preview.moduleDomain !== moduleDomain) throw Error('请先核对当前模块的合并预览。');
+        await mutation({ action: 'compactModuleChecklists', moduleDomain, cardIds: preview.sourceIds,
+          expectedRevs: preview.expectedRevs, dryRun: false, confirmed: true }, (f.dataset.rid ||= uid()));
+        close();
+        await refresh(project(), true);
+        toast('已合并为模块检查单，原零散注意事项已归档。');
+      });
+    const select = form.elements.moduleDomain, box = $('compactPreviewBox'), submit = $('confirmAction');
+    const current = guardUI();
+    async function loadPreview() {
+      const moduleDomain = select.value, id = ++request;
+      const live = () => current() && boundToProject(form) && id === request && select.value === moduleDomain;
+      preview = null;
+      delete form.dataset.rid;
+      delete form.dataset.unsaved;
+      submit.disabled = true;
+      $('panelError').textContent = '';
+      box.textContent = '正在读取合并预览…';
+      try {
+        const res = await post({ action: 'compactModuleChecklists', projectId: project(), moduleDomain, dryRun: true });
+        if (!live()) return;
+        if (!res.dryRun || res.moduleDomain !== moduleDomain || res.sourceCount < 2 ||
+            res.sourceIds?.length !== res.sourceCount || res.sourceCodes?.length !== res.sourceCount ||
+            !res.sourceIds.every((key) => Number.isInteger(res.expectedRevs?.[key])))
+          throw Error('合并预览已变化，请重新打开并核对来源与版本。');
+        const merged = res.mergedCard;
+        box.innerHTML = note(`将合并 ${res.sourceCount} 条注意事项（${res.sourceCodes.join('、')}）并自动归档原碎卡`, true) +
+          `<h3>${h(merged.title)}</h3><div class="cardline">${merged.state ? statusCard(merged) : ''}
+            ${(merged.tags || []).map((t) => tag(t, 'info')).join('')}</div>
+            <pre class="word" tabindex="0">${h(merged.body)}</pre>`;
+        preview = res;
+        submit.disabled = false;
+      } catch (e) {
+        if (live()) box.innerHTML = note(e.message, true);
+      }
+    }
+    select.onchange = loadPreview;
+    return loadPreview();
+  }
   function registryButton() {
     const count = registryEntries('pdk').length + registryEntries('ref').length;
     return `<button type="button" id="openPdkRegistryBtn" class="secondary" data-do="openPdkRegistry"
@@ -6363,11 +6502,14 @@
       ) +
       tabs + proposalPanel('memory') +
       (pmic ? `<section class="panel specs-deck-panel" id="memDeckPanel">
+        ${libraryFilter === 'project' ? `<div class="filters" id="memRoleFilters" data-filter-label="定位" role="group" aria-label="知识定位"></div>
+          <div class="filters" id="memModuleFilters" data-filter-label="模块" role="group" aria-label="功能模块"></div>` : ''}
         <div class="filters" id="memCatFilters" data-filter-label="类型" role="group" aria-label="经验类型"></div>
         <div class="tools-row"><input id="lookup" type="search" aria-label="检索知识" maxlength="200" placeholder="检索标题、内容、标签、来源或编号" value="${h(search)}"></div>
         <div class="row spec-toolbar">
           <div class="filters" id="filters" data-filter-label="状态" role="group" aria-label="卡片状态"></div>
           <div class="hgroup spec-toolbar-actions"><span id="memBatchTrigger"></span>
+            ${libraryFilter === 'project' ? '<span id="memCompactTrigger"></span>' : ''}
             ${btn('toggleAllMem', memToggleLabel(), '', 'mini secondary', 'id="memToggleAll" aria-controls="tiles"')}</div>
         </div>
         <div id="memBatchBar"></div>
@@ -6416,6 +6558,11 @@
     if (libraryFilter !== 'all') candidates = candidates.filter((c) => cardLibrary(c) === libraryFilter);
     if (pmic) {
       candidates = filterByPdk(candidates);
+      if (libraryFilter === 'project') {
+        candidates = filterProjectKnowledge(candidates);
+        $('memCompactTrigger').innerHTML = moduleChecklistGroups().length
+          ? btn('openCompactChecklists', '🧹 合并同模块注意事项', '', 'mini secondary', 'id="compactChecklistsBtn"') : '';
+      }
       const relevant = candidates.filter((c) => matchesStatus(c, filter));
       $('memCatFilters').innerHTML = Object.entries({ '': '全部', ...knowledgeKinds }).map(([k, label]) => {
         const count = k ? relevant.filter((c) => c.kind === k).length : relevant.length;
@@ -7201,20 +7348,36 @@
     return tag(c.sourceLabel || (cardLibrary(source) === 'personal' ? '本人跨项目知识' :
       isSpecBaselineCard(source) ? '规格硬边界' : '项目模块经验'), 'info');
   }
+  const leanPmicTier = (d) => pmic && ['module', 'subblock_opt'].includes(d?.taskTier);
+  function isGlobalChipRedline(c) {
+    const tags = c.tags || [];
+    // Test conditions in the body and scope often mention chip-wide temperature limits.
+    return tags.some(isPdkTag) || tags.includes('器件选型表') ||
+      /绝对最大|耐压|极限|推荐工作范围|供电范围|工作与存储温度|温度红线|结温|存储温度|ESD|闩锁/i.test([c.title, ...tags].join(' '));
+  }
   function estimateMandatoryChars(d) {
     let chars = 420 + JSON.stringify(state.project?.goal || '').length +
       JSON.stringify((d?.task || '') + (d?.accept ? '\n本轮验收要求 ' + d.accept : '')).length +
       (d?.basis ? 3600 : 0);
     const pid = project(), include = new Set(d?.include), exclude = new Set(d?.exclude), notes = new Set(d?.notes);
     const active = new Map(), counterexamples = new Map(), mandatory = new Set();
+    const focus = leanPmicTier(d) ? inferPmicModules({
+      title: [d.task, d.accept, ...(d.subtasks || []).map((s) => s.title + ' ' + s.goal)].join(' '), tags: d.tags,
+    }) : null;
+    if (focus) chars += 900; // Module architecture contract.
     for (const c of state.cards) {
       const personal = pmic && cardLibrary(c) === 'personal';
       if (personal ? !include.has(c.id) && !notes.has(c.id) : c.projectId !== pid) continue;
+      if (pmic && isLocalOnlyCard(c) && !include.has(c.id) && !notes.has(c.id)) continue;
       if (c.stale || c.staleReasons?.length || exclude.has(c.id)) continue;
       if (c.state === 'draft' && c.origin === 'human' && notes.has(c.id)) mandatory.add(c);
       if (c.state !== 'active') continue;
       active.set(c.id, c);
-      if (fixedBasis(c) || include.has(c.id)) mandatory.add(c);
+      if (focus) {
+        if (include.has(c.id) || notes.has(c.id) || c.pinned || c.tags?.includes('器件选型表') ||
+            (isSpecBaselineCard(c) && (isGlobalChipRedline(c) || inferPmicModules(c).some((m) => focus.includes(m)))))
+          mandatory.add(c);
+      } else if (fixedBasis(c) || include.has(c.id)) mandatory.add(c);
       if (c.kind === 'counterexample') {
         for (const ref of c.refs || []) {
           if (!counterexamples.has(ref.id)) counterexamples.set(ref.id, []);
@@ -7239,10 +7402,15 @@
         JSON.stringify(body).length + omitted + (c.reason ? 6 + JSON.stringify(c.reason).length : 0) +
         (c.refs?.length || 0) * 14;
     }
+    // Count only the directory line for specs not already included through dependencies.
+    if (focus) for (const c of active.values()) {
+      if (!mandatory.has(c) && isSpecBaselineCard(c)) chars += 35;
+    }
     return chars;
   }
   function recommendedTaskBudget(d, floor = DEFAULT_CONTEXT_BUDGET) {
     const mandatoryChars = estimateMandatoryChars(d);
+    if (leanPmicTier(d)) return Math.min(MAX_CONTEXT_BUDGET, Math.max(3600, Math.ceil((mandatoryChars + 1200) / 100) * 100));
     const budget = mandatoryChars + 1200 > floor ? Math.ceil((mandatoryChars + 1600) / 500) * 500 : floor;
     return Math.min(MAX_CONTEXT_BUDGET, Math.max(MIN_CONTEXT_BUDGET, budget));
   }
@@ -7330,6 +7498,7 @@
       ...(pmic && (draft || flow !== 'distill') ? skillPolicies(f) : {}),
       ...(pmic ? { deliveryTarget: keepHidden ? val('deliveryTarget') : formDeliveryTarget(f, val('deliveryTarget')) } : {}),
       ...(taskDraft?.demandId && withMaterials ? { demandId: taskDraft.demandId } : {}),
+      ...(pmic && taskDraft?.replacesRunId && planDraft.replacesRunId ? { replacesRunId: planDraft.replacesRunId } : {}),
       ...(keepHidden ? { draftSystemRoots: val('systemRoots') } : {}),
       ...(withMaterials && f.elements.authorizeSystem.checked
         ? { systemRoots: val('systemRoots').split(/\r?\n/).map((s) => s.trim()).filter(Boolean) }
@@ -7434,7 +7603,9 @@
     const rows = cards.map((c) => {
       const current = !personal || !d.personalIncludeRevs || d.personalIncludeRevs.get(c.id) === String(c.rev);
       const selected = current && d.include.includes(c.id) ? 'include' : d.exclude.includes(c.id) ? 'exclude' : 'auto';
-      const policy = fixedBasis(c) ? tag(!pmic ? '常驻' : isSpecBaselineCard(c) ? '常驻必带' : '项目固定', 'ok') +
+      const tierSpec = pmic && isSpecBaselineCard(c) && !c.pinned && !isGlobalChipRedline(c) && selected !== 'include';
+      const policy = fixedBasis(c) ? (tierSpec ? '<span class="chip ok" data-tier-spec>常驻必带</span>' :
+        tag(!pmic ? '常驻' : isSpecBaselineCard(c) ? '常驻必带' : '项目固定', 'ok')) +
         (pmic && selected === 'include' ? `<input type="hidden" data-policy="${h(c.id)}" value="include">` : '') :
         `<select aria-label="${h(c.code)} 纳入方式" data-policy="${h(c.id)}"${personal ? ` data-personal-rev="${h(c.rev)}"` : ''}>
           ${choices.map(([k, v]) => option(k, v, selected)).join('')}</select>`;
@@ -7757,7 +7928,8 @@
       (fixedBasis(c) || included.has(c.id))).length;
     const items = [packageWorkers(d).length + ' 岗', targetName(d), '项目卡 ' + projectCards, '本人卡 ' + personal,
       d.basis ? '附图纸 1 份' : '未附图纸', '授权目录 ' + (d.systemRoots?.length || 0)];
-    summary.title = '项目卡含常驻和手动指定的现行依据。按相关性检索的结果以预览为准。';
+    summary.title = leanPmicTier(d) ? '项目卡计数含规格索引。各岗带入的全文以预览为准。' :
+      '项目卡含常驻和手动指定的现行依据。按相关性检索的结果以预览为准。';
     summary.innerHTML = items.map((item) => `<span>${h(item)}</span>`).join('');
   }
   function initFlow() {
@@ -7785,8 +7957,20 @@
     };
     const updateTask = countField(task, false), updateAccept = countField(accept, false);
     const budgetLabel = $('pmicAdvancedPackage')?.querySelector('summary');
-    function updateBudgetLabel() {
-      if (budgetLabel) budgetLabel.textContent = `高级工作包与只读目录设置（每岗预算 ${f.elements.budget.value} 字 · 规格与硬边界自动常驻）`;
+    const budgetNotice = $('pmicAdvancedPackage')?.querySelector(':scope > .notice-text');
+    const systemNotice = budgetNotice?.textContent;
+    let indexedSpecs = false;
+    function updateBudgetLabel(d) {
+      if (!budgetLabel) return;
+      const lean = leanPmicTier(d || getSpec());
+      const basis = lean ? '本模块规格全文 + 其余规格索引按需调阅' : '规格与硬边界自动常驻';
+      budgetLabel.textContent = `高级工作包与只读目录设置（每岗预算 ${f.elements.budget.value} 字 · ${basis}）`;
+      if (indexedSpecs !== lean) {
+        indexedSpecs = lean;
+        budgetNotice.textContent = lean ?
+          '项目目标、全局硬边界和项目固定卡自动带入。现行规格按模块带入全文或索引。本人知识默认不外发，须手动选择。派发前请核对工作包。' : systemNotice;
+        for (const badge of f.querySelectorAll('[data-tier-spec]')) badge.textContent = lean ? '按模块带入' : '常驻必带';
+      }
     }
     function draw(d) {
       const dis = d.flow === 'distill',
@@ -7828,11 +8012,12 @@
       draw(d);
       if (!planDraft.budgetCustom) {
         const next = recommendedTaskBudget(d, d.budget || DEFAULT_CONTEXT_BUDGET);
-        if (next > (d.budget || 0)) f.elements.budget.value = String(next);
+        if (leanPmicTier(d) || next > (d.budget || 0)) f.elements.budget.value = String(next);
       }
-      updateBudgetLabel();
+      updateBudgetLabel(d);
     };
-    draw(getSpec());
+    if (pmic && f.elements.taskTier) f.autoFitFormBudget();
+    else draw(getSpec());
     initDocUpload(f, (res) => {
       planDraft.doc = { ...res, rid: uid(), imported: false, saving: false };
       flowDirty = true;
@@ -8085,10 +8270,43 @@
       `<div class="grid"><div class="stack">${state.runs.length ? state.runs.map(runTile).join('') : empty('尚未派工', '先预览上下文，明确确认后才执行。')}</div><div class="stack">${goalPanel()}${attention()}${team.history(state.collab)}</div></div>`
     );
   }
+  function runForAction(id) {
+    const listed = run(id);
+    // A retried step can finish between the state snapshot and the reader request.
+    const detail = pmic && page === 'flow' && flowView === 'run' && $('flowReader')?.displayedRun;
+    if (detail?.id !== id || !listed || listed.steps?.some((s, i) => s.rev > detail.steps[i]?.rev)) return listed;
+    return detail;
+  }
+  async function dismissRun(runId) {
+    const r = runForAction(runId);
+    if (!r || r.dismissed) return;
+    if (r.steps?.some((s) => ['running', 'queued', 'asking'].includes(s.state)) &&
+        !confirm('当前轮次仍有步骤在执行或等待答复，确认终止并移出待办？')) return;
+    await mutation({ action: 'dismissRun', runId });
+    await refresh(project(), true);
+    toast('已关闭该条待办，历史记录仍可在作业列表中查阅。');
+  }
+  function refreshRetryButton(s, r, label) {
+    return btn('refreshRetryStep', label, s.id, 'mini primary',
+      'data-rev="' + h(s.rev) + '" data-run="' + h(r.id) + '"');
+  }
+  function refreshRetryStep(stepId, rev, runId) {
+    return subModal(stepId + ' · 按最新依据重试',
+      note('将自动对齐当前最新的项目目标、现行规格与知识快照，保留前序已完成步骤成果并重新排队执行本步（消耗本步模型额度）。', true) +
+      check('confirm', '确认按最新项目依据重新执行本步。'), '确认重试', async (fd, f) => {
+        if (!fd.has('confirm')) throw Error('请先勾选确认。');
+        await mutation({ action: 'refreshAndRetryStep', id: stepId, rev: Number(rev), confirmed: true }, (f.dataset.rid ||= uid()));
+        close();
+        await refresh(project(), true);
+        if (runId && page === 'flow' && flowView === 'run' && selectedRunId === runId) await refreshRunReader(runId);
+        toast('已对齐最新依据并重新排队执行。');
+      });
+  }
   function resume(id) {
-    const r = run(id);
+    const r = runForAction(id);
     if (!r) return;
     const input = defaultTask(r.flow);
+    if (pmic && (['failed', 'blocked', 'stopped'].includes(r.state) || r.stale)) input.replacesRunId = r.id;
     input.task = r.task;
     input.basis = r.steps[0]?.coreBasis || '';
     input.accept = r.accept;
@@ -8121,12 +8339,19 @@
   function renderStepMarkdown(text) {
     return renderArchMarkdown(text, false, { step: true });
   }
+  function pmicFriendlyStepError(text) {
+    if (/模型步骤格式或授权范围无效。|模型未返回结构化步骤。/.test(text))
+      return '模型返回格式异常（未按约定 JSON 结构收尾），可按最新依据重试。';
+    if (/交付字段为空或过长/.test(text)) return '模型交付内容为空或超出长度上限，可重试本步。';
+    return text;
+  }
   function stepHtml(s, r, publishable) {
     const w = role(s.worker),
       result = s.history.filter((x) => x.kind === 'result').at(-1),
       checks = result?.checks || [];
     const can = !!result && !r.stale;
-    const canRetry = ['failed', 'stopped'].includes(s.state) && !r.stale;
+    const refreshRetry = pmic && s.canRefreshRetry && !projectReadOnly();
+    const canRetry = ['failed', 'stopped'].includes(s.state) && !r.stale && !refreshRetry;
     const delivered = can && ['approved', 'done'].includes(s.state);
     const finalStep = s === r.steps.at(-1);
     const staleResult = pmic && result && r.stale;
@@ -8169,13 +8394,14 @@
  ${s.history
    .slice(-1)
    .filter((x) => x.kind === 'error')
-   .map((x) => note(x.text, true))
+   .map((x) => note(pmic ? pmicFriendlyStepError(x.text) : x.text, true))
    .join('')}
  ${rescue ? note('本轮基于旧版依据（目标 R' + r.goalRev +
     (r.reasons?.length ? ' · ' + r.reasons.join('；') : '') + '），可带入下一轮按最新依据复查，或先存入项目架构再局部刷新。', true) : ''}
  <div class="buttonbar">${acts.map(([op, label]) => btn('operate', label, s.id + '|' + op, 'mini', 'data-rev="' + h(s.rev) + '"')).join('')}
  ${markdown ? btn('toggleStepRaw', raw ? '切换排版视图' : '查看原文', s.id, 'mini ghost') : ''}
- ${canRetry ? btn('resume', '带入下一轮（应用最新模型设置）', r.id, 'mini secondary') : ''}
+ ${refreshRetry ? refreshRetryButton(s, r, '↻ 按最新依据重试本步') +
+    (rescue ? '' : btn('resume', '带入下一轮（重设参数）', r.id, 'mini secondary')) : ''}${canRetry ? btn('resume', '带入下一轮（应用最新模型设置）', r.id, 'mini secondary') : ''}
  ${result ? btn('jobPage', '下载本步网页', s.id, 'mini ghost', evidence) : ''}
  ${rescue ? btn('resume', '↻ 带入下一轮按最新依据复查', r.id, 'mini primary') +
     btn('publishRunArch', '🏛 先存入项目架构（标为待按新版复查）', r.id, 'mini secondary') : ''}
@@ -8310,6 +8536,15 @@
   }
   function runContent(r) {
     const id = r.id, publishable = canPublishRunArch(r);
+    const diagnosis = pmic && r.humanReason ? `<div class="pmic-run-diag">${note(r.humanReason, true)}</div>` :
+      r.reasons.map((x) => note(x, true)).join('');
+    let actions = btn('resume', '带入下一轮', r.id, 'mini');
+    if (pmic && !projectReadOnly()) {
+      const refreshStep = r.steps?.find((s) => s.canRefreshRetry);
+      if (refreshStep) actions += refreshRetryButton(refreshStep, r, '↻ 按最新依据重试失败步');
+      if (!r.dismissed && (['failed', 'blocked', 'stopped'].includes(r.state) || r.stale || r.summaryPaused))
+        actions += btn('dismissRun', '✕ 关闭此待办', r.id, 'mini ghost');
+    }
     const title = pmic ? (pmicFlowOptions[r.flow]?.[0] || flows[r.flow]) : flows[r.flow];
     const finished = pmic && ['done', 'approved'].includes(r.state) && !activeRuns().some((run) => run.id === id);
     const diagram = pmic ? graph(r.steps, false, {
@@ -8325,10 +8560,10 @@
  ${btn('operate', '直接继续汇总（保留待验证风险）', r.pausedCheckId + '|continueSummary', 'mini',
     `data-rev="${h(r.pausedCheckRev)}" data-check-id="${h(r.pausedCheckId)}" data-paused-run="${h(r.id)}"`)}</div>` : ''}
  ${clamp(r.task, 'run:' + id, 5, 'p')}${r.accept ? clamp('验收　' + r.accept, 'run:' + id + ':accept', 4, 'p', 'muted wrap') : ''}
- ${r.reasons.map((x) => note(x, true)).join('')}${finished ? `<details class="pmic-run-graph"><summary>岗位协作流程图 · ${r.done}/${r.steps.length} 步已交付</summary>${diagram}</details>` : diagram}
+ ${diagnosis}${finished ? `<details class="pmic-run-graph"><summary>岗位协作流程图 · ${r.done}/${r.steps.length} 步已交付</summary>${diagram}</details>` : diagram}
  <div class="row"><span class="muted tight">${r.done}/${r.steps.length} 步已交付 · ${pmic && r.deliveryTarget === 'analysis' ?
     '交付分析报告，不自动建卡' : pmic && r.deliveryTarget === 'architecture' ? '汇总稿归入项目架构' : '知识稿进入待核区'}</span>
- ${btn('resume', '带入下一轮', r.id, 'mini')}</div>
+ ${actions}</div>
  <div${pmic ? ' data-run-steps' : ''}>${r.steps.map((s) => stepHtml(s, r, publishable)).join('')}</div>`;
   }
   // Patch siblings only. Even a temporary move into a template blurs a focused editor.
@@ -8340,6 +8575,7 @@
   }
   function patchRunReader(pane, r) {
     const body = runContent(r);
+    pane.displayedRun = r;
     if (pane.lastBody === body) return;
     const scroll = pane.scrollTop, focused = document.activeElement;
     const steps = new Map([...pane.querySelectorAll('.task-block')].map((step) => [step.dataset.step, step]));
@@ -9772,6 +10008,8 @@
     if (pmic) {
       pdkRegistryOpen = false;
       memPdkFilter = '';
+      memRoleFilter = '';
+      memModuleFilter = '';
     }
     search = '';
     kind = '';
@@ -9982,9 +10220,11 @@
     if (!confirmDraftExit(hasFlowDraft() ? '任务草稿' : '', { carryingReview }) || !closeDrawer(false, true)) return false;
     close();
     leaveReview();
-    d.budget = Math.max(d.budget || DEFAULT_CONTEXT_BUDGET, recommendedTaskBudget(d, d.budget || DEFAULT_CONTEXT_BUDGET));
+    const next = recommendedTaskBudget(d, d.budget || DEFAULT_CONTEXT_BUDGET);
+    d.budget = leanPmicTier(d) ? next : Math.max(d.budget || DEFAULT_CONTEXT_BUDGET, next);
     taskDraft = d;
     planDraft = pmic ? { syncedIdea: '', syncedTweak: '' } : {};
+    if (pmic && d.replacesRunId) planDraft.replacesRunId = d.replacesRunId;
     if (pmic && d.task && d.deliveryTarget && !d.taskTier)
       Object.assign(planDraft, { targetCustom: true, deliveryTarget: d.deliveryTarget });
     if (pmic) flowView = 'compose';
@@ -10874,6 +11114,18 @@
           return listCards();
         }
         return;
+      case 'memRoleFilter':
+      case 'memModuleFilter':
+        if (pmic && libraryFilter === 'project') {
+          if (k === 'memRoleFilter') memRoleFilter = key;
+          else memModuleFilter = key;
+          limit = 32;
+          return listCards();
+        }
+        return;
+      case 'openCompactChecklists':
+        if (pmic) return openCompactChecklists();
+        return;
       case 'libFilter':
         if (pmic) {
           pdkRegistryOpen = false;
@@ -10894,6 +11146,12 @@
         return listCards();
       case 'resume':
         return resume(key);
+      case 'dismissRun':
+        if (pmic) return dismissRun(key);
+        return;
+      case 'refreshRetryStep':
+        if (pmic) return refreshRetryStep(key, b.dataset.rev, b.dataset.run);
+        return;
       case 'worker':
         return focusWorker(key);
       case 'run':
