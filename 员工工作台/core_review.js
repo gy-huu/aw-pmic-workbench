@@ -1361,7 +1361,8 @@
     }
   }
   function buildReview(root, d, actions, offline, cleanups) {
-    const pmic = document.body.dataset.edition === 'pmic' && !offline;
+    const pmicEdition = document.body.dataset.edition === 'pmic';
+    const pmic = pmicEdition && !offline;
     const inShell = pmic && !!actions?.editorModals;
     let disposed = false,
       busy = false,
@@ -1460,7 +1461,8 @@
       label.append(mark('本机联合推演沙盒（未外发）', 'warn'));
       if (domain) label.append(mark(domain, 'blue'));
     } else if (sketch) {
-      label.append(mark('来自 ' + domain + '·' + d.ownerName + ' 的随单推演示意（仅供参考，非正式版）', 'blue'));
+      label.append(mark('来自 ' + domain + '·' + d.ownerName +
+        (pmic ? ' 的随单沙盒推演稿（待合入正式版）' : ' 的随单推演示意（仅供参考，非正式版）'), 'blue'));
     } else {
       label.append(mark(states.get(d.state) || '状态待核',
         d.state === 'approved' ? 'success' : d.state === 'returned' ? 'danger' : 'neutral'));
@@ -1526,15 +1528,15 @@
     top.append(intro, tools);
     const notice = make('div', 'boundary');
     notice.append(
-      make('span', 'boundaryLabel', '仅审阅材料'),
+      make('span', 'boundaryLabel', pmicEdition ? '版本与库边界' : '仅审阅材料'),
       make(
         'span',
         '',
         canPromote ? promotionNotice
           : sandbox ? '仅保存在本机，不影响正式留版。同步时会随需求附上所选推演稿的示意副本。'
-          : sketch ? '随单示意仅供参考，请由负责人独立核实后再提交候选。'
-          : offline ? '离线副本只反映导出时的版本与意见，不具备工程签核效力。'
-          : '接收仅适用于此版受控材料，不会修改工程库，也不构成工程签核。',
+          : sketch ? (pmicEdition ? '随需求附带的沙盒推演稿，核对参数与波形后可采纳为候选版。' : '随单示意仅供参考，请由负责人独立核实后再提交候选。')
+          : offline ? (pmicEdition ? '离线快照反映导出当时的图纸、波形与评审记录。' : '离线副本只反映导出时的版本与意见，不具备工程签核效力。')
+          : pmicEdition ? '本工作台以只读快照留存本版图纸与验证数据，不回写外部 Cadence/OA 设计库。' : '接收仅适用于此版受控材料，不会修改工程库，也不构成工程签核。',
       ),
     );
     if (d.basis) {

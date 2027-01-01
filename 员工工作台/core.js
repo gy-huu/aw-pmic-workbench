@@ -8350,9 +8350,8 @@
   }
   function refreshRetryStep(stepId, rev, runId) {
     return subModal(stepId + ' · 按最新依据重试',
-      note('将自动对齐当前最新的项目目标、现行规格与知识快照，保留前序已完成步骤成果并重新排队执行本步（消耗本步模型额度）。', true) +
-      check('confirm', '确认按最新项目依据重新执行本步。'), '确认重试', async (fd, f) => {
-        if (!fd.has('confirm')) throw Error('请先勾选确认。');
+      note('将自动对齐当前最新的项目目标、现行规格与知识快照，保留前序已完成步骤成果并重新排队执行本步（消耗本步模型额度）。', true),
+      '确认重试', async (fd, f) => {
         await mutation({ action: 'refreshAndRetryStep', id: stepId, rev: Number(rev), confirmed: true }, (f.dataset.rid ||= uid()));
         close();
         await refresh(project(), true);
@@ -8692,12 +8691,11 @@
       </div>
       ${buttons ? `<div class="pmic-decision-actions">${buttons}</div>` : ''}</section>`;
   }
-  function decisionDialog(r, decision, title, content, confirmText, success) {
+  function decisionDialog(r, decision, title, content, success) {
     const release = decision === 'release';
     let request;
     return subModal(title, `<div id="runDecisionForm" class="stack compact"><strong>${h(milestoneTitle(r))}</strong>
-      ${content}${check('confirmed', confirmText)}</div>`, release ? '确认放行' : '确认打回', async (fd) => {
-      if (!fd.has('confirmed')) throw Error('请先勾选确认本次裁决。');
+      ${content}</div>`, release ? '确认放行' : '确认打回', async (fd) => {
       const targetStepIds = fd.getAll('targetStepIds');
       if (!release && !targetStepIds.length) throw Error('请至少选择一个需要重核的执行步骤。');
       const payload = { action: 'resolveRunDecision', runId: r.id, decision,
@@ -8727,7 +8725,7 @@
       '，汇总通过算式检查后自动放行结案。' : '0 次模型调用，直接放行结案。';
     return decisionDialog(r, 'release', '放行本轮成果', note(effect + destination +
       '未决项保留在挂账清单，供下轮核销。', continued) + field('放行备注（可选）', 'note', '', 3000, '记录放行依据或后续核销条件'),
-      '已核对本轮交付与剩余风险，确认放行。', continued ? '已授权汇总，完成后请核对放行结果。' : '已放行本轮成果，未决项保留供下轮核销。');
+      continued ? '已授权汇总，完成后请核对放行结果。' : '已放行本轮成果，未决项保留供下轮核销。');
   }
   function returnRunFixes(runId) {
     const r = runForAction(runId);
@@ -8751,7 +8749,7 @@
       note('所选步骤将重新执行并触发下游复核，消耗模型额度。退回预研会连带重做后续执行步骤。', true) +
       `<fieldset><legend>选择需要修改的执行步骤</legend>${choices}</fieldset>` +
       field('补充修改指示（可选）', 'note', '', 3000, '明确需要重算的工况、约束或证据', 3),
-      '已核对打回范围与额外模型调用。', '已打回所选步骤，修改后将重新复核。');
+      '已打回所选步骤，修改后将重新复核。');
   }
   function runContent(r) {
     const id = r.id, publishable = canPublishRunArch(r);
@@ -8938,7 +8936,7 @@
     if (!t || t.rev !== Number(rev)) throw Error('原步骤已变化，请刷新。');
     const pay = ['ask', 'return', 'retry', 'continueSummary'].includes(op);
     let hint = '将使用本机模型额度。返工可能使关联步骤重新核验。';
-    if (op === 'approve') hint = '仅接收本版工作材料。不会把 AI 结论提升为规则或批准工程写入。';
+    if (op === 'approve') hint = pmic ? '确认放行当前步骤交付。' : '仅接收本版工作材料。不会把 AI 结论提升为规则或批准工程写入。';
     else if (op === 'stop') hint = '停止当前步骤，不能撤回已发出的请求。';
     else if (op === 'retry' && t.resolvedModel)
       hint = '将按本步派工时冻结的模型配置（' + modelLabel(t.resolvedModel) + '）重新执行并消耗额度；若已在设置中更换模型或调低推理强度，请关闭此窗并点击「带入下一轮」。';
@@ -9340,7 +9338,7 @@
    join?.changes ? note('已带入随单示意的标题、摘要、参数及 ' + join.checks.length + ' 条验证记录。请逐项复核，示意附件不会自动成为正式材料。', true) :
    fromBase && changes.length ? note('已用 V' + d.major + ' 的确认值预填原值与新值。请改写变化项并注明理由，可移除不申报的行。') : ''}
  ${reviewGroup('changes', '参数与变更 · 请写明单位', changes)}
- ${reviewGroup('checks', '验证记录 · 不能用预测替代实测', join ? join.checks : fromBase ? d.checks.map((v) => ({ name: v.name, status: 'unverified' })) : d.checks || [])}
+ ${reviewGroup('checks', pmic ? '验证记录 · 标明推导、仿真或实测工况' : '验证记录 · 不能用预测替代实测', join ? join.checks : fromBase ? d.checks.map((v) => ({ name: v.name, status: 'unverified' })) : d.checks || [])}
  ${attachmentFields(d, false, join?.sketchGeometry, fromSandbox)}
  ${field('补充说明', 'note', restore ? '提议恢复 V' + d.major + ' 材料 · SHA-256 ' + d.sha : d.note || '', 4000, '记录结果来源、修订理由和局限', 2)}
  ${check('attested', '已核对附件所属版本，明确区分实测、估计和缺失证据。提交后进入待审阅。')}`;
@@ -9458,7 +9456,7 @@
         {
           name: '验证边界',
           status: 'unverified',
-          detail: 'AI 文字结果不代表实际工程验证，需独立证据。',
+          detail: pmic ? '当前为理论推导与算式复核，待补充仿真或实测波形核对。' : 'AI 文字结果不代表实际工程验证，需独立证据。',
         },
       ],
     };

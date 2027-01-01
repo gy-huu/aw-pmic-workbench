@@ -1294,8 +1294,10 @@ class Desk:
                          "组内仍有复算差异，请先核对原执行卡。")
                 need(not t.get("collaborate") or t["phase"] == "summary",
                      "本部协作只接收已复核的最终汇总，避免提前锁定中间稿")
+                pmic = bool(getattr(self, "slim_prior", False) and t.get("coreRun"))
                 self.log(
-                    t, "approve", note or "已接收本版材料，不代表外部放行", "本机负责人", "approved"
+                    t, "approve", note or ("已放行本版成果" if pmic else "已接收本版材料，不代表外部放行"),
+                    "本机负责人", "approved"
                 )
             else:
                 need(t["worker"] in team.ROLES, "原岗位缺失，请核对配置")
@@ -1381,10 +1383,13 @@ class Desk:
         check["summaryAuthorization"] = current(check)["version"]
         if release_after_summary:
             check["releaseAuthorized"] = check["summaryAuthorization"]
-            note = "本机负责人确认继续汇总，汇总算式通过后按当前阶段放行，保留未决项供后续核验。"
+            note = "已带挂账授权汇总，汇总算式通过后自动放行，未决项转入挂账清单。"
         else:
             check.pop("releaseAuthorized", None)
-            note = "本机负责人同意按本次复核额外运行一轮汇总。保留未决缺陷，不代表通过复核或工程签核。"
+            note = (
+                "已授权继续汇总，未决项转入挂账清单供后续核销。"
+                if pmic else "本机负责人同意按本次复核额外运行一轮汇总。保留未决缺陷，不代表通过复核或工程签核。"
+            )
         self.log(
             check, "continueSummary", note, "本机负责人", "done", source_versions=versions, summaryId=summary["id"],
         )
@@ -1498,7 +1503,12 @@ class Desk:
                 elif unresolved:
                     target = "review"
                     items = "\n".join(k + " · " + v for k,v in t["pendingFixes"].items())
-                    msg = "仍有未决缺陷。以下是带风险的汇总草稿，未经重新核验，不能作为工程签核。\n" + items + "\n\n" + msg
+                    preamble = (
+                        "本轮保留以下待核销项（已转入挂账清单）：\n"
+                        if getattr(self, "slim_prior", False) and t.get("coreRun")
+                        else "仍有未决缺陷。以下是带风险的汇总草稿，未经重新核验，不能作为工程签核。\n"
+                    )
+                    msg = preamble + items + "\n\n" + msg
                 if target != "approved":
                     for dep in t["deps"]:
                         check = self.rows[dep]

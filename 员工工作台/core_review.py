@@ -750,7 +750,11 @@ class Reviews:
                 )
             )
         checks.append(
-            dict(name="验证边界", status="unverified", detail="AI 文字结果不代表实际工程验证，需独立证据。")
+            dict(
+                name="验证边界", status="unverified",
+                detail=("当前为理论推导与算式复核，待补充仿真或实测波形核对。"
+                        if getattr(self.core, "pmic_only", False) else "AI 文字结果不代表实际工程验证，需独立证据。"),
+            )
         )
         result = dict(
             state="delivery",

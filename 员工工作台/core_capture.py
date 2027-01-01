@@ -49,7 +49,7 @@ _REFRESH = ("supersededBy", "staleSource", "stale", "revoked", "staleReasons", "
 # Test the entire current result before slicing, so a selection cannot omit a
 # decision gate, resurrect a rejected calculation, or isolate a bare secret.
 _GATE = re.compile(
-    r"未决缺陷|带风险的汇总草稿|未决风险|尚有未决|差异未修复|复核未通过|复算未通过|"
+    r"保留以下待核销项|未决缺陷|带风险的汇总草稿|未决风险|尚有未决|差异未修复|复核未通过|复算未通过|"
     r"请你决定|需(?:要)?(?:人|人工|负责人)(?:决定|裁决|确认)|待(?:人|人工|负责人)(?:决定|裁决|确认)|"
     r"仍需(?:验证|复核|实测|决策)|待(?:裁决|决策)|(?:尚未|还未|未经)(?:确认|核准|证实|复核)|"
     r"待确认|未经确认|未确认|未核实|未经重新核验|尚未(?:完成)?(?:验证|核验|实测|复验|仿真)|"
