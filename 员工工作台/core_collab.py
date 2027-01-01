@@ -305,7 +305,43 @@ def _shared_architecture(db, project):
         return {k: data[k] for k in _ARCH_FIELDS | {"authorName", "at"}}
 
 
-def _check_shared_topology(graph):
+_ARCH_PATH = re.compile(
+    r"(?<![A-Za-z0-9_/℃°Ωμµ¹²³⁻⁺⁰-⁹%‰□])/(?!/)"
+    r"(?:(?:[A-Za-z0-9_][\w.-]{1,63}|\.[A-Za-z0-9_-][\w.-]{0,62})/[\w./-]*|[A-Za-z0-9_]/[\w./-]+)"
+    r"|~[\\/]|(?<![A-Za-z])[A-Za-z]:[\\/]"
+    r"""|(?:^|[\s"'=(])\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.$ -]+"""
+    r"|(?<![\w.-])[\w.-]+@[\w.-]+:(?:[~/]|[A-Za-z]:[\\/])[\w./\\-]+"
+)
+
+
+def arch_paths(*sources):
+    return {path.strip() for source in sources if source
+            for key in ("workspacePath", "designPath", "cdsLib", "cdsLibPath", "wavePath",
+                        "localRoot", "remoteToolsDir", "netlistPath")
+            if isinstance(path := source.get(key), str) and len(path.strip()) >= 3}
+
+
+_MATH_PAREN_RATIO = re.compile(r"\([0-9A-Za-z_+\-*/.^=℃°Ωμµ\s]+\)$")
+
+
+def private_arch_text(value, extra_paths=()):
+    """A measurement condition (@), unit ratio, math formula or Verilog-A comment is not a location."""
+    if core_export._private_material(value):
+        return True
+    for match in _ARCH_PATH.finditer(value):
+        token = match.group(0)
+        if (token.startswith("/") and not token.startswith(("/.", "//"))
+                and not re.match(r"^/[0-9]{3,}(?:/|$)", token)
+                and _MATH_PAREN_RATIO.search(value[:match.start()])):
+            continue
+        return True
+    if not extra_paths:
+        return False
+    normalized = value.replace("\\\\", "\\").replace("\\", "/").casefold()
+    return any(len(path) >= 3 and path.replace("\\", "/").casefold() in normalized for path in extra_paths)
+
+
+def _check_shared_topology(graph, *, pmic_only=False):
     # Keep partial/empty native diagrams intact. A shared graph is display data,
     # never an arbitrary object to be persisted in a colleague's project.
     error = "团队架构拓扑字段或连线无效。"
@@ -315,10 +351,12 @@ def _check_shared_topology(graph):
     _need(type(app) is dict and set(app) <= {"vin", "vout", "fsw", "inductor", "cout", "feedback"}, error)
     for value in app.values():
         _text(value, 320, "典型应用")
+    block_fields = ({"id", "name", "group", "summary", "signals", "phase", "targets", "interface"}
+                    if pmic_only else {"id", "name", "group", "summary", "signals"})
     ids = set()
     for name, limit, fields, required in (
         ("pins", 64, {"name", "side", "kind", "desc"}, {"name"}),
-        ("blocks", 32, {"id", "name", "group", "summary", "signals"}, {"id", "name"}),
+        ("blocks", 32, block_fields, {"id", "name"}),
         ("flows", 96, {"from", "to", "kind", "label"}, {"from", "to"}),
     ):
         rows = graph.get(name, [])
@@ -330,8 +368,14 @@ def _check_shared_topology(graph):
                     _need(type(value) is list and len(value) <= 24, error)
                     for signal in value:
                         _text(signal, 320, "模块信号")
+                elif key in ("targets", "interface"):
+                    _text(value, 240, "模块任务书", required=True)
+                    _need(value == " ".join(value.split()), "模块任务书须为单行文本。")
+                    _need(not private_arch_text(value), "架构含本机或 Cadence 位置，请先脱敏。")
                 else:
                     _text(value, 320, "架构拓扑", required=key in required)
+                    if key == "phase":
+                        _need(value in ("P1", "P2", "P3"), error)
             if name == "blocks":
                 _need(row["id"] not in ids, error)
                 ids.add(row["id"])
@@ -339,7 +383,7 @@ def _check_shared_topology(graph):
                 _need(row["from"] in ids and row["to"] in ids, error)
 
 
-def _check_architecture(data, member, at, *, binding=None, env=None, protect=_public):
+def _check_architecture(data, member, at, *, binding=None, env=None, extra_paths=(), pmic_only=False, protect=_public):
     _match(can_approve_knowledge(member), "只有主机或系统与架构负责人可发布团队架构。")
     _need(set(data) == _ARCH_FIELDS | {"authorName", "domain", "at"}
           and data["authorName"] == member["name"] and data["domain"] == "architecture"
@@ -351,7 +395,9 @@ def _check_architecture(data, member, at, *, binding=None, env=None, protect=_pu
     _text(data["reason"], 1000, "架构修订原因")
     for risk in data["openRisks"]:
         _text(risk, 32000, "未决风险", required=True)
-    _check_shared_topology(data["topology"])
+    _check_shared_topology(data["topology"], pmic_only=pmic_only)
+    paths = arch_paths(binding, env).union(extra_paths)
+    hosts = {source["sshHost"].split("@")[-1] for source in (binding, env) if source and source.get("sshHost")}
 
     def check(value):
         if type(value) is dict:
@@ -365,7 +411,12 @@ def _check_architecture(data, member, at, *, binding=None, env=None, protect=_pu
             for item in value:
                 check(item)
         elif type(value) is str:
-            _need(core_demand.public_text(value, binding, env) == value, "架构含本机或 Cadence 位置，请先脱敏。")
+            if pmic_only:
+                _need(not private_arch_text(value, paths) and not any(
+                    re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w.-])", value, re.I | re.ASCII) for host in hosts
+                ), "架构含本机或 Cadence 位置，请先脱敏。")
+            else:
+                _need(core_demand.public_text(value, binding, env) == value, "架构含本机或 Cadence 位置，请先脱敏。")
 
     check(data)
     # The Markdown may retain the original JSON, including fields discarded by
@@ -1704,8 +1755,16 @@ class Collaboration:
         data.update(authorName=member["name"], at=_now())
         payload = dict(data, domain="architecture")
         assist = getattr(self.core, "pmic_assist", None)
+        if assist:
+            _, codes = self.core._project_pdk_guard(project)
+            versions = store._architecture_versions(db, project, include_refs=True)
+            restricted = self.core._restricted_arch_revs(self.core.store.view(project), versions, codes)
+            _need(rev not in restricted,
+                  "本版项目架构引用仅限本机或不可用的依据，禁止发布。")
         _check_architecture(payload, member, data["at"], binding=assist and assist.get_binding(project),
-                            env=assist and assist.get_env(), protect=self._protect)
+                            extra_paths=self.core._project_arch_paths(project) if assist else (),
+                            env=assist and assist.get_env(),
+                            pmic_only=bool(getattr(self.core, "pmic_only", False)), protect=self._protect)
         self._emit(db, project, "architecture.published", payload)
         return dict(ok=True, sharedArchitecture=data)
 
@@ -2911,7 +2970,8 @@ class Collaboration:
         elif kind in _PROPOSAL_EVENTS:
             self._apply_proposal(db, room, event, member, host_receive=host_receive, replica_seq=replica_seq)
         elif kind == "architecture.published":
-            _check_architecture(data, member, event["at"], protect=self._protect)
+            _check_architecture(data, member, event["at"],
+                                pmic_only=bool(getattr(self.core, "pmic_only", False)), protect=self._protect)
         elif kind == "project.goal":
             _match(
                 member["isHost"] or "architecture" in member["domains"], "只有主机或架构负责人可修订共同目标。"

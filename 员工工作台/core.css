@@ -3767,6 +3767,41 @@ body.aw-core[data-edition="pmic"] .review-empty .cv-list { padding-bottom: 12px;
 #archBlockInspector { padding: 12px 4px 0; }
 #archBlockInspector h3 { color: var(--mint); font-size: 16px; }
 #archBlockInspector p { margin: 5px 0 8px; color: var(--text); white-space: pre-wrap; }
+body.aw-core[data-edition="pmic"] #archBlockInspector {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+body.aw-core[data-edition="pmic"] #archBlockInspector h4 {
+  margin: 14px 0 4px;
+  font-size: 14px;
+  color: var(--fg);
+}
+body.aw-core[data-edition="pmic"] #archBlockInspector .arch-charter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 10px;
+  margin: 8px 0 12px;
+}
+body.aw-core[data-edition="pmic"] .arch-charter-grid > div {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--subtle);
+}
+body.aw-core[data-edition="pmic"] .arch-charter-grid dt {
+  color: var(--soft);
+  font-size: 12px;
+}
+body.aw-core[data-edition="pmic"] .arch-charter-grid dd {
+  margin: 4px 0 0;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+body.aw-core[data-edition="pmic"] #archBlockInspector .chip {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .arch-reader {
   display: grid;
   grid-template-columns: minmax(168px, 21%) minmax(0, 1fr);
@@ -4100,6 +4135,37 @@ body.aw-core[data-edition="pmic"] #lifecycleStrip [data-status=verified] {
 }
 [data-edition=pmic] .module-pill .tier-dot { margin-top: 5px; }
 [data-edition=pmic] .module-pill b { font-weight: 600; }
+body.aw-core[data-edition="pmic"] .module-pill:has(.module-phase) {
+  grid-template-columns: auto auto minmax(0, 1fr);
+  column-gap: 6px;
+}
+body.aw-core[data-edition="pmic"] .module-pill:has(.module-phase) small { grid-column: 2 / -1; }
+body.aw-core[data-edition="pmic"] .module-pill .module-phase {
+  align-self: start;
+  padding: 1px 5px;
+  border-radius: 6px;
+  color: var(--mint);
+  background: var(--mint-bg);
+  font: 700 11px/1.5 system-ui, sans-serif;
+}
+body.aw-core[data-edition="pmic"] .module-pill .module-phase[data-phase="P2"] {
+  color: var(--cyan-text);
+  background: var(--cyan-bg);
+}
+body.aw-core[data-edition="pmic"] .module-pill .module-phase[data-phase="P3"] {
+  color: var(--violet);
+  background: var(--violet-bg);
+}
+body.aw-core[data-edition="pmic"] :is(.module-pill, .relay-card, #moduleCoverageMap .cardline, #pmicVerdictCard) {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+body.aw-core[data-edition="pmic"] .relay-card > .buttonbar {
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+}
 [data-edition=pmic] .module-pill small { grid-column: 2; color: var(--tier, var(--soft)); font-size: 12px; }
 [data-edition=pmic] .module-pill:is(:hover,:focus-visible):not(:disabled) {
   border-color: var(--tier, var(--emphasis));
@@ -4322,7 +4388,7 @@ body.aw-core[data-edition="pmic"] #pmicTierPresets [data-do=applyTierPreset][ari
   background: var(--mint-bg);
   color: var(--mint);
 }
-body.aw-core[data-edition="pmic"] #pmicTierPresets :is([data-do=clearSubtasks], .pmic-tier-undo) {
+body.aw-core[data-edition="pmic"] #pmicTierPresets :is([data-key=module_3sub], [data-do=clearSubtasks], .pmic-tier-undo) {
   grid-column: 1 / -1;
 }
 body.aw-core[data-edition="pmic"] .pmic-tier-undo {

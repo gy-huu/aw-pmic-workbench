@@ -159,6 +159,23 @@ PMIC 模式下，M 卡的 `auto` 不参与关键词自动召回，直接写 `M00
 
 选段提炼用 `distillArchitectureCards`，带 `projectId`、`requestId`、`text`（去首尾空白后 20～16,000 字）和可选 `sourceLabel`（≤ 160 字）。从架构选段带 `rev`，从作业单步选段带 `jobId`。只提交允许外发的片段，结果为待核草稿。
 
+### 项目架构的四阶段闭环
+
+1. **🧭 多架构路线比选**　`arch_route_eval` 预设复用 `taskTier="subblock_opt"` 的比选流程，默认 `deliveryTarget="analysis"`，3 个 `architect` 子任务在相同工况下量化瞬态、功耗和外围折中。候选均为架构师时显示「L1 架构路线比选裁决」。由工程师选定主路线，点「🏛 按选定路线展开全芯片架构拆分」预填下一轮，原分析作业保留。
+2. **🏛 L1 系统拆解（Top-Down）**　沿用预设键 `system_4mod`，默认 `taskTier="system"`、`deliveryTarget="architecture"`。由 `architect + rd_budget + rd_interface` 三岗协作，交付 Spectre `Verilog-A` 行为模型、四本全局总账（静态电流 Iq、精度、带宽与延迟、功率损耗）与各片内模块的《个体模块设计任务书》。L1 不计算小信号管 `W/L`。
+3. **🧩 L2/L3 个体模块按序攻关**　按 `phase`（P1 → P2 → P3）排序，将 `targets` 和 `interface` 带入 L2（`module`，默认 `cards`）。参照目标 PDK 的 DC/AC 特征，用 `gm/Id` 或适用的 `μCox` 平方律推导单个模块的工作点与尺寸，用 L3（`subblock_opt`，默认 `analysis`）量化局部方案差异。
+4. **🔄 已完成模块反哺校准顶层架构（Bottom-Up）**　「🔄 模块实算反哺架构」按架构 V 版汇集 `designed`、`verified`、`accepted` 模块的交付线索，预填 `system` 任务。回查原作业、图纸、沙盒和生效项目卡，比较同工况实算值与原配额。重调平四本总账，更新模型参数与端口边界，保留未完成模块的假设，交付新版架构。`verified` 表示模块已有审阅图纸或验证沙盒记录在库。
+
+#### 片内模块任务书字段
+
+`aw-topology.blocks[]` 在原有 `id`、`name`、`group`、`summary`、`signals` 之外支持以下可选字段。只保留非空值，旧版缺省时不补空键，缺失的配额和接口须另行核对。
+
+| 字段 | 约束 | 含义与示例 |
+|---|---|---|
+| `phase` | `P1`、`P2`、`P3` | P1 基准、偏置与功率级，P2 控制与调制环路，P3 保护监测与时序。输入 `p1`、`1`、`第一批`、`阶段1` 均归为 `P1`，其他两批同理。 |
+| `targets` | 单行字符串，最多 240 字 | 定量指标与配额，例如 `Iq≤3.5 μA，GBW≥6 MHz`。 |
+| `interface` | 单行字符串，最多 240 字 | 上下游电平、阻抗与扇出边界，例如 `VFB/VREF=0.6 V，COMP 驱动 PWM 比较器，Cin≤80 fF`。 |
+
 ### 架构拓扑与版本
 
 - TI 数据手册风格的三列 SVG 依次显示输入电路、片内模块及信号流、输出电路。`aw-topology.blocks` 仅列片内模块。外接电感、电容、反馈分压和负载写入 `application` 对应字段或正文。Buck 从 SW/LX 经电感输出，LDO 从输出引脚直接接输出电容和负载。

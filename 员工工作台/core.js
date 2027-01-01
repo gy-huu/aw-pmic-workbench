@@ -92,7 +92,7 @@
   };
   const flows = { design: '技术与研发', technical: '技术预研', distill: '整理意见' };
   const maturityStages = {
-    m1: ['M1 初版破局', '只抓主拓扑与一阶指标 · 未定负载/寄生自动挂账不打断', '高宽容'],
+    m1: ['M1 初版破局', '主拓扑与场景边界框定 · 参照 PDK 特征正向推导，次级假设挂账不打断', '高宽容'],
     m2: ['M2 内部与 PVT', '细化子支路衔接、偏置失配与极限 PVT 角落裕量', '中宽容'],
     m3: ['M3 接口联调', '核销上下游真实扇出阻抗、阈值与启动/保护时序握手', '严接口'],
     m4: ['M4 后仿签核', '版图 PEX 寄生回代、热电 SOA 与全部挂账清零签核', '零宽容'],
@@ -104,21 +104,25 @@
   }
   const roleIds = ['architect', 'design', 'layout', 'rd_budget', 'rd_interface', 'rd_floorplan', 'rd_interconnect'];
   const tierLabels = {
-    system: 'L1 系统级 · 行为级模型锁框 → 模块并行',
+    system: 'L1 系统拆解 · 行为级模型锁框 → 四本总账与模块任务书',
     module: 'L2 模块级 · 内部信号锁框 → 子支路并行',
     subblock_opt: 'L3 小模块优化 · 多方案并行竞标 → 优中选优',
   };
   const tierPresets = [
-    ['system_4mod', '🏛 L1 系统级：行为级锁框 + 4 模块并行', 'system', 'feasibility', [
-      ['design', '模块1：功率级与栅极死区驱动', '依系统行为级契约核算功率管尺寸、导通/开关损耗与防直通死区裕量。'],
-      ['design', '模块2：误差放大与环路补偿', '依系统行为级契约设计调制补偿网络，核算零极点、相位裕度与阶跃恢复。'],
-      ['design', '模块3：带隙基准与低功耗偏置', '依系统行为级契约核算基准温漂、失调、PSRR 与各支路静态电流配额。'],
-      ['design', '模块4：保护阈值与上下电时序', '依系统行为级契约核算 UVLO/OCP/OVP/OTP 阈值迟滞、软启动与多轨状态机。'],
+    ['arch_route_eval', '🧭 L1 架构选型：3 路线定量比选 → 拍板主路线', 'subblock_opt', 'feasibility', [
+      ['architect', '路线A：瞬态响应与带宽优先架构', '按规格与 PDK 耐压/功率器件能力评估快速环路调制路线，量化交越带宽、瞬态上限与功耗/稳定性代价。'],
+      ['architect', '路线B：超低静态功耗与轻载效率优先架构', '评估低功耗睡眠/自适应调制路线，量化静态电流 Iq 总账、轻载效率收益与模式切换纹波风险。'],
+      ['architect', '路线C：高鲁棒精简外围与面积折中架构', '评估外围 BOM 最简、补偿与保护最稳健的折中架构，量化芯片面积、损耗大账与量产容差裕量。'],
+    ]],
+    ['system_4mod', '🏛 L1 系统拆解：行为级锁框 + 四本总账拆模块', 'system', 'feasibility', [
+      ['architect', '顶层拓扑、闭环传递与工作模态架构', '选定主拓扑与控制调制机理，锁定闭环极零点分布、模式切换逻辑与顶层状态机，不越级算小信号管 W/L。'],
+      ['rd_budget', '全局四本总账分解（Iq / 精度 / 带宽延迟 / 损耗）', '按工况与 PDK 耐压/功率器件能力定量分解静态电流、基准失调 RSS、环路带宽延迟与功率损耗四本总账。'],
+      ['rd_interface', '片内模块切分、端口契约与研发批次（P1~P3）', '切分片内模块并给出每模块定量配额 targets、上下游电平阻抗与扇出边界 interface、保护握手时序及 P1～P3 研发批次。'],
     ]],
     ['module_3sub', '🧩 L2 模块级：拆 3 个子支路并行', 'module', 'feasibility', [
-      ['design', '子支路1：核心输入与主放大通路', '按内部节点契约设计主信号放大级，核算增益、失调、摆幅与输入共模边界。'],
-      ['design', '子支路2：输出缓冲驱动与钳位级', '按内部节点契约设计驱动缓冲与限流钳位，核算带载摆率、极点与过载恢复。'],
-      ['design', '子支路3：偏置电流镜与频率补偿', '按内部节点契约设计偏置分配与零极点补偿支路，核算总静态电流与相位裕度。'],
+      ['design', '子支路1：输入采样与核心放大/比较通路', '按输入共模和源阻抗设计采样与放大或比较级，核算增益、失调、噪声与传输延迟。'],
+      ['design', '子支路2：输出驱动缓冲与摆幅钳位级', '按扇出与负载边界设计缓冲和钳位级，核算输出摆幅、带载摆率与过载恢复。'],
+      ['design', '子支路3：偏置电流镜与零极点补偿支路', '按静态电流配额设计偏置镜与补偿网络，核算极零点、带宽及最坏相位裕度。'],
     ]],
     ['opt_3circuit', '🏆 L3 小模块电路：3 方案竞标 → 优中选优', 'subblock_opt', 'feasibility', [
       ['design', '方案A：拓扑支路微调与动态增强', '评估增加辅助动态加速/校零支路方案，量化性能提升幅度与额外功耗/稳定性代价。'],
@@ -131,6 +135,11 @@
       ['layout', '方案C：紧凑面积与热电迁移均衡折中', '在现有面积框内均衡热源间距、电迁移电流密度余量与改版绕线工作量。'],
     ]],
   ];
+  const tierPresetAcceptance = {
+    arch_route_eval: '在同一输入输出与负载瞬态工况下输出候选架构定量对比矩阵、四本系统大账初算、首选与备选路线及淘汰依据。',
+    system_4mod: '交付六章系统架构、四本全局总账配额表、可运行 Spectre Verilog-A 行为级闭环模型及带 phase/targets/interface 的片内模块任务书拓扑。',
+    module_3sub: '对照任务书和 PDK DC/AC 特征，用 gm/Id 或 μCox 推导器件参数，核对配额与上下游接口。注明工况、依据和待验证项，提炼模块设计经验。',
+  };
   const names = pmic
     ? { home: '主控台', specs: '目标与规格', arch: '项目架构', review: '图纸与验证', flow: 'AI 作业', memory: '知识库', team: '团队协同' }
     : { home: '主控台', review: '图纸', memory: '知识', flow: '技术与研发', team: '团队', runs: '记录', archive: '知识存档' };
@@ -157,6 +166,7 @@
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamRetarget', 'teamTakeoverReq', 'teamTakeoverDecide',
     ...(pmic ? ['directDispatch', 'relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
       'dismissRun', 'refreshRetryStep', 'openCompactChecklists', 'advanceMaturityRun', 'releaseRunDecision', 'returnRunFixes',
+      'newArchEvalFlow', 'adoptWinnerToSystemArch', 'reconcileArchFromModules',
       'adoptVerdictSandbox', 'continueWinnerRun', 'captureVerdictCounterexamples', 'promoteSandboxBaseline', 'switchSandboxToProposal',
       'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
   ]);
@@ -2557,10 +2567,21 @@
   function cleanArchTopology(topology) {
     const list = (value) => Array.isArray(value) ? value : [];
     const text = (value) => typeof value === 'string' ? value.trim() : '';
-    const blocks = list(topology?.blocks).map((b) => ({
-      id: text(b?.id), name: text(b?.name), group: text(b?.group), summary: text(b?.summary),
-      signals: (typeof b?.signals === 'string' ? b.signals.split(/[,，、;；\s/]+/) : list(b?.signals)).map(text).filter(Boolean),
-    })).filter((b) => b.id && b.name);
+    const charter = (value) => pmic ? Array.from(text(value).replace(/\s+/g, ' ')).slice(0, 240).join('').trimEnd() : '';
+    const phases = new Map([
+      ['P1', 'P1'], ['1', 'P1'], ['第一批', 'P1'], ['阶段1', 'P1'],
+      ['P2', 'P2'], ['2', 'P2'], ['第二批', 'P2'], ['阶段2', 'P2'],
+      ['P3', 'P3'], ['3', 'P3'], ['第三批', 'P3'], ['阶段3', 'P3'],
+    ]);
+    const blocks = list(topology?.blocks).map((b) => {
+      const phase = pmic && phases.get(Number.isInteger(b?.phase) ? String(b.phase) : text(b?.phase).toUpperCase());
+      const targets = charter(b?.targets), boundary = charter(b?.interface);
+      return {
+        id: text(b?.id), name: text(b?.name), group: text(b?.group), summary: text(b?.summary),
+        signals: (typeof b?.signals === 'string' ? b.signals.split(/[,，、;；\s/]+/) : list(b?.signals)).map(text).filter(Boolean),
+        ...(phase ? { phase } : {}), ...(targets ? { targets } : {}), ...(boundary ? { interface: boundary } : {}),
+      };
+    }).filter((b) => b.id && b.name);
     const blockIds = new Set(blocks.map((b) => b.id));
     const flows = list(topology?.flows).map((f) => ({
       from: text(f?.from), to: text(f?.to), label: text(f?.label), kind: text(f?.kind),
@@ -2607,34 +2628,33 @@
           edges.push({ from, to, kind, label: '关联（待核）' });
       }
     }
+    function linkArchOrphans(blocks, edges) {
+      const hub = (id, re) => (blocks.find((b) => b.id.toLowerCase() === id) || blocks.find((b) => re.test(b.name)))?.id;
+      const ctrl = hub('ctrl', /控制核心|调节核心|控制环路|控制器|调制|DCS|COT/i), pwr = hub('pwr', /功率|MOSFET|开关管|输出级/i);
+      const fb = hub('fb', /反馈|采样|误差|调理/), prot = hub('prot', /保护|仲裁|协调|打嗝/);
+      const interfaces = [
+        [/PG|电源正常|窗口监测|开漏输出/i, fb, true, '输出采样', 'sense'],
+        [/电流检测|电流采样|限流|过流|OCP|ZCD/i, pwr, true, '电流采样', 'sense'],
+        [/欠压|UVLO|电源监测|电源及温度|过温|OTP/i, prot, false, '故障', 'protect'],
+        [/使能|启停|启动|时序|状态机/, ctrl, false, '使能', 'control'],
+        [/模式|PWM|PFM|时钟|振荡/i, ctrl, false, '模式', 'control'],
+        [/偏置|基准|带隙|BGR/i, fb, false, '基准', 'analog'],
+        [/反馈|误差|补偿|采样/, ctrl, false, '反馈', 'sense'],
+        [/保护|仲裁|协调|打嗝/, ctrl, false, '保护', 'protect'],
+        [/功率|驱动|MOSFET|开关管|输出级/i, ctrl, true, '驱动', 'control'],
+        [/.*/, ctrl, false, '关联', 'control'],
+      ];
+      const linked = new Set(edges.flatMap((e) => [e.from, e.to])), ids = blocks.map((b) => b.id);
+      for (const { id, name } of blocks) {
+        if (linked.has(id)) continue;
+        const [, preferred, receives, label, kind] = interfaces.find(([re]) => re.test(name));
+        const other = [preferred, ctrl, pwr, fb, prot, ...ids.filter((k) => linked.has(k)), ...ids].find((k) => k && k !== id);
+        edges.push({ from: receives ? other : id, to: receives ? id : other, label: label + '（待核）', kind });
+        linked.add(id).add(other);
+      }
+    }
     if (ids.size >= 4) linkArchOrphans(kept, edges);
     return { ...clean, blocks: kept, flows: edges };
-  }
-
-  function linkArchOrphans(blocks, edges) {
-    const hub = (id, re) => (blocks.find((b) => b.id.toLowerCase() === id) || blocks.find((b) => re.test(b.name)))?.id;
-    const ctrl = hub('ctrl', /控制核心|调节核心|控制环路|控制器|调制|DCS|COT/i), pwr = hub('pwr', /功率|MOSFET|开关管|输出级/i);
-    const fb = hub('fb', /反馈|采样|误差|调理/), prot = hub('prot', /保护|仲裁|协调|打嗝/);
-    const interfaces = [
-      [/PG|电源正常|窗口监测|开漏输出/i, fb, true, '输出采样', 'sense'],
-      [/电流检测|电流采样|限流|过流|OCP|ZCD/i, pwr, true, '电流采样', 'sense'],
-      [/欠压|UVLO|电源监测|电源及温度|过温|OTP/i, prot, false, '故障', 'protect'],
-      [/使能|启停|启动|时序|状态机/, ctrl, false, '使能', 'control'],
-      [/模式|PWM|PFM|时钟|振荡/i, ctrl, false, '模式', 'control'],
-      [/偏置|基准|带隙|BGR/i, fb, false, '基准', 'analog'],
-      [/反馈|误差|补偿|采样/, ctrl, false, '反馈', 'sense'],
-      [/保护|仲裁|协调|打嗝/, ctrl, false, '保护', 'protect'],
-      [/功率|驱动|MOSFET|开关管|输出级/i, ctrl, true, '驱动', 'control'],
-      [/.*/, ctrl, false, '关联', 'control'],
-    ];
-    const linked = new Set(edges.flatMap((e) => [e.from, e.to])), ids = blocks.map((b) => b.id);
-    for (const { id, name } of blocks) {
-      if (linked.has(id)) continue;
-      const [, preferred, receives, label, kind] = interfaces.find(([re]) => re.test(name));
-      const other = [preferred, ctrl, pwr, fb, prot, ...ids.filter((k) => linked.has(k)), ...ids].find((k) => k && k !== id);
-      edges.push({ from: receives ? other : id, to: receives ? id : other, label: label + '（待核）', kind });
-      linked.add(id).add(other);
-    }
   }
 
   // Rank by electrical function, not model output order. Reserve the right edge for the SW and PG interfaces.
@@ -4902,6 +4922,7 @@
   // Older state snapshots only include architecture metadata. Keep one in-flight
   // request per latest revision, and never let a late reply replace a newer map.
   let cockpitArchCache, cockpitSignalFlowOpen = false;
+  const archPhaseLabels = { P1: 'P1 底座基准与功率级', P2: 'P2 核心控制与调制环路', P3: 'P3 保护监测与时序逻辑' };
   function cockpitArchitecture(requireDetail = false) {
     const a = state.architectures?.[0];
     if (!a) return null;
@@ -4936,6 +4957,21 @@
       loadingDiagram: entry.loading, failed: Boolean(entry.failed) };
     return { ...a, ...entry };
   }
+  async function fullCockpitArchitecture(a) {
+    const current = guardUI(true);
+    await cockpitArchitecture(true)?.ready;
+    if (!current() || page !== 'home') return;
+    if (state.architectures?.[0]?.rev !== a.rev) {
+      tell('架构已变化，请重新选择模块。');
+      return;
+    }
+    const full = cockpitArchitecture();
+    if (full.failed || full.projected || !full.detail) {
+      tell('无法读取完整架构，请重新读取后再派工。');
+      return;
+    }
+    return full;
+  }
   function archSectionName(title) {
     return title.replace(/^\s*(?:\d+(?:[.、．]\d+)*[.、．\s]+|[一二三四五六七八九十]+[、.．\s]+|第[一二三四五六七八九十\d]+(?:章|节|部分)[、.．：:\s]*|[（(][一二三四五六七八九十\d]+[）)]\s*)/, '').trim();
   }
@@ -4947,6 +4983,11 @@
       return name + ' · 子模块设计';
     }
     if ((m = text.match(/局部刷新项目架构\s*V(\d+)/))) return '项目架构 V' + m[1] + ' · 局部刷新';
+    if ((m = text.match(/依据项目架构\s*V(\d+)(?:《[^》]*》)?执行\s*Bottom-Up\s*模块实算反哺校准/)))
+      return '项目架构 V' + m[1] + ' · 模块实算反哺校准';
+    if ((m = text.match(/按已拍板胜出架构路线「([^」]+)」展开全芯片系统架构/)))
+      return '全芯片架构拆解 · ' + short(m[1], 32, Infinity, '');
+    if (/候选系统架构路线[\s\S]*?定量比选/.test(text)) return '多架构路线定量比选';
     if ((m = text.match(/根据图纸「([^」]+)」[\s\S]*?修订项目架构/))) return '按图纸「' + m[1] + '」修订项目架构';
     if ((m = text.match(/根据材料\s+(\S+)\s+V(\d+)[\s\S]*?继续优化/))) return m[1] + ' V' + m[2] + ' · 持续优化';
     const first = text.replace(/【[^】]*】|一、任务意图[：:]?/g, '').split('\n').map((s) => s.trim()).find(Boolean);
@@ -4988,12 +5029,81 @@
     const inExcerpt = matcher(tokens.filter((s) => s === name || s === stem || /^[A-Z]{3,}$/.test(s)));
     return { mentions, inExcerpt };
   }
-  function matchModuleProgress(block) {
-    const { mentions, inExcerpt } = moduleMatcher(block.name);
-    const drawing = (d) => mentions(d.subject) || mentions(d.title);
+  function moduleTextOwner(blocks) {
+    const normalize = (s) => String(s || '').normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
+    const stem = (s) => s.replace(/\([^)]*\)/g, '').replace(/(?:模块|单元|电路|设计)+$/, '').trim();
+    const labels = blocks.map((block) => {
+      const name = normalize(block.name);
+      return { block, name, key: stem(name), ...moduleMatcher(block.name) };
+    });
+    // Compare every field against the whole graph. Repeated weak hints cannot beat
+    // a full module name, and tied siblings never share a delivery.
+    return (values, explicit = false, excerpt = '') => {
+      const fields = values.filter(Boolean).map((value) => {
+        const text = normalize(value).replace(/^\d+(?:[.、]\d+)*[.、\s]+/, '');
+        return { text, topic: stem(text), excerpt: false };
+      });
+      if (excerpt) fields.push({ text: normalize(excerpt), excerpt: true });
+      let match, best = 0;
+      for (const { block, name, key, mentions, inExcerpt } of labels) {
+        let score = 0;
+        for (const field of fields) {
+          const { text, topic } = field;
+          const rank = name === text ? 5 : key && key === topic ? 4 :
+            modulePhraseMatches(text, name) ? 3 :
+            (key.length >= 2 && modulePhraseMatches(text, key)) ||
+            (explicit && topic.length >= 2 && modulePhraseMatches(name, topic)) ? 2 :
+            !explicit && (field.excerpt ? inExcerpt : mentions)(text) ? 1 : 0;
+          score = Math.max(score, rank);
+        }
+        if (score > best) { match = block; best = score; }
+        else if (score === best) match = undefined;
+      }
+      return match;
+    };
+  }
+  function moduleRunOwner(r, blocks, resolve = moduleTextOwner(blocks)) {
+    const id = r.coreBlockId || r.steps?.find((s) => s.coreBlockId)?.coreBlockId;
+    if (id) return blocks.find((b) => b.id === id);
+    const task = (r.task || '').split(/\n\s*(?:职责与信号边界|【关联项目目标)/, 1)[0];
+    const target = task.match(/开展\s*「([^」\n]+)」\s*子模块设计/)?.[1];
+    if (!target && (r.deliveryTarget === 'architecture' || r.taskTier === 'system')) return;
+    return resolve([target || task || r.milestoneTitle], !!target);
+  }
+  function moduleOwners(architecture, fallback) {
+    const graph = architecture?.topology?.blocks || architecture?.blocks;
+    const blocks = (Array.isArray(graph) ? graph : [fallback]).filter((b) => typeof b?.name === 'string' && b.name.trim());
+    const resolve = moduleTextOwner(blocks), cache = new Map(), byJob = new Map();
+    for (const r of state.runs || []) {
+      if (r.id) byJob.set(r.id, r);
+      for (const step of r.steps || []) if (step.id) byJob.set(step.id, r);
+    }
+    const sameRevision = (r) => !architecture?.rev || !r.coreArchRev || Number(architecture.rev) === Number(r.coreArchRev);
+    const run = (r) => {
+      if (!cache.has(r)) cache.set(r, sameRevision(r) && !(r.taskTier === 'subblock_opt' && isArchRouteEval(r))
+        ? moduleRunOwner(r, blocks, resolve) : undefined);
+      return cache.get(r);
+    };
+    const material = (item) => {
+      if (!cache.has(item)) {
+        const source = byJob.get(item.sourceJob);
+        if (source && !sameRevision(source)) return;
+        const fields = [item.subject, item.title, ...(Array.isArray(item.tags) ? item.tags : [item.tags])];
+        cache.set(item, (source && run(source)) || resolve(fields, false, item.excerpt));
+      }
+      return cache.get(item);
+    };
+    return { run, material };
+  }
+  function matchModuleProgress(block, { reconcileCards, restrictedJobs, architecture = state.architectures?.[0],
+                                     owners = moduleOwners(architecture, block) } = {}) {
+    const belongs = (owner) => owner === block || (block.id && owner?.id === block.id);
+    const drawing = (d) => !(reconcileCards && (d.localOnly || restrictedJobs?.has(d.sourceJob))) &&
+      belongs(owners.material(d));
     const material = reviewData.items?.find((d) =>
       (d.state === 'proposed' || (d.state === 'approved' && d.isCurrent)) && drawing(d)) ||
       reviewData.sandboxes?.find(drawing);
+    let sandbox;
     if (material) {
       const tier = material.sourceCurrent === false || material.stale ? 'recheck' :
         material.state === 'approved' && material.isCurrent ? 'accepted' : 'verified';
@@ -5004,26 +5114,32 @@
         isSandbox && !passedChecks ? '本机推演' : '验证中';
       const evidence = `${isSandbox ? '沙盒' : '图纸'} ${material.code || material.id} · r${material.rev}` +
         (isSandbox ? `（通过 ${passedChecks}/${checks.length}）` : '');
-      return { block, tier, isSandbox, checks, passedChecks, materialId: material.id, pillSub, evidence };
+      const progress = { block, tier, isSandbox, checks, passedChecks, materialId: material.id, pillSub, evidence };
+      // Keep the local map clickable, but don't let an unverified sandbox hide a delivered calculation.
+      if (!reconcileCards || !isSandbox || passedChecks || tier === 'recheck') return progress;
+      sandbox = progress;
     }
     const matchedRun = state.runs.find((r) => {
-      if (['failed', 'stopped'].includes(r.state)) return false;
-      // The generated signal boundary lists adjacent modules as context.
-      const task = r.task?.split(/\n\s*(?:职责与信号边界|【关联项目目标)/, 1)[0];
-      return (r.deliveryTarget !== 'architecture' || /开展「[^」]+」子模块设计/.test(task)) &&
-        (mentions(task) || mentions(r.milestoneTitle));
+      if (['failed', 'stopped'].includes(r.state) || (reconcileCards && r.localOnly)) return false;
+      return belongs(owners.run(r));
     });
     if (matchedRun) {
-      const delivered = matchedRun.steps?.find((s) => s.phase === 'work' && (s.resultVersion > 0 || s.resultHash ||
-        s.history?.some((entry) => entry.kind === 'result' && entry.text?.trim())));
+      const delivered = matchedRun.steps?.findLast((s) => s.phase === 'work' &&
+        !['research', 'feasibility'].includes(s.worker) && (s.resultVersion > 0 || s.resultHash ||
+          s.history?.some((entry) => entry.kind === 'result' && entry.text?.trim())));
       const tier = matchedRun.stale || ['stale', 'blocked'].includes(matchedRun.state) ? 'recheck' :
         delivered && ['done', 'approved', 'review'].includes(matchedRun.state) ? 'designed' : 'designing';
-      const evidence = ['作业 ' + matchedRun.id, delivered?.id].filter(Boolean).join(' · ');
+      if (sandbox && tier !== 'designed') return sandbox;
+      // conclusionBrief is the last delivery, which may be the independent review or knowledge summary.
+      const runSummary = reconcileCards && matchedRun.conclusionBrief && matchedRun.steps?.at(-1) !== delivered;
+      const evidence = ['作业 ' + matchedRun.id, !runSummary && delivered?.id].filter(Boolean).join(' · ');
       const isAnalysis = matchedRun.deliveryTarget === 'analysis';
       return { block, matchedRun, tier, evidence, isAnalysis, pillSub: tier === 'designed' && isAnalysis ? '已分析' : undefined };
     }
-    const experience = state.cards.find((c) => c.state !== 'retired' && !isRefInventoryCard(c) && isProjectExperience(c) &&
-      (mentions(c.title) || mentions(c.tags) || inExcerpt(c.excerpt)));
+    if (sandbox) return sandbox;
+    const experience = (reconcileCards || state.cards).find((c) =>
+      c.state !== 'retired' && !isRefInventoryCard(c) && isProjectExperience(c) &&
+      belongs(owners.material(c)));
     if (!experience) return { block, tier: 'pending' };
     return { block, cardId: experience.id, tier: experience.stale || experience.state === 'draft' ? 'recheck' : 'designed',
       evidence: `经验卡 ${experience.code || experience.id} · R${experience.rev}` };
@@ -5035,6 +5151,7 @@
       <div class="buttonbar">
         ${btn('openSignalFlowModal', '⚡ 快速生成模块信号流图', '', 'primary mini')}
         ${btn('openExternalLibrary', '📁 导入外部知识库 / Skill 库', '', 'secondary mini')}
+        ${btn('newArchEvalFlow', '🧭 多架构路线比选', '', 'secondary mini')}
         ${btn('newArchFlow', '🏛 发起全芯片系统架构规划', '', 'secondary mini')}
       </div>`;
     const acceptedCount = modules.filter((m) => m.tier === 'accepted').length;
@@ -5050,13 +5167,14 @@
       ? '<p class="cockpit-guidance" role="status">正在读取信号流图与引脚…</p>'
       : `<div class="cockpit-signal-flow">${diagram?.html ?? renderArchSvg(a.topology, true, { rev: a.rev })}</div>`;
     const heading = `<div class="panel-head"><h2 id="coverageTitle">芯片模块覆盖地图</h2><div class="cardline">
-      ${count}${toggle}${btn('nav', '查看架构框图 V' + a.rev + ' →', 'arch', 'plain mini')}</div></div>${preview}`;
+      ${count}${covered > 0 && !a.failed && !a.localOnly ? btn('reconcileArchFromModules', '🔄 模块实算反哺架构', String(a.rev), 'secondary mini') : ''}
+      ${toggle}${btn('nav', '查看架构框图 V' + a.rev + ' →', 'arch', 'plain mini')}</div></div>${preview}`;
     if (a.loading) return heading + '<p class="cockpit-guidance" role="status">正在读取片内模块…</p>';
     if (a.failed) return heading + note('暂时无法读取完整架构。') + btn('retryCockpitArch', '重新读取', '', 'mini');
     if (!modules.length) return heading + '<p class="cockpit-guidance">本版架构尚无片内模块，请在项目架构中核对模块划分与信号边界。</p>';
     const dot = (tier) => `<i class="tier-dot" data-tier="${tier}" aria-hidden="true"></i>`;
     // Preserve the established designed / verified DOM keys for delivery and entry into verification.
-    const labels = { pending: '待设计', designing: '设计中', designed: '已交付', verified: '验证中', accepted: '已接收', recheck: '需复查' };
+    const labels = moduleProgressLabels;
     const filterTitles = { accepted: '已接收', verified: '验证中', designed: '有材料', recheck: '需复查' };
     const filter = (tierKey, count) => btn('filterCockpitTier', filterTitles[tierKey] + ' ' + count, tierKey,
       'mini ghost' + (cockpitTierFilter === tierKey ? ' sel' : ''), `aria-pressed="${cockpitTierFilter === tierKey}"`);
@@ -5073,15 +5191,18 @@
       }).join('') || '<small class="muted">暂无符合条件的模块。</small>'}</div>` : '';
     const pills = modules.map((m) => {
       const { block: b, tier, evidence } = m;
-      const title = [b.name, m.pillSub || labels[tier], evidence, b.summary, b.signals?.join(' · ')].filter(Boolean).join(' · ');
+      const title = [b.name, b.phase, m.pillSub || labels[tier], evidence, b.summary, b.targets, b.interface,
+        b.signals?.join(' · ')].filter(Boolean).join(' · ');
+      const phase = b.phase ? `<em class="module-phase" data-phase="${h(b.phase)}">${h(b.phase)}</em>` : '';
       const dimmed = cockpitTierFilter && cockpitTierFilter !== tier ? ' data-dimmed="true"' : '';
       return `<button type="button" class="module-pill" data-tier="${tier}" data-group="${h(b.group)}"${dimmed}
-        data-do="cockpitModule" data-key="${h(b.id)}" title="${h(title)}">${dot(tier)}<b>${h(b.name)}</b><small>${h(m.pillSub || labels[tier])}</small></button>`;
+        data-do="cockpitModule" data-key="${h(b.id)}" title="${h(title)}">${dot(tier)}${phase}<b>${h(b.name)}</b><small>${h(m.pillSub || labels[tier])}</small></button>`;
     });
     return heading + filters + details + `<div class="cockpit-legend">
       ${Object.entries(labels).map(([tier, label]) => `<span>${dot(tier)}${label}</span>`).join('')}</div>
       <div class="module-coverage-grid">${pills.join('')}</div>`;
   }
+  const moduleProgressLabels = { pending: '待设计', designing: '设计中', designed: '已交付', verified: '验证中', accepted: '已接收', recheck: '需复查' };
   function runMilestones() {
     const active = new Set(activeRuns());
     const recent = state.runs.filter((r) => !active.has(r) || r.done > 0).slice(0, 5);
@@ -5112,19 +5233,22 @@
     const add = (title, detail, action) => {
       if (action) cards.push(`<article class="relay-card"><h4>${h(title)}</h4><p>${h(detail)}</p>${action}</article>`);
     };
-    if (!a) add('🏛 建立全芯片顶层系统架构',
-      `当前项目已有目标 R${state.project.rev} 与规格标尺，建议先规划片内模块划分、信号流框图与子系统指标分解。`,
-      btn('newArchFlow', '发起架构规划 →', '', 'primary mini'));
+    if (!a && !projectReadOnly()) add('🏛 建立全芯片顶层系统架构',
+      `依据目标 R${state.project.rev} 与规格标尺比选路线。已有主路线时，可直接分解四本总账与模块任务书。`,
+      '<div class="buttonbar">' + btn('newArchEvalFlow', '🧭 多架构路线比选', '', 'secondary mini') +
+        btn('newArchFlow', '发起架构规划 →', '', 'primary mini') + '</div>');
     if (lastRun?.nextStep && !activeRuns().includes(lastRun) && !lastRun.stale && !['failed', 'stopped'].includes(lastRun.state))
       add('🎯 接续上一轮建议下一步', lastRun.nextStep, btn('relayNextStep', '接力推进 →', lastRun.id, 'primary mini'));
     else if (a?.openRisks?.length) add('⚠️ 攻克架构待验证风险', a.openRisks[0],
       btn('relayArchRisk', '专项核算 →', a.rev, 'primary mini'));
 
+    const phase = (m) => ({ P1: 0, P2: 1, P3: 2 }[m.block.phase] ?? 3);
     const priority = ({ block }) => ({ control: 0, power: 1, protect: 2, analog: 3 })[block.group] ?? 4;
-    const pending = modules.filter((m) => m.tier === 'pending').sort((l, r) => priority(l) - priority(r));
+    const pending = modules.filter((m) => m.tier === 'pending').sort((l, r) => phase(l) - phase(r) || priority(l) - priority(r));
     for (const { block: b } of pending.slice(0, 2)) {
-      add('🧩 攻克空白模块 · ' + b.name, b.summary || (b.signals.length ? '关联信号：' + b.signals.join(' · ') :
-        '依据顶层架构边界开展电路与参数预算设计'), btn('relayDesignModule', '开始设计 →', b.id, 'primary mini'));
+      const title = b.phase ? '🧩 按序攻克模块（' + b.phase + '）· ' + b.name : '🧩 攻克空白模块 · ' + b.name;
+      const detail = b.summary || (b.signals.length ? '关联信号：' + b.signals.join(' · ') : '依据顶层架构边界开展电路与参数预算设计');
+      add(title, detail + (b.targets ? '\n定量配额：' + b.targets : ''), btn('relayDesignModule', '开始设计 →', b.id, 'primary mini'));
     }
     if (!a) {
       const count = state.cards.filter((c) => c.state === 'draft' && !c.stale && isSpecBaselineCard(c)).length;
@@ -5149,7 +5273,8 @@
   }
   function renderCockpit(previous = captureArchDiagram($('moduleCoverageMap'))) {
     const a = cockpitArchitecture();
-    const modules = (a?.topology?.blocks || []).map(matchModuleProgress);
+    const owners = moduleOwners(a);
+    const modules = (a?.topology?.blocks || []).map((block) => matchModuleProgress(block, { architecture: a, owners }));
     const covered = modules.filter((m) => ['designed', 'verified', 'accepted'].includes(m.tier)).length;
     const map = $('moduleCoverageMap');
     const diagram = cockpitSignalFlowOpen && !a?.loadingDiagram && (modules.length || a?.topology?.pins?.length)
@@ -5163,7 +5288,7 @@
     const a = cockpitArchitecture(), block = a?.topology?.blocks.find((b) => b.id === id);
     if (!block) return tell('架构已变化，请重新选择模块。');
     if (!inspect) {
-      const { tier, matchedRun, materialId, cardId } = matchModuleProgress(block);
+      const { tier, matchedRun, materialId, cardId } = matchModuleProgress(block, { architecture: a });
       if (tier === 'pending' && !projectReadOnly()) return startArchTask('designArchModule', a, block);
       if (matchedRun) return openRun(matchedRun.id);
       if (materialId && typeof openReview === 'function') return openReview(materialId);
@@ -5209,6 +5334,10 @@
     const include = reusableBasis(ids);
     const basis = { include };
     if (pmic) {
+      if (r.coreArchRev) {
+        basis.sourceArchRev = r.coreArchRev;
+        if (r.coreBlockId) basis.sourceBlockId = r.coreBlockId;
+      }
       for (const id of personalIncludeRevs.keys()) if (!include.includes(id)) personalIncludeRevs.delete(id);
       basis.personalIncludeRevs = personalIncludeRevs;
     }
@@ -5226,7 +5355,7 @@
       /架构|系统级|系统规划|顶层|框图|模块划分|system/i.test(r.nextStep) ? 'system' : 'module';
     return startFlow({ ...defaultTask('design'), ...pmicContextualSubtasks(tier, r.nextStep),
       maturityStage: r.decisionDesk?.recommendedNextStage || maturityOf(r) || 'm1',
-      deliveryTarget: tier === 'system' ? 'architecture' : 'cards',
+      deliveryTarget: inferDeliveryTarget({ flow: 'design', taskTier: tier }),
       basis: r.steps[0]?.coreBasis || '', ...reusableRunBasis(r),
       task: `接续上一轮「${milestoneTitle(r)}」的下一步建议：\n${r.nextStep}` });
   }
@@ -5450,7 +5579,9 @@
         ${h(c.title)}<small>适用范围 · ${h(c.scope || '待核实')}</small></summary>
         <p class="wrap">${h(c.body)}</p></details>`).join('')}</section>`;
   }
-  function renderArchMarkdown(markdown, interactive = true, { step = false } = {}) {
+  function renderArchMarkdown(markdown, interactive = true, { step = false, topology = null } = {}) {
+    const matchModule = interactive && pmic && topology?.blocks?.length ? archSectionMatcher(topology) : null;
+    const systemChapterRe = /^(?:系统(?:定位|(?:总体)?架构|总览|行为级|误差预算)|主路线|架构路线|(?:全局)?四本.*总账|接口(?:与信号)?总表|(?:全芯片|片内)模块(?:划分|职责|总览)|关键(?:工作模式|参数预算与工作模态)|工艺与核心器件|参考设计模块复用|风险(?:边界|与待验证)|待(?:仿真)?验证(?:项|风险)|挂账(?:假设|清单)|典型应用)/;
     const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
     const html = [], headings = [], sections = [], source = [];
     const fence = /^\s*(`{3,}|~{3,})(.*)$/;
@@ -5493,8 +5624,12 @@
         let action = '';
         if (level <= 2 && sections.length) sections.at(-1).end ??= source.length;
         if (level === 2) {
+          const name = pmic && interactive && archSectionName(label.replace(/[*`]/g, ''));
+          const systemChapter = name && systemChapterRe.test(name);
+          const target = systemChapter && matchModule?.(name);
+          const canDesignSection = pmic && (!systemChapter || (target?.match && target.score >= 3));
           if (interactive) action = btn('distillArchSection', '提炼本章为知识卡', sections.length, 'plain mini') +
-            (pmic ? btn('designArchSection', designModuleLabel, sections.length, 'mini secondary') : '');
+            (canDesignSection ? btn('designArchSection', designModuleLabel, sections.length, 'mini secondary') : '');
           sections.push({ start: source.length });
         }
         html.push(`<h${level} class="arch-section" id="${id}"><span>${archInline(label)}</span>${action}</h${level}>`);
@@ -5668,8 +5803,10 @@
       </section>`}
       <section class="panel arch-start">
         <h2>全芯片系统规划</h2>
-        <p>系统级全芯片架构总览与典型应用原理图归入「项目架构」。后续模块级电路与版图经验可提炼为小型知识卡片，寄入「知识库」待核。</p>
-        ${projectReadOnly() ? note(readOnlyHint) : btn('newArchFlow', '＋ 发起全芯片系统架构规划', '', 'primary')}
+        <p>先比选架构路线，或按已定路线分解四本系统总账，生成 Verilog-A 模型与个体模块设计任务书。按批次完成模块后，可用实算结果校准顶层架构。</p>
+        ${projectReadOnly() ? note(readOnlyHint) : `<div class="buttonbar">
+          ${btn('newArchEvalFlow', '🧭 多架构路线比选', '', 'secondary')}
+          ${btn('newArchFlow', '＋ 发起全芯片系统架构规划', '', 'primary')}</div>`}
       </section></div>
       ${paused.map((r) => `<section class="hint attn stack">
         <h2>汇总已暂停 · ${h(short(r.task))}</h2>
@@ -5727,22 +5864,101 @@
       return { match, score: best };
     };
   }
+  function completedArchModules(a, reconcileCards = reconciliationCards(), owners = moduleOwners(a)) {
+    if (a?.localOnly) return [];
+    const options = { reconcileCards, restrictedJobs: restrictedJobIds(), architecture: a, owners };
+    return cleanArchTopology(a?.topology).blocks.map((block) => matchModuleProgress(block, options))
+      .filter((m) => ['designed', 'verified', 'accepted'].includes(m.tier));
+  }
+  function restrictedJobIds() {
+    return new Set((state.runs || []).filter((r) => r.localOnly)
+      .flatMap((r) => [r.id, ...(r.steps || []).map((s) => s.id)]).filter(Boolean));
+  }
+  function reconciliationCards() {
+    const restricted = restrictedJobIds();
+    return state.cards.filter((c) => c.projectId === project() && !restricted.has(c.sourceJob) && isProjectExperience(c) &&
+      c.state === 'active' && !c.stale && !c.staleReasons?.length && !isRefInventoryCard(c) && !isLocalOnlyCard(c));
+  }
+  function reconciliationExcerpt(text, limit) {
+    if (limit < 1 || !text) return '';
+    if (text.length <= limit) return text;
+    // Preserve the original quantity, unit and qualifiers together. Keep |Vos| and 1,000 intact.
+    const clauses = text.split(/[；;，、｜。]+|(?<!\d),|,(?!\d)|\s+\|\s+/u).map((s) => s.trim()).filter(Boolean);
+    const readings = clauses.filter((s) => /\d/.test(s));
+    if (!readings.length) return short(text, limit - 1, limit - 1);
+    let kept = '';
+    for (let clause of readings) {
+      const room = limit - kept.length - (kept ? 1 : 0);
+      // Only trim synthetic repeated filler tokens; never strip real Chinese qualifiers or units off a reading.
+      if (clause.length > room) {
+        clause = clause.replace(/^(?:([\p{Script=Han}]{1,4})\1{3,}\s*)+|(?:\s*([\p{Script=Han}]{1,4})\2{3,})+$/gu, '');
+      }
+      if (clause && clause.length <= room) kept += (kept ? '；' : '') + clause;
+    }
+    return kept.length === limit ? kept : kept + '…';
+  }
+  async function reconcileArchFromModules(a) {
+    if (!a) return tell('请先建立项目架构后再执行模块反哺校准。');
+    if (a.projected) {
+      a = await fullCockpitArchitecture(a);
+      if (!a) return;
+    }
+    if (a.localOnly || a.detail?.localOnly) return tell('本版架构包含限本机的依据，请改用允许外发的版次。');
+    const cards = reconciliationCards(), owners = moduleOwners(a), doneModules = completedArchModules(a, cards, owners);
+    if (!doneModules.length) return tell('当前尚无已交付或已验证的片内模块，请先完成个体模块设计后再反哺校准顶层架构。');
+    const source = '项目架构 V' + a.rev;
+    const done = new Set(doneModules.map((m) => m.block.id));
+    const singleLine = (value) => (value || '').replace(/\s+/g, ' ').trim();
+    const pending = cleanArchTopology(a.topology).blocks.filter((b) => !done.has(b.id))
+      .map((b) => short(singleLine(b.name), 48, 48));
+    const runs = doneModules.map((m) => m.matchedRun).filter(Boolean);
+    const references = new Set(runs.flatMap((r) => runBasisIds(r, null)));
+    const include = reusableBasis(cards.filter((c) => {
+      const owner = owners.material(c);
+      return owner ? done.has(owner.id) : references.has(c.id);
+    }).map((c) => c.id));
+    const intro = [
+      `依据${source}${a.title ? '《' + short(singleLine(a.title), 80, 80) + '》' : ''}执行 Bottom-Up 模块实算反哺校准。按同一工况对账，未验证的推算与沙盒记录须单列，缺失读数保留待核。`,
+      '待完成或需复查模块（保留原配额）：' + (pending.join('、') || '无'),
+      '已有交付与验证材料：',
+    ].join('\n');
+    // Reserve every module's line (including its newline) before spending any space on port descriptions.
+    const lineLimit = Math.floor((3999 - intro.length) / doneModules.length) - 1;
+    const evidence = doneModules.map((m) => {
+      const nameLimit = Math.floor(lineLimit / 6);
+      const label = short(singleLine(m.block.name), nameLimit, nameLimit);
+      const head = `• ${label} [${m.evidence}]`;
+      const target = m.block.targets || '', actual = singleLine(m.matchedRun?.conclusionBrief);
+      const room = lineLimit - head.length - (target ? '｜原配额：'.length : 0) - (actual ? '｜实算摘要：'.length : 0);
+      const first = reconciliationExcerpt(target, Math.max(Math.floor(room / 2), room - actual.length));
+      const summary = reconciliationExcerpt(actual, room - first.length);
+      const targets = reconciliationExcerpt(target, room - summary.length);
+      const line = head + (targets ? '｜原配额：' + targets : '') + (summary ? '｜实算摘要：' + summary : '');
+      const remaining = lineLimit - line.length - '｜原接口：'.length;
+      return m.block.interface && remaining > 7 ? line + '｜原接口：' + reconciliationExcerpt(m.block.interface, remaining) : line;
+    });
+    const subtasks = [
+      ['architect', '顶层闭环与 Verilog-A 行为参数回代校准', '按已完成模块实算指标回代校准顶层闭环极零点、传播延迟与 Verilog-A 行为级模型参数，保留未变动模块架构。'],
+      ['rd_budget', '四本系统总账实算差值对账与重调平', '逐项对比原架构配额与已完成模块实算 Iq、失调误差、带宽延迟及损耗差值，重调平全芯片四本总账。'],
+      ['rd_interface', '跨模块真实阻抗、扇出电容与时序握手核销', '按模块实算输入输出阻抗、扇出电容与阈值迟滞更新 aw-topology 各模块 targets/interface 契约与挂账清单。'],
+    ].map(([worker, title, goal]) => ({ worker, title, goal }));
+    return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', taskTier: 'system', sourceArchRev: Number(a.rev),
+      researcher: 'feasibility', subtasks, include, task: [intro, ...evidence].join('\n'),
+      accept: `以${source}为基线交付新版架构，逐项列出原配额、实算值、证据来源、差值和裕量。重调平四本系统总账，更新 Verilog-A 模型与 aw-topology 模块任务书，列明剩余挂账和复验条件。` });
+  }
   async function startArchTask(action, a, block, section) {
-    if (action === 'designArchModule' && a.projected && (block?.signals?.length || 0) >= 8) {
-      // The state projection truncates signals to eight. Join any in-flight diagram read.
-      const current = guardUI(true);
-      await cockpitArchitecture(true).ready;
-      if (!current() || page !== 'home') return;
-      if (state.architectures?.[0]?.rev !== a.rev) return tell('架构已变化，请重新选择模块。');
-      a = cockpitArchitecture();
-      if (a.failed || a.projected || !a.detail) return tell('无法读取完整架构，请重新读取后再派工。');
+    if (action === 'designArchModule' && a.projected) {
+      // State projections can omit charter fields and truncate signals. Join any in-flight diagram read.
+      a = await fullCockpitArchitecture(a);
+      if (!a) return;
       block = a.topology.blocks.find((item) => item.id === block?.id);
     }
     const source = '项目架构 V' + a.rev;
+    const origin = pmic && a.rev ? { sourceArchRev: Number(a.rev) } : {};
     if (action === 'refreshArchFromSpecs') {
       const include = (a.updatedSpecs || []).filter((s) => s.id && !s.stale && (!s.state || s.state === 'active'))
         .map((s) => s.id);
-      return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', include,
+      return startFlow({ ...defaultTask('design'), ...origin, deliveryTarget: 'architecture', include,
         workers: ['architect', 'rd_budget', 'rd_interface'],
         task: short(`局部刷新${source}《${a.title}》。按新版依据逐条核对受影响的章节、模块职责、信号接口与预算，保留其余设计。\n变更：${archChanges(a).join('、')}`, 3999, 3999),
         accept: '列明变更依据和受影响的章节，保留未受影响的设计，单列缺失依据与待验证项。' });
@@ -5751,12 +5967,17 @@
     if (bySection ? !section : !block) return tell('请重新选择要设计的模块或章节。');
     const name = bySection ? archSectionName(section.split('\n')[0].replace(/^\s*##\s+|\s+#+\s*$/g, '')) : block.name;
     const module = bySection ? archSectionMatcher(a.topology)(name).match : block;
-    const boundary = [module?.summary, module?.signals?.join(' · '),
+    if (origin.sourceArchRev && module?.id) origin.sourceBlockId = module.id;
+    const boundary = [
+      module?.phase && `攻关批次：${archPhaseLabels[module.phase] || module.phase}`,
+      module?.targets && `顶层分配配额与指标：${module.targets}`,
+      module?.interface && `接口电平阻抗与扇出边界：${module.interface}`,
+      module?.summary, module?.signals?.join(' · '),
       ...(module ? archConnections(a.topology, module) : []), bySection && section].filter(Boolean).join('\n');
-    return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', workers: ['design', 'rd_budget'],
-      ...(pmic ? pmicContextualSubtasks('module', { moduleName: name }) : {}),
+    return startFlow({ ...defaultTask('design'), ...origin, deliveryTarget: 'cards', workers: ['design', 'rd_budget'],
+      ...(pmic ? { ...pmicContextualSubtasks('module', { moduleName: name }), activeTierPreset: 'module_3sub' } : {}),
       task: short(`依据${source}，开展「${name}」子模块设计。核算参数与接口预算，明确工况、约束和待验证项。\n职责与信号边界：\n${boundary}`, 3999, 3999),
-      accept: '给出可复核的电路方案、参数推导和输入输出约束，提炼可复用的模块设计经验。' });
+      accept: tierPresetAcceptance.module_3sub });
   }
   function pmicModuleName(contextText) {
     if (contextText?.moduleName) return contextText.moduleName.trim();
@@ -5766,28 +5987,53 @@
       text.match(/根据材料 (.+?) V\d+ · r\d+/))?.[1].trim() || '';
   }
   function pmicContextualSubtasks(tier, contextText = '', domain = 'circuit') {
+    const preset = (key) => tierPresets.find(([id]) => id === key)[4];
+    const archEval = domain === 'arch_eval';
+    if (archEval) tier = 'subblock_opt';
     const modName = pmicModuleName(contextText);
-    const label = modName ? `「${short(modName, 42, 42)}」` : '';
-    const layout = domain === 'layout' || /版图|布线|布局|走线|护环|过孔|layout|\b(?:DRC|LVS|PEX)\b/i.test(modName + ' ' + contextText);
+    const label = modName && !archEval && tier !== 'system' ? `「${short(modName, 42, 42)}」` : '';
+    const context = modName + ' ' + (typeof contextText === 'string' ? contextText : '');
+    const layout = domain === 'layout' || /版图|布线|布局|走线|护环|过孔|layout|\b(?:DRC|LVS|PEX)\b/i.test(context);
     let rows;
-    if (tier === 'system') rows = tierPresets[0][4];
-    else if (tier === 'module') rows = layout ? [
+    if (archEval) rows = preset('arch_route_eval');
+    else if (tier === 'system') rows = preset('system_4mod');
+    else if (tier !== 'module') rows = preset(layout ? 'opt_3layout' : 'opt_3circuit');
+    else if (layout) rows = [
       ['layout', '子支路1：器件布局与匹配', '按器件分组核对对称、匹配、朝向和占用面积。'],
       ['layout', '子支路2：关键网络与供电布线', '按信号边界核算走线寄生、压降、电流密度与过孔裕量。'],
       ['layout', '子支路3：隔离与物理验证', '检查护环和敏感节点耦合，列出 DRC、LVS 和寄生回验条件。'],
-    ] : [
-      ['design', '子支路1：输入接口与前级', '核对输入范围、阈值、源阻抗和最坏工况下的接口裕量。'],
-      ['design', '子支路2：核心功能与内部信号', '按模块职责推导主信号通路、关键器件参数和内部节点预算。'],
-      ['design', '子支路3：输出接口与偏置', '核算输出负载、驱动能力、偏置功耗及异常工况下的边界。'],
     ];
-    else rows = tierPresets[layout ? 3 : 2][4];
-    const subtasks = rows.map(([worker, title, goal]) => tier === 'system' || !label ? { worker, title, goal } :
+    else if (/带隙|基准|偏置|bandgap|bgr|vref|bias|ibias/i.test(context)) rows = [
+      ['design', '子支路1：核心基准核与温漂曲率支路', '推导基准电压与温度系数的抵消条件，量化曲率、失配和修调后的精度裕量。'],
+      ['design', '子支路2：启动与电源抑制隔离支路', '校核慢上电和低温启动，量化启动时间、退出漏电与各频段 PSRR。'],
+      ['design', '子支路3：多路偏置电流镜像分配支路', '分配各路偏置电流，核算镜像比、输出顺从范围、失配及 Iq 合计。'],
+    ];
+    else if (/功率|开关管|栅极驱动|驱动级|死区|自举|电荷泵|power|driver|fet|ldmos|charge\s*pump/i.test(context)) rows = [
+      ['design', '子支路1：主功率管导通与开关损耗支路', '依据耐压与导通电阻、栅电荷曲线核算器件尺寸、导通与开关损耗及热裕量。'],
+      ['design', '子支路2：高低侧电平移位与防直通死区支路', '核算跨电源域电平、传播偏差和死区上下限，检查直通及体二极管续流损耗。'],
+      ['design', '子支路3：栅极峰值拉灌驱动与寄生振铃抑制支路', '按栅电荷与寄生回路推导峰值拉灌电流和边沿时间，核对过冲与振铃裕量。'],
+    ];
+    else if (/保护|时序|软启动|状态机|uvlo|ocp|ovp|otp|por|pg\b|sequencing|hiccup/i.test(context)) rows = [
+      ['design', '子支路1：采样检测前端与迟滞比较支路', '核算采样比、失调和迟滞窗口，给出最坏触发与释放点。'],
+      ['design', '子支路2：抗毛刺消隐滤波与参考阈值支路', '按噪声与瞬态边界分配阈值误差，核算消隐时间、滤波延迟和漏检风险。'],
+      ['design', '子支路3：故障仲裁锁存/打嗝与上下电握手支路', '明确故障优先级、锁存释放和打嗝重试条件，核算上下电握手及恢复时序。'],
+    ];
+    else rows = preset('module_3sub');
+    const subtasks = rows.map(([worker, title, goal]) => !label ? { worker, title, goal } :
       { worker, title: title.replace('：', '：' + label), goal: label + goal });
     return { taskTier: tier, researcher: 'feasibility', subtasks };
   }
-  const archInspectorHint = '<small class="muted">点击模块查看信号与对应章节。元件参数及连接需对照原理图与仿真结果复核。</small>';
+  function isArchRouteEval(d) {
+    if (d.taskTier !== 'subblock_opt') return false;
+    const rows = d.subtasks || (d.steps || []).filter((s) => s.phase === 'work' && s.coreSubtask &&
+      !['research', 'feasibility'].includes(s.worker));
+    return rows.length > 0 && rows.every((s) => s.worker === 'architect');
+  }
+  const archInspectorHint = '<small class="muted">点击模块查看信号、任务书与对应章节。元件参数及连接需对照原理图与仿真结果复核。</small>';
   function archReport(a, versions, report, latestRev, local, diagram) {
     const title = archStatuses[a.status] || '待复核架构', risks = a.openRisks || [];
+    const doneCount = pmic ? completedArchModules(a).length : 0;
+    const totalCount = doneCount ? cleanArchTopology(a.topology).blocks.length : 0;
     const hasTopology = a.topology?.blocks?.length || a.topology?.pins?.length || a.topology?.application;
     const archViewingRev = Number(a.rev);
     const options = versions.map((v, i) =>
@@ -5805,7 +6051,7 @@
           ${tag(report.markdown.length.toLocaleString('zh-CN') + ' 字')}</div>
         ${a.runId ? btn('run', '源自运行 · 查看各岗推导', a.runId, 'plain mini') : ''}
       </div>
-      <p class="subtext">芯片内部功能模块与信号流框图 · 点击模块查看信号连接和设计边界</p>
+      <p class="subtext">芯片内部功能模块与信号流框图 · 点击模块查看个体模块设计任务书、信号连接和设计边界</p>
       <div class="row"><h2>${h(a.title)}</h2>
         <div class="buttonbar">
           ${btn('openSignalFlowModal', '⚡ 从图纸/模块更新信号流图', '', 'secondary')}
@@ -5814,6 +6060,8 @@
           ${pmic && /```veriloga?\b/i.test(report.markdown || '')
             ? btn('downloadArchVeriloga', '⬇ 下载 Verilog-A 模型 (.va)', String(a.rev), 'secondary') : ''}
           ${pmic && state.collab?.enabled && canEditGoal() ? btn('collabPublishArch', '🌐 同步信号流图给团队', String(a.rev), 'secondary') : ''}
+          ${doneCount ? btn('reconcileArchFromModules', `🔄 汇总已完成模块反哺校准（${doneCount}/${totalCount}）`, String(a.rev), 'secondary') : ''}
+          ${btn('newArchEvalFlow', '🧭 架构路线重评', '', 'ghost')}
           ${btn('newArchFlow', '＋ 新一轮系统架构规划', '', 'ghost')}
         </div>
       </div>
@@ -5848,7 +6096,7 @@
         local = (await get('architecture', { rev: latestRev })).architecture;
         if (!current()) return;
       }
-      const report = a && renderArchMarkdown(a.cleanMarkdown || a.markdown);
+      const report = a && renderArchMarkdown(a.cleanMarkdown || a.markdown, true, { topology: a.topology });
       const diagram = a?.topology && archDiagramView(a, captureArchDiagram(root), root.pendingBlock);
       root.innerHTML = a ? archReport(a, versions?.length ? versions : [a], report, latestRev, local, diagram) : emptyArch();
       diagram?.mount(root);
@@ -5911,13 +6159,23 @@
         best = target.score;
       }
     }
+    const progress = matchModuleProgress(block, { architecture: root.architecture });
+    const status = progress.pillSub || moduleProgressLabels[progress.tier];
+    const charter = [['定量配额与目标', block.targets], ['上下游接口与扇出边界', block.interface]].filter(([, value]) => value);
     $('archBlockInspector').innerHTML = `<div class="row">
-      <h3>${h(block.name)}</h3><div class="buttonbar">
+      <div class="hgroup"><h3>${h(block.name)}</h3>
+        ${block.phase ? tag(archPhaseLabels[block.phase] || block.phase, 'ok') : ''}
+        ${tag(status, progress.tier === 'accepted' ? 'ok' : progress.tier === 'recheck' ? 'warn' : 'info')}</div>
+      <div class="buttonbar">
         ${btn('clearArchBlock', '取消选中', '', 'plain mini')}
         ${match ? `<a href="#${h(match.id)}">查看对应章节</a>` : ''}
         ${btn('distillArchBlock', '提炼此模块为小型知识卡', block.id, 'mini secondary')}
         ${btn('designArchModule', designModuleLabel, block.id, 'mini primary')}</div></div>
-      <p>${h(block.summary)}</p><div class="hgroup">${(block.signals || []).map((s) => tag(s, 'info')).join('')}</div>
+      <h4>个体模块设计任务书</h4>
+      ${block.summary ? `<p>${h(block.summary)}</p>` : ''}
+      ${charter.length ? `<dl class="arch-charter-grid">${charter.map(([key, value]) =>
+        `<div><dt>${h(key)}</dt><dd>${h(value)}</dd></div>`).join('')}</dl>` : ''}
+      <div class="hgroup">${(block.signals || []).map((s) => tag(s, 'info')).join('')}</div>
       ${connections.length ? `<p class="muted tight">${connections.map(h).join('<br>')}</p>` : ''}`;
     for (const heading of headings) heading.classList.toggle('is-active', heading === match);
     if (scroll) $('archBlockInspector').scrollIntoView({ block: 'nearest' });
@@ -7628,6 +7886,11 @@
     };
   }
   function inferDeliveryTarget(d, idea) {
+    if (pmic && d.flow === 'design') {
+      if (d.activeTierPreset === 'arch_route_eval' || d.taskTier === 'subblock_opt') return 'analysis';
+      if (d.taskTier === 'system') return 'architecture';
+      if (d.taskTier === 'module') return 'cards';
+    }
     // A previous architecture title in the relay header is not a request for another architecture.
     const task = pmic ? (d.task || '').replace(/^接续上一轮「.*」的下一步建议：\n/, '') : d.task || '';
     return d.flow !== 'distill' && ((d.workers || []).includes('architect') ||
@@ -7640,17 +7903,13 @@
     if (preferred === 'architecture' || preferred === 'cards' || (pmic && preferred === 'analysis')) return preferred;
     const workers = flow.value === 'design' ?
       [...f.querySelectorAll('[name=workers]:checked')].map((box) => box.value) : [];
-    const byText = inferDeliveryTarget({ flow: flow.value, task: task.value, workers }, roughIdea.value);
-    if (pmic && flow.value === 'design') {
-      if (f.elements.taskTier?.value === 'system' || byText === 'architecture') return 'architecture';
-      if (f.elements.taskTier?.value === 'module') return 'cards';
-      if (f.elements.taskTier?.value === 'subblock_opt') return 'analysis';
-    }
-    return byText;
+    return inferDeliveryTarget({ flow: flow.value, task: task.value, workers,
+      taskTier: f.elements.taskTier?.value, activeTierPreset: f._activeTierPreset }, roughIdea.value);
   }
   function updateDeliveryTarget(f, suggested) {
     if (!pmic || planDraft.targetCustom || f.elements.flow.value === 'distill') return;
-    const preferred = suggested ?? (planDraft.aiSuggestedTarget === 'analysis' ? 'analysis' : undefined);
+    const tiered = f.elements.flow.value === 'design' && (f.elements.taskTier?.value || f._activeTierPreset === 'arch_route_eval');
+    const preferred = tiered ? undefined : suggested ?? (planDraft.aiSuggestedTarget === 'analysis' ? 'analysis' : undefined);
     f.elements.deliveryTarget.value = formDeliveryTarget(f, preferred);
   }
   function skillPolicies(form) {
@@ -7660,6 +7919,15 @@
       if (input.value === 'exclude') (selections.excludeSkills ||= []).push(input.dataset.skillPolicy);
     }
     return selections;
+  }
+  // Keep source pins separate from editable prose and any model-generated plan fields.
+  function taskSources({ sourceArchRev, sourceBlockId, sourceVerdict }) {
+    if (!pmic) return {};
+    return {
+      ...(sourceArchRev != null ? { sourceArchRev } : {}),
+      ...(sourceBlockId != null ? { sourceBlockId } : {}),
+      ...(sourceVerdict ? { sourceVerdict } : {}),
+    };
   }
   function getSpec({ draft = false } = {}) {
     const f = $('flowForm');
@@ -7698,6 +7966,7 @@
       ...(pmic && (draft || flow !== 'distill') ? skillPolicies(f) : {}),
       ...(pmic ? { deliveryTarget: keepHidden ? val('deliveryTarget') : formDeliveryTarget(f, val('deliveryTarget')) } : {}),
       ...(taskDraft?.demandId && withMaterials ? { demandId: taskDraft.demandId } : {}),
+      ...taskSources(taskDraft || {}),
       ...(pmic && taskDraft?.replacesRunId && planDraft.replacesRunId ? { replacesRunId: planDraft.replacesRunId } : {}),
       ...(keepHidden ? { draftSystemRoots: val('systemRoots') } : {}),
       ...(withMaterials && f.elements.authorizeSystem.checked
@@ -7842,13 +8111,13 @@
         <span><b>${title}</b><small>${description}</small></span></label>`;
     return `<fieldset id="deliveryTargetRow" ${d.flow === 'distill' ? 'hidden' : ''}><legend>本轮产出归宿</legend>
       <div class="checks">
-        ${choice('architecture', '系统级架构总览 → 汇入「项目架构」', '大文字量详述 + 典型应用原理图与芯片框图')}
+        ${choice('architecture', '系统级架构总览 → 汇入「项目架构」', '四本系统总账、Verilog-A 模型、模块定量任务书与信号流框图')}
         ${choice('cards', '模块级设计经验 → 提炼「小型知识卡」入库', '提炼 1～6 张 200～700 字原子知识卡进知识库待核')}
         ${choice('analysis', '专项分析与核算 → 仅交付结论（不自动建卡）', '省去知识岗摘卡等待，执行岗 + 独立论证直接交付报告，后续按需提取')}
       </div></fieldset>`;
   }
   const pmicFlowOptions = {
-    design: ['电路/版图设计与复核', '推导器件与寄生参数，独立验算设计裕量'],
+    design: ['架构、电路与版图设计复核', '比选路线、分解指标或推导器件参数，独立验算设计裕量'],
     technical: ['架构与课题预研', '比较拓扑、指标分配与可行性风险'],
     distill: ['评审纪要与规格提炼', '归纳评审记录，提取待核条件与结论'],
   };
@@ -7858,11 +8127,14 @@
       (d.subtasks?.length ? btn('clearSubtasks', '⚙ 切回按岗位勾选', '', 'mini ghost') : '') +
       (hasUndo ? `<div class="pmic-tier-undo">${btn('undoTierPreset', '↶ 撤销预设覆盖，恢复刚才的手写子任务', '', 'plain mini')}</div>` : '');
   }
+  function taskTierLabel(d) {
+    return isArchRouteEval(d) ? 'L1 架构选型 · 多架构路线定量比选' : tierLabels[d.taskTier] || d.taskTier || tierLabels.subblock_opt;
+  }
   function renderRdAssignment(d) {
     if (!pmic || !d.subtasks?.length)
       return `<div class="cols">${roleIds.map((id) => flowChoice('workers', id, d.workers.includes(id), role(id).name + ' · ' + role(id).role)).join('')}</div>`;
     return `<input type="hidden" name="taskTier" value="${h(d.taskTier || 'subblock_opt')}">
-      <div class="row">${tag(tierLabels[d.taskTier] || tierLabels.subblock_opt, 'info')}</div>
+      <div class="row" data-task-tier-label>${tag(taskTierLabel(d), 'info')}</div>
       <div id="pmicSubtaskList" class="stack compact">${d.subtasks.map((item, i) => `
         <div class="lineage"><div class="row" data-subtask-row="${i}">
           <select aria-label="并行执行岗 ${i + 1} 执行座次" data-subtask-worker style="flex:1 1 14em">${roleIds.map((id) => option(id, role(id).name + ' · ' + role(id).role, item.worker)).join('')}</select>
@@ -7880,8 +8152,8 @@
     f.querySelector('#pmicTierPresets').innerHTML = tierPresetButtons(nextDraft, activeKey, hasUndo);
   }
   function snapshotRdAssignment(f) {
-    const { taskTier, subtasks, researcher } = getSpec({ draft: true });
-    if (subtasks?.length) f._prevRdAssignment = { taskTier, subtasks, researcher, activePreset: f._activeTierPreset };
+    const { taskTier, subtasks, researcher, accept } = getSpec({ draft: true });
+    if (subtasks?.length) f._prevRdAssignment = { taskTier, subtasks, researcher, accept, activePreset: f._activeTierPreset };
   }
   function editRdAssignment(f, action, key) {
     if (!pmic || !boundToProject(f)) return;
@@ -7895,6 +8167,9 @@
     if (action === 'undoTierPreset') {
       const previous = f._prevRdAssignment;
       if (!previous) return;
+      if (Object.values(tierPresetAcceptance).includes(previous.accept) &&
+          f.elements.accept.value === (tierPresetAcceptance[f._activeTierPreset] || ''))
+        f.elements.accept.value = previous.accept;
       f.elements.researcher.value = previous.researcher;
       f._subtasksEdited = true;
       replaceRdAssignment(f, { ...previous, workers: previous.subtasks.map((s) => s.worker) }, previous.activePreset);
@@ -7903,9 +8178,15 @@
     } else if (action === 'applyTierPreset') {
       const preset = tierPresets.find(([id]) => id === key);
       if (!preset) return;
-      const assignment = pmicContextualSubtasks(preset[2], f.elements.task.value, key === 'opt_3layout' ? 'layout' : 'circuit');
-      if (!f._subtasksEdited && taskTier === assignment.taskTier && JSON.stringify(list) === JSON.stringify(assignment.subtasks)) {
+      const domain = key === 'arch_route_eval' ? 'arch_eval' : key === 'opt_3layout' ? 'layout' : 'circuit';
+      const assignment = pmicContextualSubtasks(preset[2], f.elements.task.value, domain);
+      const accept = f.elements.accept;
+      const nextAccept = Object.values(tierPresetAcceptance).includes(accept.value)
+        ? tierPresetAcceptance[key] || '' : accept.value;
+      if (!f._subtasksEdited && taskTier === assignment.taskTier && nextAccept === accept.value &&
+          JSON.stringify(list) === JSON.stringify(assignment.subtasks)) {
         f._activeTierPreset = key;
+        updateDeliveryTarget(f);
         for (const button of f.querySelectorAll('[data-do=applyTierPreset]')) {
           const active = button.dataset.key === key;
           button.classList.toggle('sel', active);
@@ -7918,6 +8199,7 @@
         '切换分派预设将覆盖已手工修改的子任务目标，确认继续？（切换后可一键撤销）')) return;
       f.elements.flow.value = 'design';
       f.elements.researcher.value = assignment.researcher;
+      accept.value = nextAccept;
       f._subtasksEdited = false;
       replaceRdAssignment(f, assignment, key, !!f._prevRdAssignment);
       delete planDraft.aiSuggestedTarget;
@@ -7936,7 +8218,8 @@
           const competing = taskTier === 'subblock_opt';
           let n = list.length, title;
           do {
-            title = competing ? `方案${String.fromCharCode(65 + n)}：补充候选路线` : `并行子任务 ${n + 1}`;
+            const prefix = f._activeTierPreset === 'arch_route_eval' || isArchRouteEval({ taskTier, subtasks: list }) ? '路线' : '方案';
+            title = competing ? `${prefix}${String.fromCharCode(65 + n)}：补充候选路线` : `并行子任务 ${n + 1}`;
             n++;
           } while (list.some((s) => s.title === title));
           list.push({ worker: list.at(-1).worker, title, goal: competing ?
@@ -8050,7 +8333,9 @@
     if ($('preview').disabled || $('directDispatch')?.disabled)
       return toast(pmic ? '请等工作包预览或派工结束后再整理方案。' : '请等工作包预览结束后再整理方案。');
     const epoch = projectEpoch, button = $('draftPlanBtn'), ideaBox = $('roughIdea'), tweakBox = $('planTweak');
-    const { flow, task, accept, researcher, workers, taskTier, subtasks, basis, include, includeRevs, exclude } = getSpec();
+    const { flow, task, accept, researcher, workers, taskTier, subtasks, basis, include, includeRevs, exclude,
+      sourceArchRev, sourceBlockId, sourceVerdict } = getSpec();
+    const sources = pmic ? { sourceArchRev, sourceBlockId, sourceVerdict } : {};
     const hasCurrent = task.trim() || subtasks?.length || (pmic && (accept.trim() || flow === 'distill'));
     const planInclude = pmic ? include.slice(0, 64) : include;
     const idea = ideaBox.value.trim() || short(task.trim(), 4000, 4000, ''), tweak = tweakBox.value.trim();
@@ -8066,7 +8351,7 @@
     button.textContent = '正在结合项目目标与现行知识整理细节方案…';
     try {
       const { plan, rationale, warning, source, engine } = await post({
-        action: 'planTask', projectId: project(), idea,
+        action: 'planTask', projectId: project(), idea, ...sources,
         ...(pmic && flow !== 'distill' ? { maturityStage: maturityOf({ flow, maturityStage: f.elements.maturityStage?.value }) } : {}),
         ...(tweak ? { tweak } : {}),
         ...(basis ? { basis } : {}),
@@ -8074,7 +8359,7 @@
         ...(includeRevs ? { includeRevs: Object.fromEntries(
           Object.entries(includeRevs).filter(([id]) => planInclude.includes(id))) } : {}),
         ...(exclude.length ? { exclude: pmic ? exclude.slice(0, 64) : exclude } : {}),
-        ...(hasCurrent ? { current: { flow, task, accept, researcher, workers,
+        ...(hasCurrent ? { current: { flow, task, accept, researcher, workers, ...sources,
           ...(subtasks?.length ? { taskTier, subtasks } : {}) } } : {}),
       });
       if (!current()) return;
@@ -8182,10 +8467,11 @@
     const budgetNotice = $('pmicAdvancedPackage')?.querySelector(':scope > .notice-text');
     const systemNotice = budgetNotice?.textContent;
     let indexedSpecs = false;
-    function updateBudgetLabel(d) {
+    function updateBudgetLabel(d = getSpec()) {
       if (!budgetLabel) return;
-      const lean = leanPmicTier(d || getSpec());
-      const basis = lean ? '本模块规格全文 + 其余规格索引按需调阅' : '规格与硬边界自动常驻';
+      const lean = leanPmicTier(d);
+      const basis = isArchRouteEval(d) ? '路线相关规格全文 + 其余规格索引按需调阅' :
+        lean ? '本模块规格全文 + 其余规格索引按需调阅' : '规格与硬边界自动常驻';
       budgetLabel.textContent = `高级工作包与只读目录设置（每岗预算 ${f.elements.budget.value} 字 · ${basis}）`;
       if (indexedSpecs !== lean) {
         indexedSpecs = lean;
@@ -8270,6 +8556,8 @@
           planDraft.targetCustom = true;
           planDraft.deliveryTarget = e.target.value;
         } else if (e.target.name === 'workers' || e.target.name === 'flow') updateDeliveryTarget(f);
+        else if (e.target.matches('[data-subtask-worker]'))
+          f.querySelector('[data-task-tier-label]').innerHTML = tag(taskTierLabel(getSpec()), 'info');
       }
       f.autoFitFormBudget();
     };
@@ -8457,10 +8745,10 @@
     const architecture = pmic && spec.deliveryTarget === 'architecture';
     const analysis = pmic && spec.deliveryTarget === 'analysis';
     const targetTag = pmic ? tag(analysis ? '产出归宿：专项分析 · 不自动建卡' : architecture ?
-      '产出归宿：项目架构（大文字量 + 原理图拓扑）' : '产出归宿：小型知识卡片 → 知识库', 'ok') : '';
+      '产出归宿：项目架构（系统总账 + 模块任务书拓扑）' : '产出归宿：小型知识卡片 → 知识库', 'ok') : '';
     const deliveryNote = analysis ? '仅交付报告，不自动建卡。' : architecture ? '交付存入「项目架构」，请核对待验证项。' : '交付只收录为待核稿。';
     const stage = pmic && maturityStages[maturityOf(spec)];
-    const body = `<div class="row"><strong>${h(data.project)} · 目标 R${data.goalRev}</strong>${tag('知识快照 R' + data.version, 'info')}${targetTag}${pmic && data.taskTier ? tag(tierLabels[data.taskTier] || data.taskTier, 'info') : ''}</div>
+    const body = `<div class="row"><strong>${h(data.project)} · 目标 R${data.goalRev}</strong>${tag('知识快照 R' + data.version, 'info')}${targetTag}${pmic && data.taskTier ? tag(taskTierLabel({ ...spec, taskTier: data.taskTier }), 'info') : ''}</div>
  ${stage ? `<div class="hgroup">${tag(stage[0] + ' · ' + stage[2], 'info')}<small>${h(stage[1])}</small></div>` : ''}
  ${clamp(data.task, 'preview:' + data.digest, 5, 'p')}
  ${note('使用 ' + data.model + '。共 ' + data.count + ' 岗，每岗每轮至多 6 步，查库与读文件合计至多 4 次，' +
@@ -8695,24 +8983,33 @@
  </details>`;
   }
   function pmicVerdict(r) {
-    if (!pmic || r.taskTier !== 'subblock_opt' || r.stale) return;
+    if (!pmic || r.taskTier !== 'subblock_opt' || r.stale || r.localOnly) return;
+    const busy = (s) => ['queued', 'running', 'waiting', 'asking'].includes(s.state);
+    if (busy(r) || r.steps.some(busy)) return;
     const latest = (step) => step?.history?.findLast((x) => x.kind === 'result');
     const check = r.steps.find((s) => s.phase === 'check'), result = latest(check);
-    if (!result?.text) return;
-    // The researcher's framing step is also marked work and carries a subtask title.
-    const candidates = r.steps.filter((s) => s.phase === 'work' && s.coreSubtask &&
-      !['research', 'feasibility'].includes(s.worker) && ['approved', 'done'].includes(s.state) && latest(s)?.text);
-    if (!candidates.length) return;
+    if (!['done', 'approved', 'review'].includes(check?.state) || !result?.text?.trim()) return;
+    // A returned step keeps its old history. Never reduce a comparison to the surviving deliveries.
+    const work = r.steps.filter((s) => s.phase === 'work');
+    const candidates = work.filter((s) => !['research', 'feasibility'].includes(s.worker));
+    if (!candidates.length || new Set(work.map((s) => s.id)).size !== work.length ||
+        candidates.some((s) => !s.id || !s.coreSubtask?.trim() || !['approved', 'done'].includes(s.state) ||
+          !latest(s)?.text?.trim())) return;
+    if (check.deps && (check.deps.length !== work.length || work.some((s) => !check.deps.includes(s.id)))) return;
+    const signature = JSON.stringify([check, ...candidates].map((s) =>
+      [s.id, s.worker, s.coreSubtask, latest(s).version, s.resultHash]));
     const block = result.text.match(/^[ \t]*```aw-verdict[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/im);
     let data;
     try { if (block) data = JSON.parse(block[1]); } catch { /* Keep manual selection available. */ }
     const text = (v, max = 160) => typeof v === 'string' || typeof v === 'number' ? short(String(v).trim(), max, max, '') : '';
     const rows = (v) => Array.isArray(v) ? v.filter((row) => row && typeof row === 'object').slice(0, 128) : [];
     const winner = text(data?.winner), runnerUp = text(data?.runnerUp);
-    const scheme = (v) => v.normalize('NFKC').replace(/\s+/g, '').toUpperCase().match(/^(?:方案)?([A-Z])(?:[:、.（(\-]|$)/)?.[1];
-    const picked = candidates.find((s) => s.id === winner || s.coreSubtask === winner) ||
-      (scheme(winner) && candidates.find((s) => scheme(s.coreSubtask) === scheme(winner))) ||
-      (winner && candidates.find((s) => s.coreSubtask.includes(winner) || winner.includes(s.coreSubtask)));
+    const scheme = (v) => v.normalize('NFKC').replace(/\s+/g, '').toUpperCase().match(/^(?:方案|路线)?([A-Z])(?:[:、.（(\-]|$)/)?.[1];
+    const unique = (matches) => matches.length === 1 ? matches[0] : undefined;
+    const label = scheme(winner);
+    const picked = winner && (candidates.find((s) => s.id === winner) ||
+      unique(candidates.filter((s) => s.coreSubtask === winner)) ||
+      (label && unique(candidates.filter((s) => scheme(s.coreSubtask) === label))));
     const parameters = rows(data?.parameters).map((p) => ({
       name: text(p.name), before: text(p.before, 1000), after: text(p.after, 1000), unit: text(p.unit, 64),
     })).filter((p) => p.name && p.after);
@@ -8724,14 +9021,15 @@
       scheme: text(e.scheme), reason: text(e.reason, 2000), scope: text(e.scope, 2000),
     })).filter((e) => e.scheme);
     return { winner, runnerUp, picked, summary: text(data?.summary, 2000), parameters, checks, eliminated,
-      candidates, latest, check, result };
+      candidates, latest, check, result, signature };
   }
   function verdictCard(r) {
     const verdict = pmicVerdict(r);
     if (!verdict) return '';
-    const { winner, runnerUp, picked, summary, parameters, eliminated, candidates, latest, check, result } = verdict;
+    const { winner, runnerUp, picked, summary, parameters, eliminated, candidates, latest, signature } = verdict;
+    const isArchEval = candidates.length > 0 && candidates.every((s) => s.worker === 'architect');
     return `<section class="panel strong stack compact" id="pmicVerdictCard">
-      <div class="row"><h2>L3 多方案裁决</h2><div class="cardline">
+      <div class="row"><h2>${isArchEval ? 'L1 架构路线比选裁决' : 'L3 多方案裁决'}</h2><div class="cardline">
         ${tag('胜出 · ' + (winner || '待选择'), picked ? 'ok' : 'warn')}${tag('次优 · ' + (runnerUp || '未指定'), 'info')}</div></div>
       <p class="wrap">${h(summary || '未提取到结构化裁决摘要，请核对独立复核交付后手动选择方案。')}</p>
       ${parameters.length ? `<div class="cardline">裁决参数差异 ${parameters.slice(0, 6).map((p) =>
@@ -8739,12 +9037,14 @@
         ${parameters.length > 6 ? `等 ${parameters.length} 项` : ''}</div>` : ''}
       ${eliminated.length ? `<details><summary>淘汰方案 · ${eliminated.length}</summary><ul>${eliminated.map((e) =>
         `<li class="wrap"><b>${h(e.scheme)}</b>　${h(e.reason)}${e.scope ? '（' + h(e.scope) + '）' : ''}</li>`).join('')}</ul></details>` : ''}
-      <label class="form-group" data-verdict-check="${h([check.id, result.version, check.resultHash].join('|'))}">
-        <span>选定方案 · 可改选其他交付，裁决参数请独立复核</span><select data-verdict-scheme="${h(r.id)}">
+      <label class="form-group" data-verdict-check="${h(signature)}">
+        <span>${isArchEval ? '选定主架构路线 · 可改选其他候选路线，关键系统大账请独立复核' : '选定方案 · 可改选其他交付，裁决参数请独立复核'}</span><select data-verdict-scheme="${h(r.id)}">
+          ${picked ? '' : '<option value="" selected>— 请人工选择方案 —</option>'}
           ${candidates.map((s) => `<option value="${h(s.id)}" data-rev="${h(latest(s).version)}" data-sha="${h(s.resultHash)}" ${s === picked ? 'selected' : ''}>${h(s.coreSubtask)}</option>`).join('')}
         </select></label>
       <div class="buttonbar">
-        ${btn('adoptVerdictSandbox', '✅ 采纳此方案 → 落验证沙盒', r.id, 'primary mini')}
+        ${isArchEval ? btn('adoptWinnerToSystemArch', '🏛 按选定路线展开全芯片架构拆分', r.id, 'primary mini') : ''}
+        ${btn('adoptVerdictSandbox', '✅ 采纳此方案 → 落验证沙盒', r.id, isArchEval ? 'secondary mini' : 'primary mini')}
         ${btn('continueWinnerRun', '🚀 仅带胜出方案深化下一轮', r.id, 'secondary mini')}
         ${eliminated.length ? btn('captureVerdictCounterexamples', '🛡 沉淀淘汰方案为反例卡', r.id, 'secondary mini') : ''}
       </div></section>`;
@@ -8782,22 +9082,31 @@
   async function verdictAction(action, id) {
     const select = $('pmicVerdictCard')?.querySelector('[data-verdict-scheme]');
     if (!pmic || select?.dataset.verdictScheme !== id) return;
+    if (action !== 'captureVerdictCounterexamples' && !select.value) return tell('请先选择候选方案。');
     const current = guardUI(true), option = select.selectedOptions[0];
     const r = await get('run', { id });
     if (!current() || !select.isConnected || select.value !== option?.value) return;
     const verdict = pmicVerdict(r);
-    if (r.id !== id || !verdict || select.closest('[data-verdict-check]').dataset.verdictCheck !==
-        [verdict.check.id, verdict.result.version, verdict.check.resultHash].join('|'))
+    if (r.id !== id || !verdict || select.closest('[data-verdict-check]').dataset.verdictCheck !== verdict.signature)
       return tell('裁决或依据已变化，请刷新后重新核对。');
     if (action === 'captureVerdictCounterexamples') return captureVerdictCounterexamples(r, verdict);
     const step = verdict.candidates.find((s) => s.id === option.value), result = verdict.latest(step);
     if (!result || Number(option.dataset.rev) !== result.version || option.dataset.sha !== step.resultHash)
       return tell('候选方案已变化，请重新核对交付。');
     const title = step.coreSubtask, excerpt = result.text.trim();
+    const sourceVerdict = { runId: r.id, signature: verdict.signature };
+    if (action === 'adoptWinnerToSystemArch') {
+      if (!verdict.candidates.every((s) => s.worker === 'architect')) return tell('架构路线已变化，请刷新后重新核对。');
+      return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', ...pmicContextualSubtasks('system'),
+        activeTierPreset: 'system_4mod', maturityStage: 'm1', sourceVerdict,
+        task: short(`按已拍板胜出架构路线「${title}」展开全芯片系统架构锁框、四本总账分解与片内个体模块任务书拆分（P1～P3）。\n选定架构路线基线：\n${excerpt}`, 3999, 3999),
+        accept: tierPresetAcceptance.system_4mod,
+        basis: r.steps[0]?.coreBasis || '', ...reusableRunBasis(r) });
+    }
     if (action === 'continueWinnerRun') {
       // Neither the original comparison task nor the check report belongs in the new work package.
-      return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', taskTier: 'subblock_opt',
-        maturityStage: r.decisionDesk?.recommendedNextStage || maturityOf(r),
+      return startFlow({ ...defaultTask('design'), deliveryTarget: step.worker === 'architect' ? 'analysis' : 'cards', taskTier: 'subblock_opt',
+        maturityStage: r.decisionDesk?.recommendedNextStage || maturityOf(r), sourceVerdict,
         task: short(`仅深化「${title}」，按本方案交付复算并优化关键参数。\n${excerpt}`, 3999, 3999),
         subtasks: [{ worker: step.worker, title, goal: '在所选方案内优化，按统一工况给出参数差异、裕量及复验步骤。' }],
         basis: r.steps[0]?.coreBasis || '', ...reusableRunBasis(r) });
@@ -8856,7 +9165,7 @@
       ...reusableRunBasis(r), deliveryTarget: r.deliveryTarget || inferDeliveryTarget(r, ''),
       accept: '按上一轮挂账逐项列出结论、验证证据及剩余风险，注明与上一轮的差异。' };
     if (r.flow === 'design' && r.taskTier) Object.assign(input, pmicContextualSubtasks(r.taskTier, { moduleName: subject },
-      r.steps.some((s) => s.worker === 'layout') ? 'layout' : 'circuit'));
+      isArchRouteEval(r) ? 'arch_eval' : r.steps.some((s) => s.worker === 'layout') ? 'layout' : 'circuit'));
     if (startFlow(input)) toast('已带入本轮挂账与可用依据，请核对后派工。');
   }
   function decisionButtons(r, desk) {
@@ -8983,7 +9292,7 @@
       <p class="wrap">${h(r.task)}</p>${r.accept ? `<p class="muted wrap">验收　${h(r.accept)}</p>` : ''}${diagram}</details>` :
       clamp(r.task, 'run:' + id, 5, 'p') + (r.accept ? clamp('验收　' + r.accept, 'run:' + id + ':accept', 4, 'p', 'muted wrap') : '');
     return `<div class="row"><b>${h(title)} · 目标 R${r.goalRev}</b>${r.stale ? status('stale') : status(r.state)}
- ${pmic ? tag(targetName(r), 'info') : ''}${pmic && r.taskTier ? tag(tierLabels[r.taskTier] || r.taskTier, 'ok') : ''}${publishable ? btn('publishRunArch', '存入项目架构', r.id, 'mini secondary') : ''}</div>
+ ${pmic ? tag(targetName(r), 'info') : ''}${pmic && r.taskTier ? tag(taskTierLabel(r), 'ok') : ''}${publishable ? btn('publishRunArch', '存入项目架构', r.id, 'mini secondary') : ''}</div>
  ${pmic ? decisionPanel(r, desk, buttons) + verdictCard(r) : ''}
  ${pmic && !r.decisionDesk && r.summaryPaused && r.pausedCheckId ? `<div class="hint attn row">汇总已暂停，待验证项将保留在风险章节。
  ${btn('operate', '直接继续汇总（保留待验证风险）', r.pausedCheckId + '|continueSummary', 'mini',
@@ -10665,7 +10974,8 @@
     const next = recommendedTaskBudget(d, d.budget || DEFAULT_CONTEXT_BUDGET);
     d.budget = leanPmicTier(d) ? next : Math.max(d.budget || DEFAULT_CONTEXT_BUDGET, next);
     taskDraft = d;
-    planDraft = pmic ? { syncedIdea: '', syncedTweak: '' } : {};
+    planDraft = pmic ? { syncedIdea: '', syncedTweak: '', ...taskSources(d) } : {};
+    if (pmic && d.activeTierPreset) planDraft.activeTierPreset = d.activeTierPreset;
     if (pmic && d.replacesRunId) planDraft.replacesRunId = d.replacesRunId;
     if (pmic && d.task && d.deliveryTarget && !d.taskTier)
       Object.assign(planDraft, { targetCustom: true, deliveryTarget: d.deliveryTarget });
@@ -11340,7 +11650,8 @@
         const a = cockpitArchitecture();
         if (!a?.openRisks?.length || String(a.rev) !== key) return tell('架构已更新，请重新选择。');
         const risks = a.openRisks.slice(0, 2).join('\n');
-        return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', ...pmicContextualSubtasks('subblock_opt', risks),
+        return startFlow({ ...defaultTask('design'), deliveryTarget: 'analysis', ...pmicContextualSubtasks('subblock_opt', risks),
+          sourceArchRev: Number(a.rev),
           task: `依据项目架构 V${a.rev}，专项核算并消解待验证风险：\n${risks}` });
       }
       case 'relayFirstSandbox':
@@ -11359,6 +11670,7 @@
         if (pmic) return openRun(key);
         break;
       case 'adoptVerdictSandbox':
+      case 'adoptWinnerToSystemArch':
       case 'continueWinnerRun':
       case 'captureVerdictCounterexamples':
         if (pmic) return verdictAction(k, key);
@@ -11366,9 +11678,23 @@
       case 'distillJobCards':
         if (pmic) return distillCards({ jobId: key, stepVersion: Number(b.dataset.rev) });
         break;
+      case 'newArchEvalFlow':
+        if (!pmic) break;
+        return startFlow({ ...defaultTask('design'), deliveryTarget: 'analysis',
+          ...pmicContextualSubtasks('subblock_opt', '', 'arch_eval'), activeTierPreset: 'arch_route_eval', tags: ['架构选型'],
+          task: '围绕本项目目标规格与目标 PDK 器件能力，对 3 条候选系统架构路线开展同工况横向定量比选（控制环路与瞬态上限、静态电流 Iq 总账、功率损耗与面积大账、外围 BOM 与量产风险），给出推荐主架构路线。',
+          accept: tierPresetAcceptance.arch_route_eval });
+      case 'reconcileArchFromModules': {
+        if (!pmic) break;
+        const root = $('archPage');
+        const a = page === 'home' ? cockpitArchitecture() : root?.architecture;
+        if (root?.getAttribute('aria-busy') === 'true' || (a && String(a.rev) !== key)) return tell('架构已更新，请重新选择。');
+        return reconcileArchFromModules(a);
+      }
       case 'newArchFlow':
         if (!pmic) break;
-        return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', ...pmicContextualSubtasks('system') });
+        return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', ...pmicContextualSubtasks('system'),
+          activeTierPreset: 'system_4mod' });
       case 'downloadArchVeriloga': {
         if (!pmic) break;
         const root = $('archPage'), a = root?.architecture;
