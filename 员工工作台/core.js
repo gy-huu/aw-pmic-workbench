@@ -2237,7 +2237,54 @@
       }
     }
   }
-  function graph(steps, standby = false) {
+  function pmicPipeModel(t, w, standby) {
+    if (!standby) return pmicModelText(t.resolvedModel ? modelLabel(t.resolvedModel, true) : t.engine);
+    if (!state.enabled) return '模型未启用';
+    const routing = state.modelRouting;
+    if (!routing || !w.id) return '';
+    const overrides = pmicWorkerRoute(routing, w);
+    const route = { ...routing.global, ...overrides };
+    // A provider-only switch resets the inherited model, just as in model_router._override.
+    if (route.provider !== routing.global.provider && !overrides.model) route.model = state.modelPresets[route.provider][0];
+    return modelLabel(route, true);
+  }
+  function pmicPipeNode(t, standby, destination) {
+    const w = role(t.worker), subtask = t.subtask || t.coreSubtask;
+    const on = t.state === 'running' && !standby;
+    const stateKey = on ? 'working' : ['done', 'approved'].includes(t.state) ? 'done' :
+      t.state === 'asking' ? 'asking' : t.state === 'review' ? 'paused' :
+      ['failed', 'blocked', 'stopped'].includes(t.state) ? 'failed' : standby ? 'standby' : (t.state || 'queued');
+    const modelInfo = pmicPipeModel(t, w, standby);
+    const seat = subtask ? w.role : standby && destination ? destination : w.name;
+    return `<div ${workerLink(t)} class="pmic-pipe-node" data-state="${h(stateKey)}" title="${h(t.live || t.goal || w.brief)}">
+      <i class="pmic-pipe-dot" data-state="${h(stateKey)}" aria-hidden="true"></i>
+      <div class="pmic-pipe-main">
+        <div class="pmic-pipe-role"><b>${h(subtask ? short(subtask, 26) : w.role)}</b> <span class="pmic-pipe-seat">${h(seat)}</span></div>
+        <div class="pmic-pipe-meta">${modelInfo ? `<span class="pmic-pipe-model">${h(modelInfo)}</span>` : ''}
+          <span class="pmic-pipe-state">${h(standby ? '待派工' : labels[t.state] || '未启动')}</span></div>
+      </div></div>`;
+  }
+  function pmicPipeline(groups, standby, options) {
+    const deliveryTarget = options.deliveryTarget || '', flow = options.flow || '';
+    const sinkState = options.sinkDone ? 'done' : 'standby';
+    if (deliveryTarget === 'analysis' && flow !== 'distill' && !groups.some((g) => g.stage === '知识整理'))
+      groups.push({ stage: '产出归宿', rows: [] });
+    const columns = groups.map(({ stage, rows }, idx) => {
+      const destination = stage === '知识整理' ? (deliveryTarget === 'architecture' ? '汇入项目架构' : '提炼待核知识卡') : '';
+      const sink = !rows.length;
+      const nodes = sink ? `<div class="pmic-pipe-node" data-state="${sinkState}">
+        <i class="pmic-pipe-dot" data-state="${sinkState}" aria-hidden="true"></i>
+        <div class="pmic-pipe-main"><b>专项分析报告</b><small>直出结论 · 不自动建卡</small></div></div>` :
+        rows.map((t) => pmicPipeNode(t, standby, destination)).join('');
+      return `<div class="pmic-pipe-stage${sink ? ' is-sink' : ''}">
+        <div class="pmic-pipe-head"><span class="pmic-pipe-idx">${idx + 1}</span><span class="pmic-pipe-title">${h(stage)}</span>
+          ${rows.length > 1 ? `<span class="pmic-pipe-count">并行 ×${rows.length}</span>` : ''}
+          ${destination && !standby ? `<small class="pmic-pipe-destination">${destination}</small>` : ''}</div>
+        <div class="pmic-pipe-nodes">${nodes}</div></div>`;
+    });
+    return `<div class="pmic-pipeline"><div class="pmic-pipeline-track">${columns.join('<span class="pmic-pipe-arrow" aria-hidden="true">→</span>')}</div></div>`;
+  }
+  function graph(steps, standby = false, options = {}) {
     const groups = [];
     for (const t of steps) {
       const c = role(t.worker).center;
@@ -2252,6 +2299,7 @@
       if (!groups.length || groups.at(-1).stage !== stage) groups.push({ stage, rows: [] });
       groups.at(-1).rows.push(t);
     }
+    if (pmic) return pmicPipeline(groups, standby, options);
     return (
       '<div class="dotField"><div class="stage-graph">' +
       groups
@@ -7765,6 +7813,7 @@
       $('graphPreview').innerHTML = graph(
         rows.map((worker, i) => pmic && d.subtasks?.[i - 1] ? { worker, subtask: d.subtasks[i - 1].title } : { worker }),
         true,
+        { deliveryTarget: d.deliveryTarget, flow: d.flow },
       );
       $('sequenceInfo').textContent = rows.length + (analysis ? ' 岗 · 省去自动建卡汇总' : ' 岗 · 每岗每轮至多 6 步');
       for (const box of f.querySelectorAll('[name=workers]'))
@@ -7817,9 +7866,12 @@
     f.oninput = (e) => {
       if (!boundToProject(f)) return;
       if (pmic && e.target.hasAttribute('data-subtask-title')) draw(getSpec());
-      if (e.target === task || e.target.id === 'roughIdea') updateDeliveryTarget(f);
-      if (pmic && (e.target === task || e.target.id === 'roughIdea' || e.target.name === 'systemRoots'))
-        updatePackageSummary();
+      if (pmic && (e.target === task || e.target.id === 'roughIdea')) {
+        const previous = f.elements.deliveryTarget.value;
+        updateDeliveryTarget(f);
+        if (previous !== f.elements.deliveryTarget.value) draw(getSpec());
+        else updatePackageSummary();
+      } else if (pmic && e.target.name === 'systemRoots') updatePackageSummary();
       if (e.target.id === 'budget') {
         planDraft.budgetCustom = true;
         updateBudgetLabel();
@@ -8260,6 +8312,9 @@
     const id = r.id, publishable = canPublishRunArch(r);
     const title = pmic ? (pmicFlowOptions[r.flow]?.[0] || flows[r.flow]) : flows[r.flow];
     const finished = pmic && ['done', 'approved'].includes(r.state) && !activeRuns().some((run) => run.id === id);
+    const diagram = pmic ? graph(r.steps, false, {
+      deliveryTarget: r.deliveryTarget, flow: r.flow, sinkDone: ['done', 'approved'].includes(r.state),
+    }) : graph(r.steps);
     const summary = finished && (r.conclusionBrief || r.nextStep) ? `<section class="pmic-run-summary">
       ${r.conclusionBrief ? `<h3>核心结论</h3><p class="wrap">${h(r.conclusionBrief)}</p>` : ''}
       ${r.nextStep ? `<h3>建议下一步</h3><p class="wrap">${h(r.nextStep)}</p>` : ''}</section>` : '';
@@ -8270,7 +8325,7 @@
  ${btn('operate', '直接继续汇总（保留待验证风险）', r.pausedCheckId + '|continueSummary', 'mini',
     `data-rev="${h(r.pausedCheckRev)}" data-check-id="${h(r.pausedCheckId)}" data-paused-run="${h(r.id)}"`)}</div>` : ''}
  ${clamp(r.task, 'run:' + id, 5, 'p')}${r.accept ? clamp('验收　' + r.accept, 'run:' + id + ':accept', 4, 'p', 'muted wrap') : ''}
- ${r.reasons.map((x) => note(x, true)).join('')}${finished ? `<details class="pmic-run-graph"><summary>岗位协作流程图 · ${r.done}/${r.steps.length} 步已交付</summary>${graph(r.steps)}</details>` : graph(r.steps)}
+ ${r.reasons.map((x) => note(x, true)).join('')}${finished ? `<details class="pmic-run-graph"><summary>岗位协作流程图 · ${r.done}/${r.steps.length} 步已交付</summary>${diagram}</details>` : diagram}
  <div class="row"><span class="muted tight">${r.done}/${r.steps.length} 步已交付 · ${pmic && r.deliveryTarget === 'analysis' ?
     '交付分析报告，不自动建卡' : pmic && r.deliveryTarget === 'architecture' ? '汇总稿归入项目架构' : '知识稿进入待核区'}</span>
  ${btn('resume', '带入下一轮', r.id, 'mini')}</div>
