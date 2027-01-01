@@ -21,7 +21,7 @@ using Microsoft.Win32;
 
 internal static class PmicPackage
 {
-    public const string Title = "AW PMIC辅助工作台 V1.0";
+    public const string Title = "AW PMIC辅助工作台 V1.0 正式版";
     public const string Id = "AW-PMIC-Workbench";
     public const string Launcher = "PMIC辅助工作台.exe";
     public const string Uninstaller = "卸载PMIC辅助工作台.exe";

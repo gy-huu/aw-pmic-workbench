@@ -29,7 +29,7 @@ internal sealed class ServerHealth
 
 internal static class PmicLauncher
 {
-    internal const string Title = "AW PMIC辅助工作台 V1.0";
+    internal const string Title = "AW PMIC辅助工作台 V1.0 正式版";
     internal const int DefaultPort = 18746;
     internal const int BusyExitCode = 4;
     internal static int Port = DefaultPort;

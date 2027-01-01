@@ -4278,6 +4278,26 @@ body.aw-core[data-edition="pmic"] #workPackageSummary {
   font-variant-numeric: tabular-nums;
 }
 body.aw-core[data-edition="pmic"] #workPackageSummary span:nth-child(-n+2) { color: var(--mint); font-weight: 600; }
+#maturityStageRow {
+  margin: 14px 0;
+  padding: 0;
+  border: 0;
+  container-type: inline-size;
+}
+#maturityStageRow legend { padding: 0 0 7px; font-weight: 600; font-size: 14px; }
+#maturityStageRow > div { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+#maturityStageRow .choice { min-width: 0; gap: 6px; padding: 10px; font-size: 13px; line-height: 1.5; }
+#maturityStageRow .choice:focus-within { outline: 2px solid var(--mint); outline-offset: 2px; }
+#maturityStageRow .choice b { display: inline; margin-right: 6px; }
+#maturityStageRow .chip { font-size: 11px; padding: 1px 4px; }
+#maturityStageRow .choice:has(:checked) :is(b, .chip) { color: var(--mint); }
+#maturityStageRow .choice small { font-size: 12px; }
+@container (width < 770px) {
+  #maturityStageRow > div { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (width < 375px) {
+  #maturityStageRow > div { grid-template-columns: minmax(0, 1fr); }
+}
 body.aw-core[data-edition="pmic"] #flowForm .flow-step-title {
   border-top: 1px solid var(--line);
   margin: 18px 0 12px;
@@ -4409,32 +4429,115 @@ body.aw-core[data-edition="pmic"] #sequenceInfo { color: var(--soft); }
   margin-block: 10px;
   overflow-wrap: anywhere;
 }
-[data-edition=pmic] #flowReader .pmic-run-summary {
-  margin: 10px 0;
-  padding: 10px 13px;
-  border-left: 3px solid var(--mint);
-  border-radius: 8px;
-  background: var(--raised);
-  font-size: 13.5px;
+[data-edition=pmic] .pmic-decision-desk {
+  container-type: inline-size;
+  margin: 14px 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
+  gap: 10px;
+  line-height: 1.6;
+  font-size: 14px;
 }
-[data-edition=pmic] #flowReader details.pmic-run-graph {
+.pmic-decision-desk h2 { margin: 0; font-size: 16px; }
+.pmic-decision-desk .pmic-stance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  border: 1px solid var(--cyan-line);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--cyan-bg);
+  color: var(--cyan);
+}
+.pmic-stance strong { font-size: 15px; }
+#flowReader .pmic-stance span { color: var(--text); margin: 0; }
+.pmic-stance:is([data-stance=release], [data-stance=done]) {
+  background: var(--mint-bg);
+  border-color: var(--mint-line);
+  color: var(--mint);
+}
+.pmic-stance:is([data-stance=return], [data-stance=retry]) {
+  background: var(--amber-bg);
+  border-color: var(--amber-line);
+  color: var(--amber);
+}
+.pmic-decision-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.2fr;
+  gap: 1px;
+  border-radius: 9px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.pmic-decision-grid section { min-width: 0; padding: 12px; background: var(--subtle); color: var(--text); }
+.pmic-decision-grid h3 { margin: 0 0 6px; font-size: 14px; color: var(--fg); }
+.pmic-decision-grid p, .pmic-decision-grid ul { margin: 5px 0; }
+.pmic-decision-grid ul { padding-left: 1.3em; }
+.pmic-decision-grid li + li { margin-top: 4px; }
+.pmic-decision-grid small { color: var(--soft); }
+.pmic-decision-grid .hgroup { gap: 4px; }
+.pmic-decision-actions, .pmic-decision-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pmic-decision-footer { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 14px; font-size: 13px; }
+#flowReader button.primary[data-do=returnRunFixes] { background: var(--amber); border-color: var(--amber); }
+#flowReader button.primary[data-do=returnRunFixes]:hover { filter: brightness(1.1); }
+#runDecisionForm { overflow-wrap: anywhere; }
+#runDecisionForm fieldset { min-width: 0; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; }
+#runDecisionForm .check { align-items: start; padding: 7px 0; }
+#runDecisionForm .check + .check { border-top: 1px solid var(--line); }
+#runDecisionForm small { display: block; margin-top: 3px; color: var(--soft); }
+@container (width < 590px) {
+  .pmic-decision-grid { grid-template-columns: minmax(0, 1fr); }
+  .pmic-decision-grid section { padding: 9px; }
+  .pmic-decision-actions button { flex: 1 1 100%; }
+}
+[data-edition=pmic] #flowReader details:is(.pmic-plan-drawer, .pmic-step-meta) {
   margin: 8px 0;
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--subtle);
 }
-[data-edition=pmic] #flowReader :is(.pmic-run-graph, .pmic-machine-fence) > summary {
+[data-edition=pmic] #flowReader :is(.pmic-plan-drawer, .pmic-step-meta, .pmic-machine-fence) > summary {
   cursor: pointer;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--soft);
 }
 /* Dispatch preview and run reader share the same pipeline, at different widths. */
-[data-edition=pmic] .pmic-run-graph > .pmic-pipeline { margin-top: 6px; }
+[data-edition=pmic] .pmic-plan-drawer > .pmic-pipeline { margin-top: 6px; }
+#flowReader .task-block > summary { padding-left: 18px; position: relative; list-style: none; }
+#flowReader .task-block > summary::before { content: '▸'; position: absolute; left: 0; color: var(--soft); }
+#flowReader .task-block[open] > summary::before { content: '▾'; }
+.pmic-step-heading, .pmic-step-heading > span:last-child {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+}
+.pmic-step-heading > span:first-child { font-weight: 600; }
+.pmic-step-brief { display: block; color: var(--soft); font-size: 13px; margin-top: 4px; }
+#flowReader .pmic-cards-preview {
+  padding: 10px 13px;
+  background: var(--raised);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+#flowReader .pmic-cards-preview strong { display: block; margin-bottom: 6px; color: var(--mint); }
+#flowReader .pmic-cards-preview summary { font-weight: 600; }
+#flowReader .pmic-cards-preview small {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  margin-left: 17px;
+  color: var(--soft);
+}
 [data-edition=pmic] .pmic-pipeline {
   container-type: inline-size;
   padding: 10px 12px;

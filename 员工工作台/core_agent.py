@@ -52,7 +52,7 @@ def initial():
     return dict(steps=0, tools=0, asks=0, turns=[], receipts=[])
 
 
-def actions(state, mode, roots, used=0, skills=False, flow=""):
+def actions(state, mode, roots, used=0, skills=False, flow="", maturity=""):
     _require(
         0 <= state["steps"] < MAX_AGENT_STEPS
         and 0 <= state["tools"] <= MAX_TOOL_STEPS
@@ -67,7 +67,7 @@ def actions(state, mode, roots, used=0, skills=False, flow=""):
                 allowed.append("read_system_files")
             if skills:
                 allowed.append("use_skill")
-        if mode != "ask" and state["asks"] < MAX_ASKS:
+        if maturity != "m1" and mode != "ask" and state["asks"] < MAX_ASKS:
             allowed.append("ask_engineer")
     return allowed
 
@@ -100,7 +100,7 @@ def prepare(prompt, task):
     roots = task.get("systemRoots", [])
     used = task.get("sysReadChars", 0)
     skills = bool(task.get("coreSkills"))
-    allowed = actions(state, task["mode"], roots, used, skills, task.get("coreFlow"))
+    allowed = actions(state, task["mode"], roots, used, skills, task.get("coreFlow"), task.get("coreMaturityStage"))
     rules, payload = prompt.split("工作包 JSON\n", 1)
     fields = json.loads(payload)
     fields["本轮步骤"] = dict(
@@ -409,7 +409,7 @@ def advance(task, command, receipt, *, search=None, load_skill=None, protected=(
     n = state["steps"] + 1
     action = command["action"]
     _require(action in actions(state, task["mode"], task.get("systemRoots"), task.get("sysReadChars", 0),
-                               bool(task.get("coreSkills")), task.get("coreFlow")))
+                               bool(task.get("coreSkills")), task.get("coreFlow"), task.get("coreMaturityStage")))
     _require(type(receipt) is dict and all(type(receipt.get(k)) is str for k in ("engine", "proof")))
     proofs = [*state["receipts"], receipt["proof"][:400]]
     step = dict(step=n, action=action, attempt=task.get("attempts", 1))

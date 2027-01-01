@@ -28,13 +28,14 @@ DESIGN = {
     "rd_interconnect",
 }
 TASK_TIERS = {"system", "module", "subblock_opt"}
+MATURITY_STAGES = {"m1", "m2", "m3", "m4"}
 UPSTREAM_LIMIT = 96000
 QUESTION_CHANGED = "追问时查阅的知识已变化。"
 BASE = {"requestId", "projectId", "project", "runId", "task", "accept", "flow", "steps"}
 STEP = {"worker", "phase", "goal", "context", "digest", "refs"}
 OPTIONAL = {
     "guardHash", "goalRev", "previewDigest", "specHash", "basis", "systemRoots", "excluded", "demandId",
-    "deliveryTarget", "preloadSkills", "excludeSkills", "taskTier",
+    "deliveryTarget", "preloadSkills", "excludeSkills", "taskTier", "maturityStage",
 }
 PRIVATE = {"coreContext", "coreSeal", "coreCorrection", "coreInputs", "systemRoots", "agentState", "agentSeal",
            "coreSkills", "corePreloads", "coreRefDigests"}
@@ -192,6 +193,9 @@ def validate(spec, roster):
         check(spec["deliveryTarget"] is not None, "产出归宿设置无效")
     if "taskTier" in spec:
         check(type(spec["taskTier"]) is str and spec["taskTier"] in TASK_TIERS, "任务拆解层级设置无效")
+    if "maturityStage" in spec:
+        check(type(spec["maturityStage"]) is str and spec["maturityStage"] in MATURITY_STAGES
+              and spec["flow"] != "distill", "迭代阶段设置无效")
     validate_skill_selection(spec)
     if "basis" in spec:
         core_basis.validate(spec["basis"])
@@ -307,6 +311,7 @@ def seal(t):
                 "coreFlow",
                 "coreTarget",
                 "coreTaskTier",
+                "coreMaturityStage",
                 "coreSubtask",
                 "coreGoalRev",
                 "corePreview",
@@ -326,7 +331,7 @@ def seal(t):
             )
             if k not in ("coreBasis", "coreDemand", "resolvedModel", "systemRoots", "sysReadAudit", "sysReadChars",
                          "coreDynamicRefs", "coreExcluded", "coreTarget", "coreSkills", "corePreloads",
-                         "coreRefDigests", "coreTaskTier", "coreSubtask") or t.get(k)
+                         "coreRefDigests", "coreTaskTier", "coreSubtask", "coreMaturityStage") or t.get(k)
         }
     )
 
@@ -400,8 +405,12 @@ def metadata(task, version=0):
         out["coreTarget"] = task["coreTarget"]
     if task.get("coreTaskTier"):
         out["coreTaskTier"] = task["coreTaskTier"]
+    if task.get("coreMaturityStage"):
+        out["coreMaturityStage"] = task["coreMaturityStage"]
     if task.get("coreSubtask"):
         out["coreSubtask"] = task["coreSubtask"]
+    if task.get("releasedWithRisks"):
+        out["releasedWithRisks"] = True
     if followup(task):
         out["followup"] = True
     out.update(
@@ -430,6 +439,7 @@ def bound(t, group, roles):
             t["group"] != ids[0]
             or t["id"] not in ids
             or (t.get("coreTaskTier") and t["coreTaskTier"] not in TASK_TIERS)
+            or (t.get("coreMaturityStage") not in (None, "") and t["coreMaturityStage"] not in MATURITY_STAGES)
             or not match(PROJECT, t["coreProject"])
             or not match(RUN, t["coreRun"])
         ):
@@ -450,6 +460,7 @@ def bound(t, group, roles):
                         "coreFlow",
                         "coreTarget",
                         "coreTaskTier",
+                        "coreMaturityStage",
                         "project",
                         "coreGoalRev",
                         "corePreview",

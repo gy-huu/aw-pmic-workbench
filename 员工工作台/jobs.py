@@ -218,7 +218,7 @@ def _check_receipt(t, output):
          and type(step["attempt"]) is int and type(step["step"]) is int
          and step["attempt"] == t["attempts"] and step["step"] == previous["steps"] + 1
          and action in core_agent.actions(previous, t["mode"], t.get("systemRoots"), t.get("sysReadChars", 0),
-                                         bool(t.get("coreSkills")), t.get("coreFlow")),
+                                         bool(t.get("coreSkills")), t.get("coreFlow"), t.get("coreMaturityStage", "")),
          BAD_RECEIPT)
     base = {"agentStep", "engine", "proof"}
     if action == "deliver":
@@ -490,6 +490,7 @@ class Desk:
             need(t and type(rev) is int and rev == t["rev"], "请重新核对当前工作版本")
             need(not t.get("supersededBy"), "已有更新的部门任务包，旧版结果不可回传。")
             need(not t.get("mathPending"), "存在未核对算式，请先退回修订")
+            need(not t.get("releasedWithRisks"), "带挂账放行稿含未核销风险，不可作为正式部门结果包回传。")
             if t.get("collaborate"):
                 need(t["phase"] == "summary", "本部协作仅可从最终汇总卡回传")
                 root = self.rows[t["group"]]
@@ -810,7 +811,8 @@ class Desk:
                 self._interrupted(task, "stop", "本机负责人已终止并关闭本轮待办", "本机负责人", "stopped")
             self.touch(task)
             task["inboxDismissed"] = True
-            if task.get("summaryPaused"):
+            task.pop("releaseAuthorized", None)
+            if task.get("summaryPaused") and not (task["phase"] == "check" and task["state"] == "review"):
                 task["summaryPaused"] = False
                 task.pop("summaryAuthorization", None)
         return [t["id"] for t in sorted(members, key=lambda t: t.get("coreStep", 0))]
@@ -846,6 +848,7 @@ class Desk:
         root = None
         target = dict(coreTarget=spec.get("deliveryTarget")) if spec.get("deliveryTarget") else {}
         tier = dict(coreTaskTier=spec["taskTier"]) if spec.get("taskTier") else {}
+        maturity = dict(coreMaturityStage=spec["maturityStage"]) if spec.get("maturityStage") else {}
         for i, (part, phase) in enumerate(zip(spec["steps"], phases,strict=True)):
             role = team.ROLES[part["worker"]]
             sub = dict(coreSubtask=part["subtask"]) if part.get("subtask") else {}
@@ -867,7 +870,7 @@ class Desk:
                           coreExcluded=list(spec.get("excluded", [])),
                           coreAcceptance=spec["accept"], coreGoalRev=spec.get("goalRev"),
                           corePreview=spec.get("previewDigest"),coreSpecHash=spec.get("specHash"),
-                          **target, **frozen, **tier, **sub),
+                          **target, **frozen, **tier, **maturity, **sub),
             )
             need(card["id"] == ids[i], "核心工作卡顺序异常")
             if root is None:
@@ -1089,6 +1092,12 @@ class Desk:
         # A question is not a rejection. A lost supplemental reply must not erase
         # the pending decision or invalidate the previously delivered version.
         self.touch(t)
+        if t.get("coreRun") and t.get("phase") == "summary" and not _question_resume(t):
+            for dep in t.get("deps", ()):
+                check = self.rows.get(dep)
+                if check and check.get("phase") == "check" and check.get("releaseAuthorized"):
+                    self.touch(check)
+                    check.pop("releaseAuthorized", None)
         if (
             kind == "error" and (default == "failed" or crash) and t.get("coreRun")
             and t.get("agentState") and not t.get("pendingChoice")
@@ -1294,6 +1303,15 @@ class Desk:
                 t["resume_state"] = t["state"]
                 if op == "return":
                     need(t["phase"] != "plan", "调整整组方向请用新一轮委派，并引用当前计划。")
+                    t.pop("releaseAuthorized", None)
+                    t.pop("releasedWithRisks", None)
+                    if t["phase"] == "summary":
+                        # An explicit rewrite is a new delivery, even with the same review inputs.
+                        for dep in t["deps"]:
+                            check = self.rows[dep]
+                            if check["phase"] == "check" and check.get("releaseAuthorized"):
+                                self.touch(check)
+                                check.pop("releaseAuthorized")
                     affected = {t["id"]}
                     for sub in self.members(t):
                         if not affected.intersection(sub["deps"]):
@@ -1307,6 +1325,8 @@ class Desk:
                         self._cancel_question(sub)
                         sub["mode"] = "normal"
                         sub.pop("coreCorrection", None)
+                        sub.pop("releaseAuthorized", None)
+                        sub.pop("releasedWithRisks", None)
                         if sub["phase"] == "check":
                             sub["summaryPaused"] = False
                             sub.pop("summaryAuthorization", None)
@@ -1329,11 +1349,14 @@ class Desk:
                     m.pop("inboxDismissed", None)
         return [t["id"]]
 
-    def _continue_summary(self, check, confirmed):
+    def _continue_summary(self, check, confirmed, *, release_after_summary=False):
         need(confirmed is True, "继续汇总将使用额外模型额度，请明确确认")
+        # Older PMIC inbox dismissals cleared the pause bit but kept the review open.
+        pmic = bool(getattr(self, "slim_prior", False) and check.get("coreRun"))
         need(
-            check["phase"] == "check" and check["state"] == "review" and check.get("summaryPaused")
-            and check.get("open_findings") and check.get("pendingFixes") and current(check),
+            check["phase"] == "check" and check["state"] == "review" and check.get("open_findings")
+            and current(check)
+            and (pmic or (not release_after_summary and check.get("summaryPaused") and check.get("pendingFixes"))),
             "当前复核没有可继续的待定汇总",
         )
         self._packet_scope(check)
@@ -1344,18 +1367,26 @@ class Desk:
             "原工作已变化，请完成本轮重新核验",
         )
         summaries = [s for s in self.members(check) if s["phase"] == "summary" and check["id"] in s["deps"]]
+        eligible = ("waiting", "stopped") if pmic else ("waiting",)
         need(
-            len(summaries) == 1 and summaries[0]["state"] == "waiting"
+            len(summaries) == 1 and summaries[0]["state"] in eligible
             and not summaries[0].get("supersededBy") and not summaries[0].get("staleSource"),
             "对应汇总已变化，请先核对工作状态",
         )
+        summary = summaries[0]
+        if summary["state"] == "stopped":
+            self.log(summary, "retry", "负责人确认继续本轮汇总，恢复等待复核交付。", "本机负责人", "waiting")
         self.touch(check)
         check["summaryPaused"] = False
         check["summaryAuthorization"] = current(check)["version"]
+        if release_after_summary:
+            check["releaseAuthorized"] = check["summaryAuthorization"]
+            note = "本机负责人确认继续汇总，汇总算式通过后按当前阶段放行，保留未决项供后续核验。"
+        else:
+            check.pop("releaseAuthorized", None)
+            note = "本机负责人同意按本次复核额外运行一轮汇总。保留未决缺陷，不代表通过复核或工程签核。"
         self.log(
-            check, "continueSummary",
-            "本机负责人同意按本次复核额外运行一轮汇总。保留未决缺陷，不代表通过复核或工程签核。",
-            "本机负责人","done",source_versions=versions,summaryId=summaries[0]["id"],
+            check, "continueSummary", note, "本机负责人", "done", source_versions=versions, summaryId=summary["id"],
         )
 
     def _cancel_question(self, t):
@@ -1446,6 +1477,8 @@ class Desk:
         else:
             phase = t["phase"]
             target = "review" if phase in ("manual", "summary") and extra else "done"
+            math_pending = (any(row.get("status") != "pass" for row in checked_rows)
+                            if checked_rows is not None else t.get("mathPending"))
             if phase in ("check", "summary"):
                 self.touch(t)
                 t["reviewedVersions"] = self._versions(t)
@@ -1453,10 +1486,25 @@ class Desk:
                 unresolved = [self.rows[k] for k in t["deps"] if self.rows[k].get("open_findings")]
                 t["open_findings"] = bool(unresolved)
                 t["pendingFixes"] = {k:v for check in unresolved for k,v in check.get("pendingFixes",{}).items()}
-                if unresolved:
+                # Ordinary summaries (including automatic architecture continuation)
+                # do not carry the owner's explicit, version-bound release decision.
+                if (unresolved and getattr(self, "slim_prior", False) and not math_pending
+                        and not extra and "请你决定" not in msg
+                        and all(check["phase"] == "check" and check.get("releaseAuthorized")
+                                and check["releaseAuthorized"] == t["reviewedVersions"].get(check["id"])
+                                for check in unresolved)):
+                    t["releasedWithRisks"] = bool(unresolved)
+                    target = "approved"
+                elif unresolved:
                     target = "review"
                     items = "\n".join(k + " · " + v for k,v in t["pendingFixes"].items())
                     msg = "仍有未决缺陷。以下是带风险的汇总草稿，未经重新核验，不能作为工程签核。\n" + items + "\n\n" + msg
+                if target != "approved":
+                    for dep in t["deps"]:
+                        check = self.rows[dep]
+                        if check["phase"] == "check" and check.get("releaseAuthorized"):
+                            self.touch(check)
+                            check.pop("releaseAuthorized", None)
             math_fields={}
             if t.get("coreRun"):
                 math_fields["source_versions"] = self._versions(t)
@@ -1464,17 +1512,16 @@ class Desk:
                 if phase in ("manual", "summary"):
                     structured = team.core_result(r["text"])
                     # Architecture revisions track unresolved findings separately from actual decisions.
-                    if t.get("open_findings") and t.get("coreTarget") != "architecture":
-                        structured.update(needs_decision=True,decision="仍有未决缺陷，请先修订并独立复核。")
+                    if target != "approved" and t.get("open_findings") and t.get("coreTarget") != "architecture":
+                        structured.update(needs_decision=True, decision=structured.get("decision") or "仍有未决缺陷，请先修订并独立复核。")
                     math_fields["structured"] = structured
             if checked_rows is not None:
                 self.touch(t)
-                rows=checked_rows
-                t["mathPending"]=any(row.get("status")!="pass" for row in rows)
-                if rows:
-                    math_fields["checks"]=rows
-                if t["mathPending"] and phase!="work":
-                    target="review"
+                t["mathPending"] = math_pending
+                if checked_rows:
+                    math_fields["checks"] = checked_rows
+                if math_pending and phase != "work":
+                    target = "review"
             self.log(t, "result", msg, "", target, r["engine"], r["proof"], stamp,**math_fields)
             if phase == "plan":
                 self.add_jobs(t, extra, stamp)
@@ -1483,6 +1530,7 @@ class Desk:
                 t["pendingFixes"] = dict(extra)
                 t["summaryPaused"] = False
                 t.pop("summaryAuthorization", None)
+                t.pop("releaseAuthorized", None)
                 if extra and not t.get("mathPending"):
                     group = {k: self.rows[k] for k in t["deps"]}
                     if t["cycles"] == 0 and all(_can_correct(group[k]) for k in extra):
@@ -1532,7 +1580,7 @@ class Desk:
         t["runkey"] = ""
         t["mode"] = "normal"
 
-    def _correct_core(self, review, group, corrections):
+    def _correct_core(self, review, group, corrections, *, by="独立复核"):
         # If research changes, all dependent designs become invalid even if the
         # reviewer named only the research task. Rebuild them from fresh inputs.
         changed = set()
@@ -1548,7 +1596,7 @@ class Desk:
             if upstream and key in corrections:
                 card["coreCorrection"] = corrections[key]
             note = corrections.get(key, "所依赖的研究稿需修订，请按新版依据重新执行。")
-            self.log(card, "feedback", note, "独立复核", "waiting" if upstream else "queued",
+            self.log(card, "feedback", note, by, "waiting" if upstream else "queued",
                      from_id=review["id"])
 
     @staticmethod

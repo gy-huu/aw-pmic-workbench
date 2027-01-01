@@ -12,7 +12,7 @@ using Microsoft.Win32;
 
 internal sealed class PmicSetup : PmicDialog
 {
-    const string Title = "AW PMIC辅助工作台 V1.0 安装程序";
+    const string Title = "AW PMIC辅助工作台 V1.0 正式版 安装程序";
 
     private CheckBox Option(int y, string text, bool selected)
     {

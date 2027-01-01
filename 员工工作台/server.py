@@ -48,10 +48,10 @@ def _edition_marker(path, expected):
 CORE_ONLY = _edition_marker(ROOT.parent / "CORE_ONLY", b"aw.core.v1")
 PMIC_ONLY = _edition_marker(ROOT.parent / "PMIC_ONLY", b"aw.pmic.v1")
 PMIC_BRANDING = (
-    ("AW · 研发核心工作台 V1.3", "AW · PMIC辅助工作台 V1.0"),
-    ("AW 研发核心工作台 V1.3", "AW PMIC辅助工作台 V1.0"),
+    ("AW · 研发核心工作台 V1.3", "AW · PMIC辅助工作台 V1.0 正式版"),
+    ("AW 研发核心工作台 V1.3", "AW PMIC辅助工作台 V1.0 正式版"),
     ("AW 研发工作台", "AW PMIC辅助工作台"),
-    ("CORE / 1.3", "PMIC / 1.0"),
+    ("CORE / 1.3", "PMIC / 1.0 正式版"),
     ('<body class="aw-core">', '<body class="aw-core" data-edition="pmic">'),
     ("首次访问、服务重启或登录过期后，研发专用版请双击“打开核心工作台.cmd”。完整协同版可从“AW-Desk.exe”进入。",
      "首次访问、服务重启或登录过期后，请双击桌面「PMIC辅助工作台」图标或从右下角系统托盘打开工作台。"),
@@ -201,7 +201,7 @@ def handoff(desk, ident, rev):
     with desk.lock:
         t = desk.rows.get(ident)
         jobs.need(t and jobs.accepted(t) and str(t["rev"]) == rev, "工作版本有变化，请刷新后核对")
-        jobs.need(not t.get("mathPending") and not t.get("open_findings")
+        jobs.need(not t.get("mathPending") and not t.get("open_findings") and not t.get("releasedWithRisks")
                   and not t.get("collaborationScope") and not t.get("collaborate"),
                   "未决稿或本部协作材料不可作为普通交接单。")
         result = jobs.current(t)

@@ -664,7 +664,8 @@ def _runs(raw, project, nodes, budget):
                 coreDynamicRefs=dynamic,
                 sysReadAudit=audit,
                 needsReview=any(
-                    s.get(k) is True for k in ("open_findings", "mathPending", "summaryPaused", "needsReview")
+                    s.get(k) is True
+                    for k in ("open_findings", "mathPending", "summaryPaused", "releasedWithRisks", "needsReview")
                 ),
             )
             # core_jobs.metadata normally projects the resume state into followup alone.

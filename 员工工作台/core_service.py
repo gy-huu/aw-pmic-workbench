@@ -5,6 +5,7 @@ import collections
 from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext
 import copy
+from decimal import Decimal, DecimalException
 from functools import cache
 import hashlib
 import inspect
@@ -1536,7 +1537,7 @@ _GOAL_TOPICS = (
 )
 
 
-_CARD_FENCE = re.compile(r"```aw-cards\b(.*?)```", re.I | re.S)
+_CARD_FENCE = re.compile(r"(`{3,}|~{3,})aw-cards\b(.*?)\1", re.I | re.S)
 _CARD_KINDS = ("lesson", "decision", "counterexample", "rule", "evidence", "note")
 _CARD_SCHEMA = team.obj(cards=dict(team.array(team.obj(
     kind=team.string(enum=list(_CARD_KINDS)), title=team.string(minLength=1, maxLength=60),
@@ -1611,7 +1612,7 @@ def _table_prose(lines, *, for_cards=False, convert=True):
 
 def _split_into_small_cards(text, *, pmic_only=True):
     """Extract self-contained prose and simple engineering rows from the selection."""
-    text = re.sub(r"```.*?(?:```|\Z)", "", text, flags=re.S)
+    text = re.sub(r"(`{3,}|~{3,}).*?(?:\1|\Z)", "", text, flags=re.S)
     lines = text.splitlines()
     tables = _table_prose(lines, for_cards=True, convert=pmic_only)
     prose_lines = []
@@ -1667,7 +1668,7 @@ def _delivery_cards(detail, pmic_only, normalizer, *, allow_empty=False):
     text = _delivery_markdown(latest)
     for match in _CARD_FENCE.finditer(text):
         try:
-            rows = json.loads(match[1], object_pairs_hook=runner._unique_fields)
+            rows = json.loads(match[2], object_pairs_hook=runner._unique_fields)
         except (ValueError, RecursionError):
             continue
         if allow_empty and rows == []:
@@ -2471,16 +2472,102 @@ def current_result(task):
     return next((e for e in reversed(task.get("history", [])) if e.get("kind") == "result"), None)
 
 
+def _paused_review(members):
+    """Recognize a recoverable PMIC review even after a legacy inbox dismissal."""
+    final = members[-1]
+    if (final["phase"] != "summary" or final["state"] not in ("waiting", "stopped")
+            or final.get("staleSource") or final.get("supersededBy")):
+        return None
+    return next((m for m in members if m["phase"] == "check" and m["state"] == "review"
+                 and m.get("open_findings") and not m.get("staleSource") and not m.get("supersededBy")
+                 and m["id"] in final["deps"] and current_result(m)), None)
+
+
+def _task_needs_decision(task):
+    res = current_result(task)
+    if not res:
+        return ""
+    structured = res.get("structured") or {}
+    if task.get("needs_decision") or structured.get("needs_decision") or "请你决定" in res.get("text", ""):
+        decision = structured.get("decision")
+        if isinstance(decision, str) and decision.strip():
+            return decision.strip()
+        return "交付包含待拍板路线分歧，请核对正文后裁决。"
+    return ""
+
+
+def _decision_broken(members, paused):
+    final = members[-1]
+    for m in members:
+        if m["state"] in ("failed", "blocked"):
+            return True
+        if m["state"] == "stopped" and not (paused and m is final):
+            return True
+    return False
+
+
+def _m4_blocked(members):
+    return members[0].get("coreMaturityStage") == "m4" and any(
+        m.get("open_findings") or m.get("mathPending") or bool(_task_needs_decision(m)) for m in members)
+
+
+def _failed_calculations(task):
+    if task.get("mathPending"):
+        for row in (current_result(task) or {}).get("checks", ()):
+            if row.get("status") != "pass":
+                yield row
+
+
+def _calculation_detail(row):
+    label = row.get("label") or "算式"
+    if row.get("computed") is None:
+        return f"{label}：{row.get('message') or '算式无效，请核对输入与单位。'}"
+    unit = row.get("unit") or ""
+    return f"{label}：申报 {row.get('claimed')} {unit}，复算 {row['computed']} {unit}。"
+
+
 def _card_source_job(card):
     source = card.get("sourceKey", "")
     return source.split("|", 2)[1] if source.startswith("job|") else ""
 
 
-_REPORT_FENCE = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.S)
+_REPORT_FENCE = re.compile(r"(`{3,}|~{3,}).*?(?:\1|\Z)", re.S)
 _NEXT_STEP = re.compile(r"(?:[一二三四五六七八九十]+、\s*)?(?:建议下一步|下一步建议|后续推进建议|下一步工作|后续验证建议)"
                         r"\s*(?:[：:]\s*(.*))?")
 _SENTENCE_END = re.compile(r"(?<=[。！？!?])\s*|(?<=\.)\s+")
 _INLINE_MARKUP = re.compile(r"\*\*|__|`")
+_RISK_PREAMBLE = re.compile(r"\A\s*仍有未决缺陷。以下是带风险的汇总草稿[^\n]*(?:\n|\Z)")
+_RISK_ROW = re.compile(r"[ \t]*W-\d+[ \t]*·")
+_STEP_SUMMARY = re.compile(r"【(?:本岗交接摘要|本方案指标与代价摘要)】[：:\s]*(.*)")
+_STANCE = re.compile(r"【建议方向[：:]\s*(直接放行|打回修订)\s*】")
+_DEFERRED = re.compile(r"^(?:【)?(?:挂账假设与下轮验证项|挂账假设|未决项)(?:】)?[：:\s]*(.*)")
+_CRITICAL_FAULT = re.compile(r"关键断点|主通路失效|标称[^。\n]*失效|违反硬边界|耐压超限|直通|正反馈|"
+                             r"\d+(?:\.\d+)?\s*倍换算|差\s*\d+(?:\.\d+)?\s*倍")
+
+
+def _without_risk_preamble(text):
+    if not (header := _RISK_PREAMBLE.match(text)):
+        return text
+    rest = text[header.end():].lstrip()
+    if _RISK_ROW.match(rest):
+        # Multiple fixes for the same card are joined with single newlines.
+        # The queue puts a blank line between this list and the actual draft.
+        if separator := re.search(r"\n[ \t\r]*\n", rest):
+            return rest[separator.end():]
+        while _RISK_ROW.match(rest):
+            rest = rest.partition("\n")[2]
+    return rest
+
+
+def _large_calc_error(row):
+    # The independently recomputed value is the reference. Avoid rounding
+    # the 5% boundary by converting engineering notation directly to Decimal.
+    try:
+        claimed, computed = (Decimal(str(row[key]).replace("−", "-")) for key in ("claimed", "computed"))
+        return (claimed.is_finite() and computed.is_finite() and claimed != computed
+                and abs(claimed - computed) * 20 >= abs(computed))
+    except (KeyError, DecimalException):
+        return False
 
 
 def _plain_milestone_line(line):
@@ -3241,12 +3328,17 @@ class CoreService:
         latest["blockCount"] = len(blocks)
 
     def _milestone_text(self, text, limit, *source_lines):
+        # A nested JSON title can contain a decoded lone surrogate or bidi
+        # control even though the outer result itself was valid UTF-8.
+        if core_store._BAD.search(text):
+            return ""
         text = " ".join(text.split())
         # Formatting can hide path boundaries or change a key containing "__".
         # Check original, rendered and space-delimited forms before clipping.
         variants = (text, *source_lines)
-        if "/" in text:
-            variants += tuple(_INLINE_MARKUP.sub(" ", s) for s in variants if _INLINE_MARKUP.search(s))
+        if "/" in text or "%" in text:
+            variants += tuple(_INLINE_MARKUP.sub(" ", s).replace("】", "】 ") for s in variants
+                              if "】" in s or _INLINE_MARKUP.search(s))
         if not text or self._unsafe_state_snippet(variants):
             return ""
         clipped, shortened = _clip_spec_text(text, limit)
@@ -3272,6 +3364,8 @@ class CoreService:
 
     def _extract_conclusion_brief(self, text):
         prose, sources, table_row = [], [], ""
+        if self.pmic_only:
+            text = _without_risk_preamble(text)
         for raw in _REPORT_FENCE.sub("\n", text).splitlines():
             line = _plain_milestone_line(raw)
             label = line.lstrip("# ").strip()
@@ -3336,6 +3430,220 @@ class CoreService:
             nextStep=next_step,
             producedCardCount=sum(card_counts[key] for key in {r["id"] for r in run["steps"]}),
         )
+
+    def _step_brief(self, prose):
+        pending = False
+        for raw in prose.splitlines():
+            line = _plain_milestone_line(raw).lstrip("# ")
+            if not line:
+                continue
+            if match := _STEP_SUMMARY.search(line):
+                line = match[1].strip()
+                pending = True
+            if line and (pending or _STANCE.match(line)) and not re.fullmatch(r"[\s|:-]+", line):
+                return self._milestone_text(line, 119, raw)
+        conclusion = self._extract_conclusion_brief(prose)
+        return self._milestone_text(_SENTENCE_END.split(conclusion, 1)[0], 119)
+
+    def _draft_titles(self, text):
+        titles = []
+        for match in _CARD_FENCE.finditer(text):
+            try:
+                rows = json.loads(match[2], object_pairs_hook=runner._unique_fields)
+            except (ValueError, RecursionError):
+                continue
+            if type(rows) is not list:
+                continue
+            if rows == []:
+                return []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if "body" in row:
+                    valid = _small_cards([row], self.pmic_only)
+                    if not valid:
+                        continue
+                    raw_title = valid[0]["title"]
+                elif isinstance(row.get("title"), str):
+                    raw_title = row["title"]
+                else:
+                    continue
+                title = self._milestone_text(raw_title, 71)
+                if title:
+                    titles.append(title)
+                if len(titles) == 3:
+                    break
+            if titles:
+                break
+        return titles
+
+    def _decision_blockers(self, members, review):
+        by_id = {m["id"]: m for m in members}
+        minor_review = "暂无必须交由工程师选择的方向分歧" in review or "不改变该备选" in review
+        grouped = {}
+
+        def add(task, reason, calc=None, force_major=False):
+            key = task["id"]
+            subject = task.get("coreSubtask") or task["title"]
+            major = force_major or (not minor_review and (_CRITICAL_FAULT.search(reason) or (
+                calc and "备选" not in subject and "备选" not in reason and _large_calc_error(calc))))
+            detail = self._milestone_text(reason, 320) or "原文包含私有资料，请在本机核对。"
+            title = self._milestone_text(subject, 72) or key
+            sentences = " ".join(s for s in _SENTENCE_END.split(detail, 2)[:2] if s) or detail
+            summary = self._milestone_text(sentences, 130)
+            entry = grouped.get(key)
+            if entry is None:
+                grouped[key] = dict(stepId=key, stepTitle=title, severity="major" if major else "minor",
+                                    summary=summary, details=[detail])
+            else:
+                if major and entry["severity"] != "major":
+                    entry["severity"] = "major"
+                    entry["summary"] = summary
+                elif not entry["summary"]:
+                    entry["summary"] = summary
+                if detail not in entry["details"]:
+                    entry["details"].append(detail)
+
+        for m in members:
+            if m["phase"] in ("check", "summary"):
+                for key, reason in (m.get("pendingFixes") or {}).items():
+                    if key in by_id and isinstance(reason, str):
+                        add(by_id[key], reason)
+            if m.get("mathPending"):
+                failed = list(_failed_calculations(m))
+                for row in failed:
+                    add(m, _calculation_detail(row), row)
+                if not failed:
+                    add(m, "算式尚未通过复算，请核对原始输入。")
+            if m["phase"] in ("summary", "manual") and (decision := _task_needs_decision(m)):
+                if not (m.get("open_findings") and decision == "仍有未决缺陷，请先修订并独立复核。"):
+                    add(m, decision, force_major=True)
+        out = []
+        for entry in grouped.values():
+            joined = " ".join(entry.pop("details"))
+            entry["detail"] = self._milestone_text(joined, 420) or "原文包含私有资料，请在本机核对。"
+            out.append(entry)
+        return sorted(out, key=lambda b: b["severity"] != "major")[:6]
+
+    def _deferred_items(self, reports, next_step, blockers):
+        items = []
+        for text in reports:
+            section = False
+            for raw in text.splitlines():
+                line = _plain_milestone_line(raw.lstrip("# "))
+                if not line:
+                    continue
+                if match := _DEFERRED.match(line):
+                    section = not match[1] or line.startswith("挂账假设与下轮验证项")
+                    line = match[1].strip()
+                elif not section or re.match(r"^\s*(?:#|【|W-\d+\s*·)", raw) or _NEXT_STEP.fullmatch(line):
+                    section = False
+                    continue
+                if not line or line.rstrip("。") in ("无", "暂无") or "|" in line:
+                    continue
+                item = self._milestone_text(_SENTENCE_END.split(line, 1)[0], 119, raw)
+                if item and item not in items:
+                    items.append(item)
+                    if len(items) == 5:
+                        return items
+        if next_step:
+            items.append(next_step)
+        return list(dict.fromkeys(items))[:5]
+
+    def _decision_desk(self, run, members):
+        stage = run["maturityStage"] or ("m1" if run["flow"] in ("design", "technical") else "")
+        final = members[-1]
+        delivered = 0
+        titles = []
+        reports = []
+        explicit = review = ""
+        for row, m in zip(run["steps"], members):
+            result = current_result(m) or {}
+            delivered += bool(result)
+            checks = result.get("checks") or []
+            text = result.get("text", "")
+            prose = _REPORT_FENCE.sub("\n", _without_risk_preamble(text))
+            row.update(calcTotal=len(checks), calcPassed=sum(c.get("status") == "pass" for c in checks),
+                       brief=self._step_brief(prose))
+            reports.append(prose)
+            if m["phase"] in ("summary", "manual"):
+                titles = self._draft_titles(text)
+            if m["phase"] == "check":
+                review = prose
+            if m["phase"] in ("check", "summary") and not explicit and (label := _STANCE.search(prose)):
+                explicit = "release" if label[1] == "直接放行" else "return"
+        total = sum(r["calcTotal"] for r in run["steps"])
+        passed = sum(r["calcPassed"] for r in run["steps"])
+        arithmetic = f"算式 {passed}/{total} 通过" if total else "未附可复算算式"
+        completed = [f"已交付 {delivered}/{len(members)} 步", arithmetic]
+        if titles:
+            completed.append(f"已备好 {len(titles)} 张候选经验卡")
+        elif run["deliveryTarget"] == "architecture" and current_result(final):
+            completed.append("已生成项目架构稿")
+        blockers = self._decision_blockers(members, review)
+        busy = self._decision_busy(members)
+        paused = _paused_review(members)
+        broken = _decision_broken(members, paused)
+        needs = (not run["stale"] and not busy and not broken and final["state"] != "approved"
+                 and (bool(paused) or run["summaryPaused"] or run["state"] == "review" or any(
+                     m.get("open_findings") or m.get("mathPending") or bool(_task_needs_decision(m)) for m in members
+                     if m["state"] in ("done", "review"))))
+        mode = ""
+        can_queue = not self.desk.shutdown and self.desk.core_enabled
+        m4_hold = _m4_blocked(members)
+        if needs and not m4_hold:
+            if paused:
+                mode = "continue_and_approve" if can_queue else ""
+            elif final["state"] in ("review", "done") and current_result(final):
+                mode = "approve_now"
+        work_members = [m for m in members if m["phase"] == "work"]
+        can_return = (needs and can_queue and not any(m["state"] == "approved" for m in members)
+                      and bool(work_members)
+                      and all(m["state"] in ("done", "review") and current_result(m) for m in work_members))
+        if run["state"] == "asking":
+            stance, label, reason = "choice", "请先答复执行岗", "选定输入条件后可继续本轮。"
+        elif run["stale"] or broken or run["state"] in ("failed", "blocked", "stopped"):
+            stance, label = "retry", "建议核对依据后重试"
+            reason = run["humanReason"] or "本轮执行中断，请核对未完成的步骤。"
+        elif busy:
+            stance, label, reason = "running", "本轮执行中", "等待执行与复核完成。"
+        elif needs:
+            major = blockers and blockers[0]["severity"] == "major"
+            stance = explicit or ("return" if major else "release")
+            if m4_hold or (stage == "m4" and blockers):
+                stance = "return"
+            if stance == "return":
+                issue = blockers[0] if blockers else None
+                label = "建议打回修订"
+                if issue:
+                    work_issue = any(m["phase"] == "work" and m["id"] == issue["stepId"] for m in members)
+                    label = (f"建议打回 {issue['stepId']} 修订" if work_issue
+                             else f"建议核对 {issue['stepId']} 的复算偏差")
+                reason = issue["summary"] if issue else "请核对本轮复核意见，修订后重新验证主通路。"
+                if stage == "m4":
+                    reason = "M4 后仿签核须先清零未决项。" + reason
+            elif major:
+                label = "复核建议放行，仍有重大偏差"
+                reason = f"{arithmetic}，放行前请核实 {blockers[0]['stepId']} 的风险。"
+            else:
+                label = "建议直接放行" + ("（次要偏差与待测假设挂账下轮）" if blockers else "")
+                reason = arithmetic + ("，复核建议按当前阶段放行。" if explicit
+                                       else "，未发现阻断主路线的明确缺陷，待核项留至下轮验证。")
+        else:
+            stance = "done"
+            label = "本轮已放行" if final["state"] == "approved" else "本轮已交付"
+            reason = arithmetic + ("，仍有挂账项需跟踪。" if blockers else "，请按原始工况复核。")
+        next_stage = stage
+        if run["state"] in ("done", "approved"):
+            next_stage = {"m1": "m2", "m2": "m3", "m3": "m4"}.get(stage, stage)
+        headline = run["conclusionBrief"] or next(
+            (s["brief"] for s in reversed(run["steps"]) if s["brief"]), run["milestoneTitle"])
+        return dict(stage=stage, stageExplicit=bool(run["maturityStage"]), needsDecision=needs, stance=stance,
+                    stanceLabel=label, stanceReason=self._milestone_text(reason, 180), calcTotal=total, calcPassed=passed,
+                    headline=headline, completed=completed, blockers=blockers,
+                    deferred=self._deferred_items(reversed(reports), run["nextStep"], blockers),
+                    draftCardTitles=titles, canRelease=bool(mode), releaseMode=mode,
+                    canReturnFixes=can_return, recommendedNextStage=next_stage)
 
     def _retry_inputs_ready(self, task):
         return all((dep := self.desk.rows.get(key)) and dep["state"] in TERMINALS and current_result(dep) is not None
@@ -3473,9 +3781,13 @@ class CoreService:
             )
             if self.pmic_only:
                 members = [self.desk.rows[r["id"]] for r in rows]
+                if not paused and (recovered := _paused_review(members)):
+                    out[-1].update(summaryPaused=True, pausedCheckId=recovered["id"], pausedCheckRev=recovered["rev"])
+                out[-1]["maturityStage"] = first.get("coreMaturityStage") or ""
                 out[-1]["dismissed"] = bool(members and all(t.get("inboxDismissed") for t in members))
                 out[-1]["humanReason"] = self._run_human_reason(out[-1], members, view, lookup, guard)
                 self._run_milestone(out[-1], card_counts)
+                out[-1]["decisionDesk"] = self._decision_desk(out[-1], members)
         return sorted(out, key=lambda x: (x["created"], int(x["steps"][0]["id"][2:])), reverse=True)
 
     def _cross_project_runs(self, projects):
@@ -3659,9 +3971,11 @@ class CoreService:
                     _ingest_profile(advisory, routing=models["routing"], fast_model=fast_model)
                 ) if advisory else ""
                 snapshot.extend((data["ingestReady"], data["ingestModel"], data["assistantModel"]))
-                # Closing a terminal inbox item changes no step revision.
+                # Closing the inbox or clearing a finished worker's active slot
+                # can change the available decisions without a new step revision.
                 snapshot.append([(r["milestoneTitle"], r["producedCardCount"], r["conclusionBrief"], r["nextStep"],
-                                  r["dismissed"], r["humanReason"], [s["canRefreshRetry"] for s in r["steps"]])
+                                  r["dismissed"], r["humanReason"], r["decisionDesk"],
+                                  [(s["canRefreshRetry"], s["brief"]) for s in r["steps"]])
                                  for r in runs])
             # Keep the local snapshot consistent with its stamp even during an unlocked model reply.
             assist = self.pmic_assist
@@ -5210,7 +5524,7 @@ class CoreService:
         return result
 
     def _choose(self, d):
-        fields = SPEC_FIELDS | {"replacesRunId"} if self.pmic_only else SPEC_FIELDS
+        fields = SPEC_FIELDS | {"replacesRunId", "maturityStage"} if self.pmic_only else SPEC_FIELDS
         need(type(d) is dict and set(d) <= fields, "工作范围有未知参数。")
         if "replacesRunId" in d:
             need(d["replacesRunId"] == "" or core_jobs.match(core_jobs.RUN, d["replacesRunId"]),
@@ -5225,6 +5539,9 @@ class CoreService:
         task = plain(d.get("task"), 12000 if assigned else 4000)
         accept = plain(d.get("accept", ""), 2000 if assigned else 1500, False)
         flow = d.get("flow", "design")
+        stage = d.get("maturityStage", "")
+        need(stage == "" or (type(stage) is str and stage in core_jobs.MATURITY_STAGES and flow != "distill"),
+             "迭代阶段设置无效，整理意见不适用迭代阶段。")
         target = d.get("deliveryTarget")
         if "deliveryTarget" in d:
             need(target is not None, "产出归宿设置无效")
@@ -5395,6 +5712,8 @@ class CoreService:
         contracts = {}
         embedded = "demandId" in d and task.endswith("\n回验条件\n" + accept)
         context_task = task + ("\n本轮验收要求 " + accept if accept and not embedded else "")
+        if d.get("maturityStage"):
+            context_task += "\n迭代阶段 " + d["maturityStage"]
         lookup = {c["id"]: c for c in view["cards"]}
         revisions = _check_include_revisions(lookup, d, require_personal=self.pmic_only)
         blockers = []
@@ -5565,6 +5884,8 @@ class CoreService:
             model=model,
             enabled=self.desk.core_enabled,
         )
+        if self.pmic_only:
+            result["maturityStage"] = d.get("maturityStage", "")
         try:
             return self._protect_material(result)
         except model_router.VaultUnavailable:
@@ -5634,6 +5955,8 @@ class CoreService:
             }
             if pack.get("taskTier"):
                 spec["taskTier"] = pack["taskTier"]
+            if pack.get("maturityStage"):
+                spec["maturityStage"] = pack["maturityStage"]
             if "basis" in selected:
                 spec["basis"] = selected["basis"]
             if "demandId" in selected:
@@ -5668,6 +5991,127 @@ class CoreService:
                 ids = self.desk.change(lambda: self.desk._dismiss_core(members), receipt=receipt)
             return dict(ok=True, runId=run_id, ids=ids)
 
+    def _decision_busy(self, members):
+        return any(m["state"] in ("running", "queued", "asking") or m["id"] in self.desk.active
+                   or m["id"] in self.desk._pending or _is_followup_failure(m) for m in members)
+
+    def _return_run_fixes(self, members, targets, note):
+        check = next(m for m in members if m["phase"] == "check")
+        group = {m["id"]: m for m in members if m["phase"] == "work"}
+        corrections = {}
+        affected = set()
+        for m in members:
+            key = m["id"]
+            if key in targets:
+                parts = [note, (check.get("pendingFixes") or {}).get(key)]
+                parts.extend(_calculation_detail(row) for row in _failed_calculations(m))
+                corrections[key] = "\n".join(dict.fromkeys(p for p in parts if p)) or "请按本轮复核意见修订并复算。"
+            if key in targets or affected.intersection(m["deps"]):
+                affected.add(key)
+                for field in ("summaryPaused", "summaryAuthorization", "releaseAuthorized", "releasedWithRisks",
+                              "coreCorrection", "reviewedVersions", "open_findings", "mathPending", "pendingFixes",
+                              "resume_state"):
+                    m.pop(field, None)
+        # The queue also invalidates dependent copies and rebuilds all branches
+        # downstream of a returned research step, retaining their individual notes.
+        self.desk._correct_core(check, group, corrections, by="本机负责人")
+        self.desk._invalidate_references(affected - group.keys())
+        for m in members:
+            if m["phase"] in ("check", "summary"):
+                self.desk.cancel(m)
+                self.desk._cancel_question(m)
+                m["mode"] = "normal"
+                self.desk.log(m, "feedback", "执行岗按负责人意见修订，等待重新复核。", "本机负责人", "waiting")
+        return dict(ok=True, mode="returned", ids=list(corrections))
+
+    def _resolve_run_decision(self, pid, d):
+        need(self.pmic_only and set(d) <= {"action", "projectId", "runId", "decision", "targetStepIds",
+                                          "note", "confirmed", "requestId"}
+             and core_jobs.match(core_jobs.PROJECT, pid) and core_jobs.match(core_jobs.RUN, d.get("runId")),
+             "请选择当前项目的工作轮次。")
+        need(d.get("confirmed") is True, "请明确确认本轮放行或退回修订。")
+        decision = d.get("decision")
+        need(decision in ("release", "return_fixes"), "请指定放行或退回修订。")
+        selected = d.get("targetStepIds", [])
+        need(type(selected) is list and all(type(key) is str for key in selected)
+             and len(set(selected)) == len(selected), "请指定不重复的执行步骤编号。")
+        note = plain(d.get("note", ""), 3000, required=False)
+        need(not core_export._private_material(note), "退回意见或放行备注含私有资料，请先脱敏。")
+        req = request_uuid(d.get("requestId"))
+        receipt = ("decision:" + req.hex, core_jobs.fingerprint({k: v for k, v in d.items() if k != "requestId"}))
+        with self.desk.lock:
+            self._ensure_task_access(pid)
+            members = sorted((self.desk.rows[k] for k in self.desk._core_groups.get(d["runId"], ())),
+                             key=lambda m: m["coreStep"])
+            need(members and all(m.get("coreProject") == pid for m in members), "未找到该项目的工作轮次。")
+            final = members[-1]
+            if (prior := self.desk.replay_request(receipt)) is not None:
+                # Queue decisions and their derived drafts live in separate stores.
+                # A retry can repair a failed delivery without repeating the vote.
+                if (prior.get("mode") in ("approve_now", "continue_and_approve") and final["state"] == "approved"
+                        and final["id"] in self.failures.get(pid, {})):
+                    self.on_delivery(final["id"])
+                return prior
+            need(not any(m.get("staleSource") or m.get("supersededBy") for m in members),
+                 "本轮依据已失效或被替代，请按最新依据重新派工。")
+            need(not self._decision_busy(members), "本轮仍有步骤在执行、排队或等待答复，请稍后再试。")
+            paused = _paused_review(members)
+            need(not _decision_broken(members, paused), "本轮存在失败、已停止或受阻的步骤，请先重试失败步骤或另开一轮。")
+            if decision == "release":
+                need(not _m4_blocked(members), "M4 后仿签核阶段须先清零全部未决缺陷与算式偏差后方可放行。")
+                need(paused or (final["phase"] in ("summary", "manual", "check")
+                                and final["state"] in ("review", "done") and current_result(final)),
+                     "当前没有可放行的复核或末步交付。")
+                targets = [paused or final]
+            else:
+                need(not any(m["state"] == "approved" for m in members), "已有步骤放行，请另开一轮修订。")
+                work_members = [m for m in members if m["phase"] == "work"]
+                need(work_members and all(m["state"] in ("done", "review") and current_result(m) for m in work_members),
+                     "请先完成本轮全部并行执行步骤后再打回重核。")
+                work = {m["id"]: m for m in work_members}
+                fixes = {key for m in members if m["phase"] == "check" for key in (m.get("pendingFixes") or {})}
+                need(all(key in work for key in selected), "只能退回本轮已有交付的执行步骤。")
+                requested = set(selected) or fixes | {key for key, m in work.items() if m.get("mathPending")}
+                targets = [m for key, m in work.items() if key in requested]
+                need(targets, "请指定要打回修订的执行步骤。")
+            if paused or decision == "return_fixes":
+                need(not self.desk.shutdown and self.desk.core_enabled, "服务正在退出或执行已禁用。")
+            # A paused summary is deliberately not runnable. Check the actual
+            # review or work targets before entering the queue transaction.
+            for target in targets:
+                if conflict := self.desk._core_conflict(target):
+                    self.desk.change(lambda: self.desk._invalidate_core(target, conflict))
+                    raise ValueError(conflict)
+            refreshing = [m for m in members if decision == "return_fixes" or _generating_delivery(m)
+                          or m["state"] in ("failed", "stopped")]
+            if refreshing:
+                view = self._live_view(pid)[0]
+                _, codes = self._project_pdk_guard(pid)
+                guard = mandatory(view, pmic_only=True, local_only_codes=codes)
+                need(all(m.get("coreGuard") == guard for m in refreshing),
+                     "常驻规则或固定依据已变化，请按最新依据重试。")
+
+            def commit():
+                for m in members:
+                    self.desk.touch(m)
+                    m.pop("inboxDismissed", None)
+                if decision == "return_fixes":
+                    return self._return_run_fixes(members, {m["id"] for m in targets}, note)
+                if paused:
+                    self.desk._continue_summary(paused, True, release_after_summary=True)
+                    return dict(ok=True, mode="continue_and_approve", ids=[paused["id"], final["id"]])
+                final["releasedWithRisks"] = bool(final.get("open_findings") or _task_needs_decision(final)
+                                                   or any(m.get("mathPending") for m in members))
+                self.desk.log(final, "approve", note or "负责人确认按当前阶段宽容度放行，未决项转入后续迭代挂账核销",
+                              "本机负责人", "approved")
+                return dict(ok=True, mode="approve_now", ids=[final["id"]])
+
+            result = self.desk.change(commit, receipt=receipt)
+            self.failures.get(pid, {}).pop(final["id"], None)
+            if result["mode"] == "approve_now":
+                self.on_delivery(final["id"])
+            return result
+
     def _refresh_contexts(self, t, members, affected, view, lookup, target, local_codes):
         pid = t["coreProject"]
         arch = self._module_architecture(view, t.get("coreFlow"), t.get("coreTaskTier"), local_codes)
@@ -5681,6 +6125,8 @@ class CoreService:
             embedded = bool(m.get("coreDemand") and accept and task.endswith("\n回验条件\n" + accept))
             if accept and not embedded:
                 task += "\n本轮验收要求 " + accept
+            if m.get("coreMaturityStage"):
+                task += "\n迭代阶段 " + m["coreMaturityStage"]
             if drawing:
                 task += "\n" + drawing
             subtask = m.get("coreSubtask") or ""
@@ -5802,6 +6248,9 @@ class CoreService:
                     self.desk.touch(m)
                     m.pop("staleSource", None)
                     m.pop("inboxDismissed", None)
+                    # An upstream review may be reused, but its release did not
+                    # authorize a summary regenerated against a new context.
+                    m.pop("releaseAuthorized", None)
                     m["coreGuard"] = guard
                     m["coreGoalRev"] = view["project"]["rev"]
                     if m["id"] in affected:
@@ -5814,6 +6263,7 @@ class CoreService:
                         m["mode"] = "normal"
                         m["cycles"] = 0
                         for flag in ("coreCorrection", "coreDynamicRefs", "summaryAuthorization", "summaryPaused",
+                                     "releasedWithRisks",
                                      "resume_state", "open_findings", "pendingFixes", "reviewedVersions", "mathPending"):
                             m.pop(flag, None)
                         m["coreContext"] = pack["text"]
@@ -6245,12 +6695,17 @@ class CoreService:
             architecture = t.get("coreTarget") == "architecture"
             if not res or t.get("staleSource") or t.get("supersededBy"):
                 return
-            if t["state"] not in TERMINALS and not (architecture and t["state"] == "review"):
+            # Only the explicit run decision authorizes collection with outstanding
+            # findings. A traditional "approve" merely acknowledges receipt.
+            released = self.pmic_only and (t.get("releasedWithRisks")
+                                           or ("releasedWithRisks" in t and t["state"] == "approved"))
+            if t["state"] not in TERMINALS and not ((architecture or released) and t["state"] == "review"):
                 return
-            if not architecture and (t.get("open_findings") or t.get("mathPending")):
+            if not architecture and not released and (t.get("open_findings") or t.get("mathPending")):
                 return
-            if not architecture and (t.get("needs_decision") or "请你决定" in res["text"]
-                                     or (res.get("structured") or {}).get("needs_decision")):
+            if not architecture and not released and (
+                    t.get("needs_decision") or "请你决定" in res["text"]
+                    or (res.get("structured") or {}).get("needs_decision")):
                 self.failures.setdefault(pid, {})[tid] = (
                     "该稿仍含待决内容。接收材料不代表决定已生效，请另存实际决定卡，再按新版发起一轮。"
                 )
@@ -6258,10 +6713,11 @@ class CoreService:
             try:
                 if architecture:
                     self._save_run_architecture(t)
-                elif t.get("coreTarget") == "cards":
+                elif t.get("coreTarget") == "cards" or (released and t.get("releasedWithRisks")):
                     self._collect_cards(t, seen, allow_empty=self.pmic_only)
                 else:
                     self._collect(pid, tid, automatic=True)
+                self.failures.get(pid, {}).pop(tid, None)
             except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
                 self.failures.setdefault(pid, {})[tid] = (
                     "本次成果尚未整理成功。保留原卡，可从工作记录重试收录。"
@@ -6699,6 +7155,8 @@ class CoreService:
                 return dict(ok=True, gemini={k: status[k] for k in ("configured", "source")})
         self.router.protect(d, allow_unreadable=action in ("saveModelRouting", "setModelRouting", "collabClearCorruptKeys"))
         if self.pmic_only:
+            if action == "resolveRunDecision":
+                return self._resolve_run_decision(pid, d)
             if action == "dismissRun":
                 return self._dismiss_run(pid, d)
             if action == "refreshAndRetryStep":

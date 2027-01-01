@@ -6,7 +6,7 @@
   const MIN_CONTEXT_BUDGET = 800;
   const MAX_CONTEXT_BUDGET = 32000;
   const DEFAULT_CONTEXT_BUDGET = pmic ? 16000 : 3200;
-  if (pmic) document.title = 'AW · PMIC辅助工作台 V1.0';
+  if (pmic) document.title = 'AW · PMIC辅助工作台 V1.0 正式版';
   const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
   const themes = { system: '跟随系统', light: '浅色', dark: '深色' };
   let theme = 'system';
@@ -91,6 +91,17 @@
     stale: '需复查',
   };
   const flows = { design: '技术与研发', technical: '技术预研', distill: '整理意见' };
+  const maturityStages = {
+    m1: ['M1 初版破局', '只抓主拓扑与一阶指标 · 未定负载/寄生自动挂账不打断', '高宽容'],
+    m2: ['M2 内部与 PVT', '细化子支路衔接、偏置失配与极限 PVT 角落裕量', '中宽容'],
+    m3: ['M3 接口联调', '核销上下游真实扇出阻抗、阈值与启动/保护时序握手', '严接口'],
+    m4: ['M4 后仿签核', '版图 PEX 寄生回代、热电 SOA 与全部挂账清零签核', '零宽容'],
+  };
+  function maturityOf(r) {
+    if (r.flow === 'distill') return '';
+    const stage = r.maturityStage || r.decisionDesk?.stage || 'm1';
+    return Object.hasOwn(maturityStages, stage) ? stage : 'm1';
+  }
   const roleIds = ['architect', 'design', 'layout', 'rd_budget', 'rd_interface', 'rd_floorplan', 'rd_interconnect'];
   const tierLabels = {
     system: 'L1 系统级 · 行为级模型锁框 → 模块并行',
@@ -145,7 +156,7 @@
     'teamCoSync', 'teamPublish', 'teamCard', 'teamCommand', 'teamNew', 'teamAI', 'teamAdoptSketch',
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamRetarget', 'teamTakeoverReq', 'teamTakeoverDecide',
     ...(pmic ? ['relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
-      'dismissRun', 'refreshRetryStep', 'openCompactChecklists',
+      'dismissRun', 'refreshRetryStep', 'openCompactChecklists', 'advanceMaturityRun', 'releaseRunDecision', 'returnRunFixes',
       'adoptVerdictSandbox', 'continueWinnerRun', 'captureVerdictCounterexamples', 'promoteSandboxBaseline', 'switchSandboxToProposal',
       'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
   ]);
@@ -4439,7 +4450,8 @@
       if (item.state === 'proposed') items.push({ kind: 'review', source: 'drawing', item });
     }
     for (const r of state.runs) {
-      if ((['failed', 'blocked'].includes(r.state) || (pmic && r.summaryPaused)) && !(pmic && r.dismissed))
+      if ((['failed', 'blocked'].includes(r.state) || (pmic && (r.summaryPaused ||
+          (r.decisionDesk?.needsDecision && !r.steps.some((s) => s.state === 'asking' && s.pendingChoice))))) && !(pmic && r.dismissed))
         items.push({ kind: 'run', source: 'ai', run: r });
     }
     if (pmic) {
@@ -4510,12 +4522,19 @@
       buttons += btn('reviewOpen', '审阅', item.id, 'plain mini');
     } else {
       urgency = pmic && r.summaryPaused ? '汇总暂停' : labels[r.state];
-      title = clamp(r.task, key, 2, 'h3', '');
-      detail = (pmic && r.humanReason) || r.reasons?.[0] || flows[r.flow];
+      if (pmic && kind === 'run') {
+        const stage = maturityOf(r), desk = r.decisionDesk;
+        title = titleLink('run', milestoneTitle(r), r.id, 'inbox') + (stage ? tag(maturityStages[stage][0], 'info') : '');
+        detail = r.humanReason || (desk?.needsDecision && desk.stanceLabel &&
+          (desk.stanceLabel + (desk.stanceReason ? ' · ' + desk.stanceReason : ''))) || r.reasons?.[0] || flows[r.flow];
+      } else {
+        title = clamp(r.task, key, 2, 'h3', '');
+        detail = r.reasons?.[0] || flows[r.flow];
+      }
       const refreshStep = pmic && !projectReadOnly() ? r.steps?.find((s) => s.canRefreshRetry) : null;
       if (refreshStep) buttons += refreshRetryButton(refreshStep, r, '↻ 按最新依据重试');
-      buttons += btn('run', '查看工作', r.id, 'mini');
-      if (pmic && !projectReadOnly() && !r.dismissed && (['failed', 'blocked'].includes(r.state) || r.stale || r.summaryPaused))
+      buttons += btn('run', pmic ? '查看并裁决' : '查看工作', r.id, 'mini');
+      if (pmic && !projectReadOnly() && !r.dismissed && (['failed', 'blocked'].includes(r.state) || r.stale || r.summaryPaused || r.decisionDesk?.needsDecision))
         buttons += btn('dismissRun', '关闭待办', r.id, 'mini ghost');
     }
     return `<div ${attrs}${c ? ' data-card="' + h(c.id) + '"' : ''}>
@@ -5045,6 +5064,7 @@
       /小模块|子支路|优化|微调|竞标|多方案|优中选优|参数扫描|调优|subblock_opt/i.test(r.nextStep) ? 'subblock_opt' :
       /架构|系统级|系统规划|顶层|框图|模块划分|system/i.test(r.nextStep) ? 'system' : 'module';
     return startFlow({ ...defaultTask('design'), ...pmicContextualSubtasks(tier, r.nextStep),
+      maturityStage: r.decisionDesk?.recommendedNextStage || maturityOf(r) || 'm1',
       deliveryTarget: tier === 'system' ? 'architecture' : 'cards',
       basis: r.steps[0]?.coreBasis || '', include: reusableBasis(runBasisIds(r)),
       task: `接续上一轮「${milestoneTitle(r)}」的下一步建议：\n${r.nextStep}` });
@@ -5257,6 +5277,18 @@
     return line.trim().replace(/^\||(?<!\\)\|$/g, '').split(/(?<!\\)\|/).map((s) => s.trim().replace(/\\\|/g, '|'));
   }
   const designModuleLabel = '🚀 按此模块边界发起子模块设计';
+  function stepCardPreview(contents) {
+    let cards;
+    try { cards = JSON.parse(contents); }
+    catch { return ''; }
+    if (!Array.isArray(cards) || cards.some((c) => !c || typeof c.title !== 'string' || typeof c.body !== 'string' ||
+        (c.kind != null && typeof c.kind !== 'string') || (c.scope != null && typeof c.scope !== 'string'))) return '';
+    if (!cards.length) return '<div class="pmic-cards-preview muted">本轮未新增通用知识卡</div>';
+    return `<section class="pmic-cards-preview"><strong>拟沉淀候选经验卡 · ${cards.length} 张</strong>
+      ${cards.map((c) => `<details><summary>${tag(Object.hasOwn(kinds, c.kind) ? kinds[c.kind] : c.kind || '待核', 'info')}
+        ${h(c.title)}<small>适用范围 · ${h(c.scope || '待核实')}</small></summary>
+        <p class="wrap">${h(c.body)}</p></details>`).join('')}</section>`;
+  }
   function renderArchMarkdown(markdown, interactive = true, { step = false } = {}) {
     const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
     const html = [], headings = [], sections = [], source = [];
@@ -5277,8 +5309,9 @@
         if (step) {
           const lang = code[2].trim().split(/\s+/, 1)[0];
           const pre = '<pre class="word"><code>' + h(contents) + '</code></pre>';
-          html.push(/^aw-(verdict|topology)$/i.test(lang) ?
-            `<details class="pmic-machine-fence"><summary>结构化数据块（${h(lang)}）</summary>${pre}</details>` : pre);
+          const preview = /^aw-cards$/i.test(lang) && stepCardPreview(contents);
+          html.push(preview || (/^aw-(verdict|topology|cards|calc)$/i.test(lang) ?
+            `<details class="pmic-machine-fence"><summary>结构化数据块（${h(lang)}）</summary>${pre}</details>` : pre));
         } else if (!/^aw-topology\b/i.test(code[2].trim())) {
           source.push(...lines.slice(start, i));
           html.push('<pre class="word"><code>' + h(contents) + '</code></pre>');
@@ -5431,6 +5464,8 @@
   }
   function canPublishRunArch(r) {
     if (!pmic || !r || r.flow === 'distill' || !r.steps?.length) return false;
+    if (r.deliveryTarget !== 'architecture' && r.taskTier !== 'system' &&
+        (r.deliveryTarget || !r.steps.some((s) => s.worker === 'architect' || s.phase === 'architect'))) return false;
     // State snapshots carry only the delivered version. Older detail replies may only have history.
     const hasResult = (s) => s.resultVersion > 0 || s.history?.some((entry) => entry.kind === 'result');
     const ready = (s) => ['done', 'approved', 'review'].includes(s.state) ||
@@ -7417,6 +7452,7 @@
   function defaultTask(flow = 'design') {
     return {
       flow,
+      ...(pmic && flow !== 'distill' ? { maturityStage: 'm1' } : {}),
       task: '',
       accept: '',
       budget: recommendedTaskBudget({ flow, task: '', accept: '', include: [], exclude: [], notes: [] }),
@@ -7481,6 +7517,7 @@
     }));
     return {
       flow,
+      ...(pmic && withMaterials ? { maturityStage: f.elements.maturityStage?.value || 'm1' } : {}),
       task: val('task'),
       accept: val('accept'),
       budget: Number(val('budget')),
@@ -7755,6 +7792,14 @@
     f.autoFitFormBudget();
     rememberTask();
   }
+  function maturityPicker(d) {
+    const selected = maturityOf(d) || 'm1';
+    return `<fieldset id="maturityStageRow" ${d.flow === 'distill' ? 'hidden' : ''}>
+      <legend>本轮迭代阶段与宽容度</legend>
+      <div>${Object.entries(maturityStages).map(([value, [name, scope, tolerance]]) =>
+        `<label class="choice"><input type="radio" name="maturityStage" value="${value}" ${value === selected ? 'checked' : ''}>
+         <span><b>${h(name)}</b>${tag(tolerance)}<small>${h(scope)}</small></span></label>`).join('')}</div></fieldset>`;
+  }
   function flowPage() {
     if (projectReadOnly()) return heading('新一轮工作', readOnlyHint);
     const d = taskDraft || defaultTask();
@@ -7773,6 +7818,7 @@
    )
    .join('')}</div>
  ${d.demandId ? '<div id="linkedDemand">' + note('已关联接单任务 · ' + (state.collab.demands.find((v) => v.id === d.demandId)?.code || d.demandId)) + '</div>' : ''}
+ ${pmic ? maturityPicker(d) : ''}
  <div class="stack compact">${field('本次要得到什么', 'task', d.task, 4000, '说明要解决的问题、约束、希望比较的方案和交付物。', 5, !pmic)}
  ${field('怎样才算完成', 'accept', d.accept, 1500, '给出判断依据、适用条件及能推翻结论的试验。', 2)}</div>
  ${pmic ? '<div class="row flow-step-title"><h2>② 分工与产出</h2><small id="sequenceInfo"></small></div>' + deliveryTargetPicker(d)
@@ -7928,6 +7974,8 @@
       (fixedBasis(c) || included.has(c.id))).length;
     const items = [packageWorkers(d).length + ' 岗', targetName(d), '项目卡 ' + projectCards, '本人卡 ' + personal,
       d.basis ? '附图纸 1 份' : '未附图纸', '授权目录 ' + (d.systemRoots?.length || 0)];
+    const stage = maturityStages[maturityOf(d)];
+    if (stage) items.splice(2, 0, stage[0] + ' · ' + stage[2]);
     summary.title = leanPmicTier(d) ? '项目卡计数含规格索引。各岗带入的全文以预览为准。' :
       '项目卡含常驻和手动指定的现行依据。按相关性检索的结果以预览为准。';
     summary.innerHTML = items.map((item) => `<span>${h(item)}</span>`).join('');
@@ -7981,7 +8029,10 @@
       updateTask();
       updateAccept();
       $('researchRow').hidden = dis;
-      if (pmic) $('deliveryTargetRow').hidden = dis;
+      if (pmic) {
+        $('deliveryTargetRow').hidden = dis;
+        $('maturityStageRow').hidden = dis;
+      }
       $('materialRow').hidden = dis;
       $('systemRead').hidden = dis;
       if ($('skillPolicies')) $('skillPolicies').hidden = dis;
@@ -8180,9 +8231,13 @@
     const targetTag = pmic ? tag(analysis ? '产出归宿：专项分析 · 不自动建卡' : architecture ?
       '产出归宿：项目架构（大文字量 + 原理图拓扑）' : '产出归宿：小型知识卡片 → 知识库', 'ok') : '';
     const deliveryNote = analysis ? '仅交付报告，不自动建卡。' : architecture ? '交付存入「项目架构」，请核对待验证项。' : '交付只收录为待核稿。';
+    const stage = pmic && maturityStages[maturityOf(spec)];
     const body = `<div class="row"><strong>${h(data.project)} · 目标 R${data.goalRev}</strong>${tag('知识快照 R' + data.version, 'info')}${targetTag}${pmic && data.taskTier ? tag(tierLabels[data.taskTier] || data.taskTier, 'info') : ''}</div>
+ ${stage ? `<div class="hgroup">${tag(stage[0] + ' · ' + stage[2], 'info')}<small>${h(stage[1])}</small></div>` : ''}
  ${clamp(data.task, 'preview:' + data.digest, 5, 'p')}
- ${note('使用 ' + data.model + '。共 ' + data.count + ' 岗，每岗每轮至多 6 步，查库与读文件合计至多 4 次，提问至多 2 次。含一次自动返工及复核，上限 ' + data.maxCalls + ' 次模型调用。主动追问、退回和重试另计。')}
+ ${note('使用 ' + data.model + '。共 ' + data.count + ' 岗，每岗每轮至多 6 步，查库与读文件合计至多 4 次，' +
+    (pmic && spec.maturityStage === 'm1' ? '本轮不中途提问。' : '提问至多 2 次。') +
+    '含一次自动返工及复核，上限 ' + data.maxCalls + ' 次模型调用。主动追问、退回和重试另计。')}
  ${data.systemRoots.length ? `<section class="grant-preview"><b>本轮只读授权 · ${data.systemRoots.length} 个目录</b>
    ${data.systemRoots.map((g) => `<div class="grant-line">${tag(g.alias, 'warn')}<code>${h(g.path)}</code><span>${g.limited ? '至少 ' : ''}${g.count} 个候选工程文件</span></div>`).join('')}
    <small>仅统计元数据，搜索和精读时另行拦截二进制文件与疑似凭据。</small></section>` : ''}
@@ -8231,20 +8286,23 @@
     return r.deliveryTarget === 'analysis' ? '专项分析' : r.deliveryTarget === 'architecture' ? '架构' : '知识卡';
   }
   function flowRail() {
-    const groups = { '进行中': [], '待拍板': [], '历史作业': [] };
+    const groups = { '进行中': [], '待你裁决': [], '历史作业': [] };
     for (const r of state.runs) {
       const live = r.steps.some((s) => ['running', 'queued'].includes(s.state)) ||
         (!r.stale && !r.summaryPaused && ['running', 'queued', 'waiting'].includes(r.state));
       const pending = !live && (r.steps.some((s) => s.state === 'asking') ||
-        (!r.stale && (r.summaryPaused || ['asking', 'review'].includes(r.state))));
-      groups[live ? '进行中' : pending ? '待拍板' : '历史作业'].push(r);
+        (!r.stale && (r.summaryPaused || r.decisionDesk?.needsDecision || ['asking', 'review'].includes(r.state))));
+      groups[r.dismissed ? '历史作业' : live ? '进行中' : pending ? '待你裁决' : '历史作业'].push(r);
     }
     const compose = btn('flowCompose', '＋ 新建 AI 作业', '', 'secondary',
       flowView === 'compose' ? 'aria-current="page"' : '');
     const row = (r) => `<button type="button" data-do="selectFlowRun" data-key="${h(r.id)}"
-       title="${h(r.task)}" ${flowView === 'run' && selectedRunId === r.id ? 'aria-current="page"' : ''}>
-       <span class="flow-run-label">${h(r.task)}</span>
-       <span class="flow-run-meta">${r.summaryPaused ? tag('汇总暂停', 'warn') : status(r.stale ? 'stale' : r.state)}
+       title="${h(r.conclusionBrief || milestoneTitle(r))}" ${flowView === 'run' && selectedRunId === r.id ? 'aria-current="page"' : ''}>
+       <span class="flow-run-label">${h(milestoneTitle(r))}</span>
+       <span class="flow-run-meta">${r.flow !== 'distill' ? tag(maturityOf(r).toUpperCase(), 'info') : ''}
+       ${r.summaryPaused ? tag('汇总暂停', 'warn') : status(r.stale ? 'stale' : r.state)}
+       ${!r.dismissed && r.decisionDesk?.needsDecision ? (r.decisionDesk.stance === 'release' ? tag('建议放行', 'ok') :
+         r.decisionDesk.stance === 'return' ? tag('建议打回', 'warn') : '') : ''}
        ${tag(targetName(r), 'info')}<small>${h(r.done)} / ${r.steps.length} 步</small></span></button>`;
     return `<div class="flow-count">AI 作业 · 共 ${state.runs.length} 轮</div>` + compose + skillLibraryButton('🧩 模型技能库', 'ghost') + (state.runs.length ? Object.entries(groups).filter(([, list]) => list.length)
       .map(([label, list]) => `<section><h3>${label} · ${list.length}</h3>${list.map(row).join('')}</section>`).join('')
@@ -8306,6 +8364,7 @@
     const r = runForAction(id);
     if (!r) return;
     const input = defaultTask(r.flow);
+    if (pmic && r.flow !== 'distill') input.maturityStage = maturityOf(r);
     if (pmic && (['failed', 'blocked', 'stopped'].includes(r.state) || r.stale)) input.replacesRunId = r.id;
     input.task = r.task;
     input.basis = r.steps[0]?.coreBasis || '';
@@ -8358,7 +8417,7 @@
     const rescue = finalStep && r.stale && publishable;
     const finalReview = pmic && can && finalStep && s.state === 'review' && !s.summaryPaused;
     const evidence = result ? 'data-rev="' + h(result.version) + '" data-sha="' + h(s.resultHash) + '"' : '';
-    const markdown = pmic && result && hasStepMarkdown(result.text);
+    const markdown = pmic && result && (hasStepMarkdown(result.text) || /^\s*~{3,}aw-cards\b/im.test(result.text));
     const raw = markdown && stepRawSteps.has(s.id);
     // HTML normalizes CRLF and consumes a leading newline immediately after a pre start tag.
     const original = pmic && result ? h(result.text).replace(/\r/g, '&#13;').replace(/^\n/, '\n\n') : '';
@@ -8374,21 +8433,33 @@
       if (s.phase === 'work' || (!s.summaryPaused && ['summary', 'manual'].includes(s.phase)))
         acts.push(['return', '退回修改']);
       if (s.summaryPaused) acts.push(['continueSummary', '看风险稿']);
-      if (['summary', 'manual'].includes(s.phase) && !s.open_findings && !s.mathPending)
+      if (['summary', 'manual'].includes(s.phase) && !s.open_findings && !s.mathPending && !(pmic && r.decisionDesk?.needsDecision))
         acts.push(['approve', '接收材料']);
     }
-    return `<details class="task-block" data-step="${h(s.id)}" ${['review', 'running', 'asking', 'failed'].includes(s.state) || finalStep ? 'open' : ''}>
- <summary>${h(s.id)}　${h(w.name + ' · ' + w.role + (pmic && s.coreSubtask ? ' · ' + s.coreSubtask : ''))}　${h(labels[s.state])} ${result ? '· V' + result.version : ''}</summary>
- ${choiceCard(s, r)}
- ${s.resolvedModel ? `<div class="step-model"><span class="model-label" data-channel="${h(s.resolvedModel.provider)}">${h(pmic ? pmicModelText(modelLabel(s.resolvedModel)) : modelLabel(s.resolvedModel))}</span>
+    const expanded = pmic ? ['asking', 'failed'].includes(s.state) :
+      ['review', 'running', 'asking', 'failed'].includes(s.state) || finalStep;
+    const total = s.calcTotal ?? checks.length, passed = s.calcPassed ?? checks.filter((c) => c.status === 'pass').length;
+    const calc = pmic && (total || s.mathPending) ? (s.mathPending || passed !== total ? tag('算式需复核', 'issue') :
+      tag(`算式 ${passed}/${total} 一致`, 'ok')) : '';
+    const stepTitle = h(s.id) + '　' + h(w.name + ' · ' + w.role + (pmic && s.coreSubtask ? ' · ' + s.coreSubtask : ''));
+    const version = result ? '· V' + h(result.version) : '';
+    const summary = pmic ? `<span class="pmic-step-heading"><span>${stepTitle} ${version}</span>
+      <span>${calc}${status(s.state)}</span></span>${s.brief ? `<small class="pmic-step-brief">${h(s.brief)}</small>` : ''}` :
+      `${stepTitle}　${h(labels[s.state])} ${version}`;
+    const meta = `${s.resolvedModel ? `<div class="step-model"><span class="model-label" data-channel="${h(s.resolvedModel.provider)}">${h(pmic ? pmicModelText(modelLabel(s.resolvedModel)) : modelLabel(s.resolvedModel))}</span>
    ${s.engine && s.engine !== modelLabel(s.resolvedModel) ? h(s.engine) : ''} ${s.proof ? `<small>${totalUsage(s)}</small>` : ''}</div>` : ''}
  ${clamp(s.goal, 'step:' + s.id + ':goal', 4, 'p', 'muted wrap')}${s.live ? '<p class="mint">' + h(s.live) + '</p>' : ''}
  ${traceSteps(s)}
  ${s.coreDynamicRefs?.length ? `<div class="lineage">运行中绑定的依据　${s.coreDynamicRefs.map((v) => tag((card(v.id)?.code || '知识') + ' · r' + v.rev, 'info')).join(' ')}</div>` : ''}
  ${auditTable(s.sysReadAudit)}
- <details><summary>冻结的知识包 · ${s.coreRefs.length} 条引用　${[...s.context].length} 字</summary><pre class="word">${h(s.context)}</pre><div class="mono">${h(s.coreDigest)}</div></details>
+ <details class="step-context"><summary>冻结的知识包 · ${s.coreRefs.length} 条引用　${[...s.context].length} 字</summary><pre class="word">${h(s.context)}</pre><div class="mono">${h(s.coreDigest)}</div></details>`;
+    return `<details class="task-block" data-step="${h(s.id)}"${pmic && expanded ? ' data-default-expanded' : ''} ${expanded ? 'open' : ''}>
+ <summary>${summary}</summary>
+ ${choiceCard(s, r)}
+ ${pmic ? '' : meta}
  ${delivery}
- ${checks.length ? `<details class="calc-summary" ${s.mathPending ? 'open' : ''}><summary>本机算术复算 · ${checks.length} 项 · 工程验证需另行核实</summary>
+ ${pmic ? `<details class="pmic-step-meta"><summary>查看本步原始指令、检索轨迹与冻结知识包（${s.coreRefs.length} 条引用）</summary>${meta}</details>` : ''}
+ ${checks.length ? `<details class="calc-summary"${s.mathPending ? ' data-default-expanded open' : ''}><summary>本机算术复算 · ${checks.length} 项 · 工程验证需另行核实</summary>
  ${checks.map((c) => `<div class="lineage">${tag(c.status === 'pass' ? '一致' : '需复核', c.status === 'pass' ? 'ok' : 'issue')} ${h(c.label)}<p class="wrap">${h(c.message)}${c.unit ? ' · ' + h(c.unit) : ''}</p></div>`).join('')}</details>` : ''}
  ${s.summaryPaused ? note('未决缺陷尚未修复，请退回对应执行岗或明确申请风险稿。', true) : ''}
  ${s.history
@@ -8412,7 +8483,7 @@
  ${delivered && !pmic && finalStep ?
     btn('jobReview', '提报工程审阅', s.id, 'mini', evidence) +
     btn('collect', '整理为待核卡', s.id + '|' + result.version, 'mini') : ''}</div>
- <details><summary>意见与版本历史 · ${s.history.length}</summary>${s.history.map((x) => `<div class="lineage">${h(x.by)} · ${h(smallDate(x.at))} · ${h(x.kind === 'result' ? '交付 V' + x.version : { question: '追问', answer: '答复', choice_question: '员工提问', choice_answer: '工程师拍板', approve: '接收', feedback: '反馈', error: '异常', retry: '重试', invalidate: '依据失效' }[x.kind] || x.kind)}<p class="wrap">${h(x.text)}</p></div>`).join('')}</details>
+ <details class="step-history"><summary>意见与版本历史 · ${s.history.length}</summary>${s.history.map((x) => `<div class="lineage">${h(x.by)} · ${h(smallDate(x.at))} · ${h(x.kind === 'result' ? '交付 V' + x.version : { question: '追问', answer: '答复', choice_question: '员工提问', choice_answer: '工程师拍板', approve: '接收', feedback: '反馈', error: '异常', retry: '重试', invalidate: '依据失效' }[x.kind] || x.kind)}<p class="wrap">${h(x.text)}</p></div>`).join('')}</details>
  </details>`;
   }
   function pmicVerdict(r) {
@@ -8518,6 +8589,7 @@
     if (action === 'continueWinnerRun') {
       // Neither the original comparison task nor the check report belongs in the new work package.
       return startFlow({ ...defaultTask('design'), deliveryTarget: 'cards', taskTier: 'subblock_opt',
+        maturityStage: r.decisionDesk?.recommendedNextStage || maturityOf(r),
         task: short(`仅深化「${title}」，按本方案交付复算并优化关键参数。\n${excerpt}`, 3999, 3999),
         subtasks: [{ worker: step.worker, title, goal: '在所选方案内优化，按统一工况给出参数差异、裕量及复验步骤。' }],
         basis: r.steps[0]?.coreBasis || '', include: reusableBasis(runBasisIds(r)) });
@@ -8534,37 +8606,186 @@
       })), ...verdict.checks].slice(0, 128),
     });
   }
+  function runDecisionDesk(r) {
+    const desk = r.decisionDesk || {};
+    const stage = maturityOf(r), done = ['done', 'approved'].includes(r.state);
+    const retry = r.stale || ['failed', 'blocked', 'stopped', 'stale'].includes(r.state);
+    const pending = r.summaryPaused || ['asking', 'review'].includes(r.state);
+    const stance = desk.stance || (retry ? 'retry' : pending ? 'choice' : done ? 'done' : 'running');
+    const fallbackLabel = { retry: '请复查本轮依据与执行情况', choice: '请核对交付与未决项',
+      done: '本阶段成果已就绪', running: '等待本轮交付', release: '建议放行', return: '建议打回' };
+    // Old snapshots can describe progress, but only the server may authorize a decision.
+    return {
+      ...desk, stage, stance, stanceLabel: desk.stanceLabel || fallbackLabel[stance],
+      stanceReason: desk.stanceReason || r.humanReason || r.reasons?.[0] || '',
+      needsDecision: desk.needsDecision ?? pending,
+      headline: desk.headline || r.conclusionBrief || '',
+      completed: desk.completed || r.steps.filter((s) => s.brief && ['done', 'approved', 'review'].includes(s.state)).map((s) => s.brief),
+      blockers: desk.blockers || [], deferred: desk.deferred || [], draftCardTitles: desk.draftCardTitles || [],
+      recommendedNextStage: Object.hasOwn(maturityStages, desk.recommendedNextStage) ? desk.recommendedNextStage :
+        ({ m1: 'm2', m2: 'm3', m3: 'm4', m4: 'm4' }[stage] || 'm2'),
+    };
+  }
+  function canAdvanceMaturity(r) {
+    return r.flow !== 'distill' && (r.stale || ['done', 'approved', 'review', 'stale'].includes(r.state)) &&
+      !r.steps.some((s) => ['running', 'queued', 'asking'].includes(s.state));
+  }
+  function advanceMaturityRun(id) {
+    const r = runForAction(id);
+    if (!r || !canAdvanceMaturity(r)) return tell('作业状态已更新，请重新核对。');
+    const desk = runDecisionDesk(r), maturityStage = desk.recommendedNextStage || 'm2';
+    const [stage, scope] = maturityStages[maturityStage];
+    const compact = (text) => short(String(text).replace(/\s+/g, ' ').trim(), 112, 160);
+    const subject = compact(pmicModuleName(r.task) || milestoneTitle(r));
+    const pending = [...new Set([...desk.deferred, ...desk.blockers.map((b) => b.summary)].filter(Boolean))];
+    const points = pending.slice(0, pending.length > 6 ? 5 : 6).map((text) => '- ' + compact(text));
+    if (pending.length > 6) points.push(`- 另有 ${pending.length - points.length} 项，请逐项对照上轮裁决台核销。`);
+    if (!points.length) points.push('- ' + compact(r.nextStep || desk.headline || '核对上一轮交付的适用工况与验证缺口。'));
+    const task = [`开展「${subject}」${stage}深化迭代，重点核销上一轮挂账与待验证项：`,
+      ...points, '本轮重点：' + scope + '。', '逐项给出工况、依据、实算裕量和复验位置。',
+      maturityStage === 'm4' ? '全部挂账与算式差异清零后再提交签核。' : '区分已核销项、阻塞项和仍待补证的假设。'].join('\n');
+    const input = { ...defaultTask(r.flow), maturityStage, task, basis: r.steps[0]?.coreBasis || r.basis || '',
+      include: reusableBasis(runBasisIds(r)), deliveryTarget: r.deliveryTarget || inferDeliveryTarget(r, ''),
+      accept: '按上一轮挂账逐项列出结论、验证证据及剩余风险，注明与上一轮的差异。' };
+    if (r.flow === 'design' && r.taskTier) Object.assign(input, pmicContextualSubtasks(r.taskTier, { moduleName: subject },
+      r.steps.some((s) => s.worker === 'layout') ? 'layout' : 'circuit'));
+    if (startFlow(input)) toast('已带入本轮挂账与可用依据，请核对后预览派工。');
+  }
+  function decisionButtons(r, desk) {
+    if (projectReadOnly()) return '';
+    const buttons = [];
+    if (desk.canRelease) buttons.push(btn('releaseRunDecision', '🟢 ' + (desk.releaseMode === 'continue_and_approve' ?
+      '带挂账放行 · 生成汇总并结案' : '放行并收下本轮成果（未决项转下轮挂账）'), r.id, desk.stance === 'release' ? 'primary' : 'secondary'));
+    if (desk.canReturnFixes) buttons.push(btn('returnRunFixes', '🟠 打回问题步骤修改重核', r.id, desk.stance === 'return' ? 'primary' : 'secondary'));
+    if (canAdvanceMaturity(r)) {
+      const nextName = maturityStages[desk.recommendedNextStage]?.[0];
+      const relayText = desk.recommendedNextStage === desk.stage
+        ? `🚀 带挂账项进入下一轮（${nextName || '当前阶段'}深化）`
+        : `🚀 带挂账项进入下一轮（推进至 ${nextName || '下一阶段'}）`;
+      buttons.push(btn('advanceMaturityRun', relayText, r.id, desk.needsDecision ? 'ghost mini' : 'secondary'));
+    }
+    return buttons.join('');
+  }
+  function decisionPanel(r, desk, buttons) {
+    const direction = ['release', 'return'].includes(desk.stance);
+    const title = direction ? (desk.stance === 'release' ? '🟢' : '🟠') + ' AI 建议方向：' + desk.stanceLabel :
+      desk.stance === 'done' ? (r.state === 'approved' ? '✅ 本阶段成果已放行' : '✅ 本阶段成果已就绪') : desk.stanceLabel;
+    const list = (values) => `<ul>${values.map((v) => `<li>${h(v)}</li>`).join('')}</ul>`;
+    const stage = maturityStages[desk.stage];
+    return `<section class="pmic-decision-desk" id="pmicDecisionDesk">
+      <div class="row"><h2 title="主工程师 10 秒裁决台">本轮重点与裁决台</h2>${stage ? tag(stage[0] + ' · ' + stage[2], 'info') : ''}</div>
+      <div class="pmic-stance" data-stance="${h(desk.stance)}"><strong>${h(title)}</strong>
+        ${desk.stanceReason ? `<span${r.humanReason === desk.stanceReason ? ' class="pmic-run-diag"' : ''}>${h(desk.stanceReason)}</span>` : ''}</div>
+      <div class="pmic-decision-grid">
+        <section><h3>🎯 核心重点结论</h3><p>${h(desk.headline || '尚无结论摘要，请核对步骤交付。')}</p>
+          ${r.nextStep ? `<small>建议下一步 · ${h(r.nextStep)}</small>` : ''}</section>
+        <section><h3>✅ 已完成什么</h3>${desk.completed.length ? list(desk.completed) :
+          `<p>${h(r.done)} / ${r.steps.length} 步已交付</p>`}
+          ${desk.draftCardTitles.length ? `<p>拟沉淀候选经验卡（${desk.draftCardTitles.length} 张）：</p>
+            <div class="hgroup">${desk.draftCardTitles.map((t) => tag(t, 'info')).join('')}</div>` : ''}</section>
+        <section><h3>⏳ 还需要完成什么</h3>
+          ${desk.blockers.map((b) => `<p>${tag((b.severity === 'major' ? '真断点' : '轻微/可挂账') +
+            (b.stepId ? ' · ' + b.stepId : ''), b.severity === 'major' ? 'issue' : 'info')} ${h(b.summary)}</p>`).join('')}
+          ${desk.deferred.length ? `<p>挂账至后续阶段（本轮按宽容度不拦截）：</p>${list(desk.deferred)}` : ''}
+          ${!desk.blockers.length && !desk.deferred.length ? `<p>${h(desk.needsDecision ? '请核对本轮交付后裁决。' :
+            desk.stance === 'running' ? '等待其余步骤交付。' : '暂无列明的挂账项。')}</p>` : ''}</section>
+      </div>
+      ${buttons ? `<div class="pmic-decision-actions">${buttons}</div>` : ''}</section>`;
+  }
+  function decisionDialog(r, decision, title, content, confirmText, success) {
+    const release = decision === 'release';
+    let request;
+    return subModal(title, `<div id="runDecisionForm" class="stack compact"><strong>${h(milestoneTitle(r))}</strong>
+      ${content}${check('confirmed', confirmText)}</div>`, release ? '确认放行' : '确认打回', async (fd) => {
+      if (!fd.has('confirmed')) throw Error('请先勾选确认本次裁决。');
+      const targetStepIds = fd.getAll('targetStepIds');
+      if (!release && !targetStepIds.length) throw Error('请至少选择一个需要重核的执行步骤。');
+      const payload = { action: 'resolveRunDecision', runId: r.id, decision,
+        ...(!release ? { targetStepIds } : {}), note: fd.get('note').trim(), confirmed: true };
+      const signature = JSON.stringify(payload);
+      if (request?.signature !== signature) {
+        const latest = runForAction(r.id);
+        if (!latest?.decisionDesk?.[release ? 'canRelease' : 'canReturnFixes'] ||
+            latest.decisionDesk.releaseMode !== r.decisionDesk.releaseMode || latest.steps.length !== r.steps.length ||
+            r.steps.some((s, i) => s.id !== latest.steps[i]?.id || s.rev !== latest.steps[i]?.rev))
+          throw Error('作业已变化，请关闭并重新核对裁决台。');
+        request = { signature, rid: uid() };
+      }
+      await mutation(payload, request.rid);
+      close();
+      await refresh(project(), true);
+      toast(success);
+    });
+  }
+  function releaseRunDecision(runId) {
+    const r = runForAction(runId);
+    if (!r?.decisionDesk?.canRelease || projectReadOnly()) return tell('当前作业不可放行，请核对最新状态。');
+    const continued = r.decisionDesk.releaseMode === 'continue_and_approve';
+    const destination = r.deliveryTarget === 'architecture' ? '架构稿存入项目架构，风险保留待验证。' :
+      r.deliveryTarget === 'analysis' ? '收下本轮专项分析报告，不自动建卡。' : '候选卡存入知识库待核区，核实前不生效。';
+    const effect = continued ? '将调用 1 次汇总岗模型生成最终' + (r.deliveryTarget === 'architecture' ? '架构稿' : '知识稿') +
+      '，汇总通过算式检查后自动放行结案。' : '0 次模型调用，直接放行结案。';
+    return decisionDialog(r, 'release', '放行本轮成果', note(effect + destination +
+      '未决项保留在挂账清单，供下轮核销。', continued) + field('放行备注（可选）', 'note', '', 3000, '记录放行依据或后续核销条件'),
+      '已核对本轮交付与剩余风险，确认放行。', continued ? '已授权汇总，完成后请核对放行结果。' : '已放行本轮成果，未决项保留供下轮核销。');
+  }
+  function returnRunFixes(runId) {
+    const r = runForAction(runId);
+    if (!r?.decisionDesk?.canReturnFixes || projectReadOnly()) return tell('当前作业不可打回，请核对最新状态。');
+    const { blockers } = runDecisionDesk(r);
+    const work = r.steps.filter((s) => s.phase === 'work' &&
+      (s.resultVersion > 0 || s.history?.some((x) => x.kind === 'result') || ['review', 'done'].includes(s.state)));
+    const targets = work.filter((s) => blockers.some((b) => b.stepId === s.id));
+    if (!targets.length) targets.push(...work);
+    if (!targets.length) return tell('暂无可打回的已交付执行步骤，请刷新作业。');
+    const major = new Set(blockers.filter((b) => b.severity === 'major').map((b) => b.stepId));
+    const hasMajor = targets.some((t) => major.has(t.id));
+    const choices = targets.map((s) => {
+      const issue = blockers.find((b) => b.stepId === s.id && (!major.has(s.id) || b.severity === 'major'));
+      return `<label class="check"><input type="checkbox" name="targetStepIds" value="${h(s.id)}"
+        ${!hasMajor || major.has(s.id) ? 'checked' : ''}>
+        <span><b>${h(s.id)} · ${h(issue?.stepTitle || s.coreSubtask || role(s.worker).name)}</b>
+          <small>${h(issue?.summary || s.brief || '请补充本步需要修改的内容。')}</small></span></label>`;
+    }).join('');
+    return decisionDialog(r, 'return_fixes', '打回问题步骤修改重核',
+      note('所选步骤将重新执行并触发下游复核，消耗模型额度。退回预研会连带重做后续执行步骤。', true) +
+      `<fieldset><legend>选择需要修改的执行步骤</legend>${choices}</fieldset>` +
+      field('补充修改指示（可选）', 'note', '', 3000, '明确需要重算的工况、约束或证据', 3),
+      '已核对打回范围与额外模型调用。', '已打回所选步骤，修改后将重新复核。');
+  }
   function runContent(r) {
     const id = r.id, publishable = canPublishRunArch(r);
-    const diagnosis = pmic && r.humanReason ? `<div class="pmic-run-diag">${note(r.humanReason, true)}</div>` :
-      r.reasons.map((x) => note(x, true)).join('');
-    let actions = btn('resume', '带入下一轮', r.id, 'mini');
+    const desk = pmic && runDecisionDesk(r);
+    const buttons = pmic && decisionButtons(r, desk);
+    const diagnosis = pmic && r.humanReason ? (desk.stanceReason === r.humanReason ? '' :
+      `<div class="pmic-run-diag">${note(r.humanReason, true)}</div>`) :
+      (r.reasons || []).filter((x) => !pmic || x !== desk.stanceReason).map((x) => note(x, true)).join('');
+    let actions = btn('resume', pmic && canAdvanceMaturity(r) ? '沿用原计划另开一轮' : '带入下一轮', r.id, 'mini');
     if (pmic && !projectReadOnly()) {
       const refreshStep = r.steps?.find((s) => s.canRefreshRetry);
       if (refreshStep) actions += refreshRetryButton(refreshStep, r, '↻ 按最新依据重试失败步');
-      if (!r.dismissed && (['failed', 'blocked', 'stopped'].includes(r.state) || r.stale || r.summaryPaused))
+      if (!r.dismissed && (['failed', 'blocked', 'stopped'].includes(r.state) || r.stale || r.summaryPaused || r.decisionDesk?.needsDecision))
         actions += btn('dismissRun', '✕ 关闭此待办', r.id, 'mini ghost');
     }
-    const title = pmic ? (pmicFlowOptions[r.flow]?.[0] || flows[r.flow]) : flows[r.flow];
-    const finished = pmic && ['done', 'approved'].includes(r.state) && !activeRuns().some((run) => run.id === id);
+    const title = pmic ? milestoneTitle(r) : flows[r.flow];
     const diagram = pmic ? graph(r.steps, false, {
       deliveryTarget: r.deliveryTarget, flow: r.flow, sinkDone: ['done', 'approved'].includes(r.state),
     }) : graph(r.steps);
-    const summary = finished && (r.conclusionBrief || r.nextStep) ? `<section class="pmic-run-summary">
-      ${r.conclusionBrief ? `<h3>核心结论</h3><p class="wrap">${h(r.conclusionBrief)}</p>` : ''}
-      ${r.nextStep ? `<h3>建议下一步</h3><p class="wrap">${h(r.nextStep)}</p>` : ''}</section>` : '';
+    const plan = pmic ? `<details class="pmic-plan-drawer"><summary>查看原始派工计划、验收条件与岗位协作流程（${r.done}/${r.steps.length} 步已交付）</summary>
+      <p class="wrap">${h(r.task)}</p>${r.accept ? `<p class="muted wrap">验收　${h(r.accept)}</p>` : ''}${diagram}</details>` :
+      clamp(r.task, 'run:' + id, 5, 'p') + (r.accept ? clamp('验收　' + r.accept, 'run:' + id + ':accept', 4, 'p', 'muted wrap') : '');
     return `<div class="row"><b>${h(title)} · 目标 R${r.goalRev}</b>${r.stale ? status('stale') : status(r.state)}
  ${pmic ? tag(targetName(r), 'info') : ''}${pmic && r.taskTier ? tag(tierLabels[r.taskTier] || r.taskTier, 'ok') : ''}${publishable ? btn('publishRunArch', '存入项目架构', r.id, 'mini secondary') : ''}</div>
- ${summary}${pmic ? verdictCard(r) : ''}
- ${pmic && r.summaryPaused && r.pausedCheckId ? `<div class="hint attn row">汇总已暂停，待验证项将保留在风险章节。
+ ${pmic ? decisionPanel(r, desk, buttons) + verdictCard(r) : ''}
+ ${pmic && !r.decisionDesk && r.summaryPaused && r.pausedCheckId ? `<div class="hint attn row">汇总已暂停，待验证项将保留在风险章节。
  ${btn('operate', '直接继续汇总（保留待验证风险）', r.pausedCheckId + '|continueSummary', 'mini',
     `data-rev="${h(r.pausedCheckRev)}" data-check-id="${h(r.pausedCheckId)}" data-paused-run="${h(r.id)}"`)}</div>` : ''}
- ${clamp(r.task, 'run:' + id, 5, 'p')}${r.accept ? clamp('验收　' + r.accept, 'run:' + id + ':accept', 4, 'p', 'muted wrap') : ''}
- ${diagnosis}${finished ? `<details class="pmic-run-graph"><summary>岗位协作流程图 · ${r.done}/${r.steps.length} 步已交付</summary>${diagram}</details>` : diagram}
+ ${plan}
+ ${diagnosis}${pmic ? '' : diagram}
  <div class="row"><span class="muted tight">${r.done}/${r.steps.length} 步已交付 · ${pmic && r.deliveryTarget === 'analysis' ?
     '交付分析报告，不自动建卡' : pmic && r.deliveryTarget === 'architecture' ? '汇总稿归入项目架构' : '知识稿进入待核区'}</span>
  ${actions}</div>
- <div${pmic ? ' data-run-steps' : ''}>${r.steps.map((s) => stepHtml(s, r, publishable)).join('')}</div>`;
+ <div${pmic ? ' data-run-steps' : ''}>${r.steps.map((s) => stepHtml(s, r, publishable)).join('')}</div>${buttons ? `<footer class="pmic-decision-footer">${buttons}</footer>` : ''}`;
   }
   // Patch siblings only. Even a temporary move into a template blurs a focused editor.
   function patchAround(kept, replacement) {
@@ -8581,8 +8802,10 @@
     const steps = new Map([...pane.querySelectorAll('.task-block')].map((step) => [step.dataset.step, step]));
     const next = document.createElement('template');
     next.innerHTML = body;
-    const nextGraph = next.content.querySelector('.pmic-run-graph');
-    if (nextGraph && pane.querySelector('.pmic-run-graph[open]')) nextGraph.open = true;
+    const nextPlan = next.content.querySelector('.pmic-plan-drawer');
+    if (nextPlan && pane.querySelector('.pmic-plan-drawer[open]')) nextPlan.open = true;
+    const nextVerdictFold = next.content.querySelector('#pmicVerdictCard details');
+    if (nextVerdictFold && pane.querySelector('#pmicVerdictCard details[open]')) nextVerdictFold.open = true;
     const previousScheme = pane.querySelector('[data-verdict-scheme]');
     const nextScheme = next.content.querySelector('[data-verdict-scheme]');
     if (previousScheme && nextScheme && previousScheme.closest('[data-verdict-check]').dataset.verdictCheck ===
@@ -8592,15 +8815,22 @@
     const previousList = pane.querySelector('[data-run-steps]'), nextList = next.content.querySelector('[data-run-steps]');
     const sameSteps = previousList && previousList.children.length === nextList.children.length &&
       [...nextList.children].every((step, i) => previousList.children[i].dataset.step === step.dataset.step);
+    const drawerKey = (el) => el.matches('.pmic-step-meta, .calc-summary, .read-audit, .step-context, .step-history') ?
+      el.className : el.querySelector('summary')?.textContent;
     for (const step of [...nextList.children]) {
       const prior = steps.get(step.dataset.step);
       if (step.dataset.step === acting) step.classList.add('is-acting');
       if (!prior) continue;
-      step.open = prior.open;
-      const nested = prior.querySelectorAll('details');
-      step.querySelectorAll('details').forEach((el, i) => {
-        if (nested[i]) el.open = nested[i].open;
-      });
+      // Follow a new asking/failed state, except where the reader changed the previous default.
+      if (prior.open !== prior.hasAttribute('data-default-expanded') || step.dataset.step === acting) step.open = prior.open;
+      // Introducing a card preview must not transfer the metadata drawer's open state to a new card.
+      const nested = new Map([...prior.querySelectorAll('details')].map((el) => [drawerKey(el), el]));
+      for (const el of step.querySelectorAll('details')) {
+        const priorEl = nested.get(drawerKey(el));
+        if (!priorEl) continue;
+        if (el.classList.contains('calc-summary') && priorEl.open === priorEl.hasAttribute('data-default-expanded')) continue;
+        el.open = priorEl.open;
+      }
       if (sameSteps && prior.isEqualNode(step)) continue;
       const edit = prior.querySelector('[data-choice]'), choice = step.querySelector('[data-choice]');
       if (edit && choice?.dataset.choice === edit.dataset.choice && choice.querySelector('textarea') && edit.querySelector('textarea')) {
@@ -10933,6 +11163,7 @@
       }
       case 'publishRunArch':
         if (!pmic) break;
+        if (!canPublishRunArch(runForAction(key))) return tell('仅可收录已交付的系统级或项目架构作业。');
         return saveArch({ action: 'publishRunArchitecture', runId: key }, b);
       case 'releasePausedRun':
         if (!pmic) break;
@@ -11146,6 +11377,15 @@
         return listCards();
       case 'resume':
         return resume(key);
+      case 'advanceMaturityRun':
+        if (pmic) return advanceMaturityRun(key);
+        return;
+      case 'releaseRunDecision':
+        if (pmic) return releaseRunDecision(key);
+        return;
+      case 'returnRunFixes':
+        if (pmic) return returnRunFixes(key);
+        return;
       case 'dismissRun':
         if (pmic) return dismissRun(key);
         return;

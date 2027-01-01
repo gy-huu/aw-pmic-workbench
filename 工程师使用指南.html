@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>工程师使用指南 · AW PMIC辅助工作台 V1.0</title>
+<title>工程师使用指南 · AW PMIC辅助工作台 V1.0 正式版</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2300675d'/%3E%3Cpath d='M3 17h6l4-10 5 18 4-8h7' fill='none' stroke='%23fff' stroke-width='3'/%3E%3C/svg%3E">
 <style>
 :root {
@@ -141,7 +141,7 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <a class="skip" href="#content">跳到正文</a>
 <header>
   <button id="toggle" aria-expanded="false" aria-controls="sidebar">目录</button>
-  <a class="logo" href="#content"><b>AW</b><span><strong>PMIC辅助工作台</strong><small>工程师指南 · V1.0</small></span></a>
+  <a class="logo" href="#content"><b>AW</b><span><strong>PMIC辅助工作台</strong><small>工程师指南 · V1.0 正式版</small></span></a>
   <label class="search">
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="8" r="6"/><path d="M13 13L19 19"/></svg>
     <input type="search" id="search" placeholder="检索章节、按钮或命令" aria-label="搜索指南" autocomplete="off">
@@ -170,7 +170,7 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <div class="wrap">
 <div id="start">
 <div class="hero">
-  <div><span class="tag">AW PMIC辅助工作台 V1.0</span>
+  <div><span class="tag">AW PMIC辅助工作台 V1.0 正式版</span>
   <h1>工程师使用指南</h1>
   <p>从一份 Buck 规格开始，记录依据、导入图纸与波形，再回到原始工程复核。示例只演示操作，实际判据以本项目获核实的规格为准。</p></div>
   <svg viewBox="0 0 260 158" role="img" aria-label="合成示例，VOUT 启动、跌落和恢复示意">
@@ -193,7 +193,7 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <h3>第一次启动</h3>
 <p class="muted"><code>&lt;tag&gt;</code> 为构建标签。两种桌面版均内置 <code>runtime\python.exe</code>，无需另装 Python，包内没有 <code>.cmd</code> 启动脚本。<code>生成PMIC包.py</code> 只生成脚本试用包，需要自备 Python。</p>
 <ol><li><strong>第 1 分钟 · 安装与启动</strong>　在 Windows 10/11 上运行 <code>AW-PMIC-Workbench-1.0-Setup-&lt;tag&gt;.exe</code>，再双击桌面「PMIC辅助工作台」图标。使用便携版时，完整解压 <code>AW-PMIC-Workbench-1.0-Portable-&lt;tag&gt;.zip</code>，双击 <code>PMIC辅助工作台.exe</code>。两版都默认打开无地址栏的独立窗口。</li>
-<li><strong>第 2 分钟 · 建立项目</strong>　确认窗口显示「AW PMIC辅助工作台 V1.0」，填项目名、长期目标和不可违反的约束。选择个人项目并创建。在侧栏进入「目标与规格」，点「新增规格或硬边界」，选「立项待拍板疑问」，将“负载跳变时，VOUT 最低值和恢复时间的验收限值是多少？”存为待核草稿。</li>
+<li><strong>第 2 分钟 · 建立项目</strong>　确认窗口显示「AW PMIC辅助工作台 V1.0 正式版」，填项目名、长期目标和不可违反的约束。选择个人项目并创建。在侧栏进入「目标与规格」，点「新增规格或硬边界」，选「立项待拍板疑问」，将“负载跳变时，VOUT 最低值和恢复时间的验收限值是多少？”存为待核草稿。</li>
 <li><strong>第 3 分钟 · 试读材料</strong>　点「图纸与验证」进入工程审阅，以训练对象导入 <code>EDA导出工具/模板/</code> 内的 JSON 与 CSV。检查两张图和三个通道。演示数据不要作为真实工程证据。回到主控台，在快速记录中写下测量方法，按 Ctrl + Enter 保存，再到「知识库」查看。</li></ol>
 <p><strong>0 秒立项</strong>　新建项目时上传规格书，提炼过程中可点「立即创建项目（后台自动导入规格）」。<strong>后台自动导入规格期间请保持工作台窗口开启。</strong>目标留空时，系统先显示后台提炼的占位提示。占位目标仍在时，工作包预览、派工和结项归档均被拦截。等后台填入目标，或由工程师在「修订项目目标」中核对并保存实际目标后再继续。导入的规格卡仍须逐张核实。</p>
 <h3>Windows 主控端与 Linux EDA 服务器双端分工</h3>
@@ -242,7 +242,7 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <p>关闭窗口后，服务默认静默常驻 Windows 右下角系统托盘。双击托盘图标或桌面图标即可重新打开工作台。空闲 CPU 占用 0% 和双击秒开是设计目标，实际表现取决于本机负载。</p>
 <p>右键单击托盘图标，选择「开机自动后台静默运行」即可开启或关闭自启动。要停止服务，请等当前任务完成，再选择「彻底退出后台服务」。修复安装会保留原来的自启动选择。重新打开窗口时若提示后台服务正忙，请稍后重试，已有任务仍会继续运行。</p>
 <h3>三台工作台彼此隔离</h3>
-<div class="gridwrap"><table><thead><tr><th scope="col">工作台</th><th scope="col">回环管理端口</th><th scope="col">%LOCALAPPDATA% 下的目录</th></tr></thead><tbody><tr><td>PMIC辅助工作台 V1.0</td><td>18746</td><td>AW-PMIC-Workbench</td></tr><tr><td>研发核心工作台</td><td>18745</td><td>AW-Design-Core</td></tr><tr><td>V0.9 Beta</td><td>18743</td><td>AW-Workers</td></tr></tbody></table></div>
+<div class="gridwrap"><table><thead><tr><th scope="col">工作台</th><th scope="col">回环管理端口</th><th scope="col">%LOCALAPPDATA% 下的目录</th></tr></thead><tbody><tr><td>PMIC辅助工作台 V1.0 正式版</td><td>18746</td><td>AW-PMIC-Workbench</td></tr><tr><td>研发核心工作台</td><td>18745</td><td>AW-Design-Core</td></tr><tr><td>V0.9 Beta</td><td>18743</td><td>AW-Workers</td></tr></tbody></table></div>
 <p>本版默认 <code>127.0.0.1:18746</code>，数据独立保存在 <code>%LOCALAPPDATA%\AW-PMIC-Workbench</code>。请通过本版启动器进入，不转发登录地址，不替换其他版本的标记、端口或数据库。出现占用先核对本版服务状态，避免关闭其他应用。更新前等任务完成，从托盘彻底退出后台服务，整体备份数据目录并保留原程序版本。</p>
 <p><strong>离线免模型</strong>　可以建项目、记知识、读图、测距、核对波形、提交与退回候选、批准留版及导出。设计资料仅在获准的环境中处理。指南既可双击 <code>工程师使用指南.html</code>，也可从工作台 <code>/manual</code> 打开。</p>
 </section>
@@ -368,7 +368,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <h3>模板与脚本下载</h3><div class="downloads"><a href="/eda-tools/template_geometry.json" data-file="EDA导出工具/模板/原理图与版图标准模板.geometry.json" download>↓ 几何模板 · JSON</a><a href="/eda-tools/template_waveform.csv" data-file="EDA导出工具/模板/仿真波形标准模板.csv" download>↓ 波形模板 · CSV</a><a href="/eda-tools/virtuoso_export.il" data-file="EDA导出工具/virtuoso_export.il" download>↓ Virtuoso · SKILL</a><a href="/eda-tools/virtuoso_to_aw.py" data-file="EDA导出工具/virtuoso_to_aw.py" download>↓ 几何与网表 · Python</a><a href="/eda-tools/spectre_to_aw_csv.py" data-file="EDA导出工具/spectre_to_aw_csv.py" download>↓ 波形 · Python</a></div><p class="muted">离线下载使用发行包中的同级 EDA导出工具 目录。单独复制指南后仍可阅读和检索。</p></section>
 <section id="ch06" aria-labelledby="h06">
 <h2 id="h06"><span>06</span>AI 作业 · 从派工到复算与拍板</h2>
-<p>原“技术与研发”和“记录”已并入「AI 作业」。左侧作业列表可新建作业，也可按「进行中」「待拍板」「历史作业」查找。右侧全宽主画布显示所选作业的工作包、步骤和交付。</p>
+<p>原“技术与研发”和“记录”已并入「AI 作业」。左侧作业列表可新建作业，也可按「进行中」「待你裁决」「历史作业」查找。关闭待办后仍可在「历史作业」回查。</p>
 <h3>从左下角「芯助」查进度或发起专项</h3>
 <p>按 <code>Alt+A</code> 打开「芯助」。「进度」是跨项目未读收件箱，可只看当前项目，也可切换到全部项目。发送前确认当前项目和所选模式。</p>
 <ul>
@@ -398,6 +398,23 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <tr><td>沉淀模块经验卡<br><code>cards</code></td><td>要复用设计方法或失效反例。到「知识库 → 本项目模块经验」核实待核草稿。</td></tr>
 <tr><td>专项分析 · 不自动建卡<br><code>analysis</code></td><td>只需本轮对照、定位或复核。到作业详情阅读交付，需要复用时再手动提炼。</td></tr>
 </tbody></table></div>
+<h3>M1–M4 四阶渐进宽容度</h3>
+<p>派工前在「本轮迭代阶段与宽容度」选择本轮要核实的边界。新作业默认 M1，「评审纪要与规格提炼」无需选择阶段。预览工作包时核对阶段与验收条件。</p>
+<div class="gridwrap"><table><thead><tr><th scope="col">阶段</th><th scope="col">宽容度</th><th scope="col">本轮核对重点</th></tr></thead><tbody>
+<tr><td>M1 初版破局</td><td>高宽容</td><td>确认主拓扑和一阶指标。负载或寄生未定时先列为假设，挂账到后续轮次。</td></tr>
+<tr><td>M2 内部与 PVT</td><td>中宽容</td><td>复核支路衔接、偏置失配和极限工艺、电压、温度角的裕量。</td></tr>
+<tr><td>M3 接口联调</td><td>严接口</td><td>用真实扇出、阻抗和阈值核销接口假设，核对启动与保护时序。</td></tr>
+<tr><td>M4 后仿签核</td><td>零宽容</td><td>回代版图 PEX 寄生，复核热电安全工作区（SOA），清零挂账。有未决缺陷或待复核算式时不能放行。</td></tr>
+</tbody></table></div>
+<h3>10 秒方向性裁决台</h3>
+<p>在主控台点「查看并裁决」，或从「AI 作业 → 待你裁决」打开作业。先读「本轮重点与裁决台」的 AI 建议与理由，再核对核心结论、已完成项和剩余问题。顶部和页尾都能发起裁决，最终由主工程师确认。</p>
+<ul>
+<li><strong>一键带挂账放行</strong>　方向可接受且只剩可挂账假设时，核对处理方式，可填备注，勾选确认。末步已交付时直接结案，模型调用为 0 次。若暂停在汇总前，将调用 1 次汇总岗，汇总通过算式检查后自动放行。候选经验卡进入待核区，须逐张核实后启用。作业放行不代替工程签核。</li>
+<li><strong>精准勾选打回</strong>　点「打回问题步骤修改重核」。有真断点时默认只选对应执行步骤，否则预选全部卡点步骤。核对步骤号与问题，按需改选并补充修改指示，勾选确认。下游复核与汇总会重做。若打回首步预研，依赖它的执行步骤也要重跑。</li>
+<li><strong>跨轮接力</strong>　点「带挂账项进入下一轮」，核对推荐阶段、沿用依据与精简任务说明。逐条补充核销方法，再预览并确认派工。本人知识仍须逐张重新授权。</li>
+</ul>
+<p><strong>例</strong>　比较器输出端的实际扇出尚未确定，M1 可先挂账，M3 再按真实负载核对翻转延迟。若输出极性与保护逻辑相反，应打回对应步骤，要求更正极性并重核保护时序。</p>
+<p><strong>回查证据</strong>　展开原始派工计划可查验收条件与协作流程。步骤默认收起，仅提问中或失败的步骤默认展开。先看步骤摘要和算式徽章，展开后读交付正文，再按需查看原始指令、检索轨迹和冻结知识包。<code>aw-cards</code> 以候选卡预览展示，点「查看原文」可核对完整内容。</p>
 <h3>三层任务拆解、行为级锁框与同质多 Agent 优中选优工作流</h3>
 <p><strong>1 个总控分派专员 + 1～6 个共享经验库的通用执行 Agent</strong>。模型配置保留四组共 11 个核心席位。并行的电路（<code>design</code>）或版图（<code>layout</code>）Agent 共享完整的项目经验库和本轮获授权的经验库。总控按子任务分工，同一岗位可并行承担多个子任务。即使只优化一个小模块，也能让多个 Agent 同时探索不同路线。</p>
 <h4>三层正向拆解与竞标机制</h4>
@@ -414,10 +431,10 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <li><strong>核对交接</strong>　上游交付超过 1200 字时，系统自动提炼核心结论与风险摘要，同时 <strong>100% 原样保留</strong> <code>Verilog-A</code> 行为模型代码框（<code>veriloga</code> 或 <code>verilog</code>）和 <code>aw-calc</code> 算式复算块，方便下游复用模型、核对算式。</li>
 </ul>
 <h3>把已有交付存入项目架构</h3>
-<p>展开有交付的最后一步，在正文底部操作栏选择。</p>
+<p>架构交付或系统级作业可展开有交付的最后一步，在正文底部操作栏选择。模块级经验卡和专项分析作业不提供「存入项目架构」按钮。</p>
 <ul>
 <li><strong>历史作业</strong>　依据已更新（<code>stale</code>）时，选「先存入项目架构（标为待按新版复查）」。也可选「带入下一轮按最新依据复查」。</li>
-<li><strong>待拍板</strong>　交付待复核（<code>review</code>）时，选「存入项目架构（保留待验证风险）」。</li>
+<li><strong>待你裁决</strong>　交付待复核（<code>review</code>）时，选「存入项目架构（保留待验证风险）」。</li>
 </ul>
 <p>到「项目架构」核对新 V 版、原目标 R 版、引用和风险。待验证稿标为 <code>needs_verify</code>，有待决定事项时还需处理 <code>needs_decision</code>。保存不会自动通过复核。</p>
 <h3>从一句话到可复算结论</h3>
@@ -425,7 +442,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <li>从「主控台」点「＋ 发起 AI 设计 / 复核」，或在「AI 作业」点「＋ 新建 AI 作业」。输入“请对比 Buck 前后仿的负载跳变，找出 VOUT 跌落差异并列出待补证据”。点「AI 整理细节方案」，修正目标、边界、岗位和验收条件。本例可选「专项分析」。</li>
 <li>展开「本项目现行规格与硬边界标尺」核对验收限值，选择适用的本项目模块设计经验。本人知识默认不自动带入。若要把 M001 的测量方法交给模型，先核对外发授权，在派工预览前为这张卡选「手动随包带入」。需要调整本轮技能时，见第 10 章。</li>
 <li>点「预览各岗工作包」，核对所选 AI 模型、知识版本、可用和预载的技能、资料外发范围、工程目录和调用上限，再确认派工。只读文件的片段也可能进入模型，请仅选允许外发的目录。</li>
-<li>在步骤轨迹和冻结的知识包中核对实际引用。运行中二次查库不会自动取得未选的本人知识。遇到选择题，从「待拍板」或主控台「待你处理」查看各项风险，按单选或多选规则提交。缺条件时先补证。</li>
+<li>在步骤轨迹和冻结的知识包中核对实际引用。运行中二次查库不会自动取得未选的本人知识。遇到选择题，从「待你裁决」或主控台「待你处理」查看各项风险，按单选或多选规则提交。缺条件时先补证。</li>
 <li>在有交付的步骤点「追问」或「退回修改」，伴随式面板可停靠在左侧、下方或右侧，便于对照原文填写意见。要复用单步成果，在已完成的步骤点「提炼小型知识卡」，保留工况与证据后送入待核区。</li>
 <li>交付末尾的 <code>aw-calc</code> 公式块由本机复算（支持四则、整数幂、常量 <code>pi</code> 及初等函数 <code>sqrt/ln/log10/exp/atan/sin/cos</code>）。下例为理想 Buck 占空比，先统一单位。每份正文最多一个 JSON 数组，1～32 行，容差为非负绝对值。算术通过仍需复核公式假设、输入与工况。</li>
 </ol>
@@ -541,7 +558,7 @@ description: 对比 Buck 前后仿的负载跳变波形，核对跌落与恢复�
 </tbody></table></div>
 <p>退出或静默升级返回 <strong>退出码 <code>4</code></strong> 表示忙碌保护已阻止操作。停止部署，待任务结束、数据写入完成并确认托盘状态后重试，勿强制结束进程。</p>
 </section>
-<footer><span>AW PMIC辅助工作台 V1.0 · 工程师指南</span><a href="#content">返回顶部 ↑</a></footer>
+<footer><span>AW PMIC辅助工作台 V1.0 正式版 · 工程师指南</span><a href="#content">返回顶部 ↑</a></footer>
 </div>
 </main>
 <script>
