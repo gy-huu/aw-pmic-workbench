@@ -1458,7 +1458,13 @@
       </details>
       <div class="row"><h3>工艺规则 · 最多 8 条</h3><button type="button" class="secondary mini" data-add="rules">＋ 添加规则</button></div>
       <div id="registryRules" class="stack compact"></div>
-      <div class="row"><h3>器件选型表 · 最多 40 行</h3><button type="button" class="secondary mini" data-add="devices">＋ 添加器件</button></div>
+      <div class="row"><h3>器件 DC/AC 特征与选型表 · 最多 40 行</h3><button type="button" class="secondary mini" data-add="devices">＋ 添加器件</button></div>
+      <details class="pmic-registry-entry"><summary>从单管 DC/AC 扫描表（CSV / TSV / Markdown 表格）批量填入器件特征</summary>
+        <label class="form-group"><span>仅本机解析，不调用模型。每次最多 120,000 字，合并后每格最多 240 字。首行须含器件别名（alias），可用 DC特征、AC特征，也可将 gm/Id、Id/W、fT 等分列填写，自动保留列名=值。</span>
+          <textarea id="registryDevicePaste" rows="3" placeholder="alias,category,voltageDomain,dcChar,acChar,sizingNote,sourceRef&#10;NM18,低压MOS,1.8 V,&quot;Vth=0.44V, μnCox=215μA/V², gm/Id=15时 Id/W=1.9μA/μm, gm·ro=54&quot;,&quot;fT=16GHz, Cgg/W=1.5fF/μm, AVT=4.2mV·μm&quot;,L=0.5μm,TT 27°C VDS=0.9V"></textarea></label>
+        <div class="buttonbar"><button type="button" class="secondary mini" id="parsePdkDeviceTableBtn">解析并追加到器件表</button>
+          <small id="registryDevicePasteStatus" role="status" class="muted"></small></div>
+      </details>
       <div id="registryDevices" class="stack compact"></div>` : `
       <div class="pmic-registry-fields">${name}
         ${field('原设计工艺代号（可选）', 'pdkCode', entry.pdkCode, 24)}
@@ -1495,8 +1501,37 @@
     const readEntry = pdk ? bindPdkEntry(form, entry, read) : bindReferenceEntry(form, entry, read);
   }
   function bindPdkEntry(form, entry, read) {
-    const deviceFields = { alias: '器件别名', category: '类别', voltageDomain: '电压域', maxRatings: '绝对最大额定值',
-      onResistance: '导通电阻', switching: '开关特性', sizingNote: '尺寸建议', sourceRef: '来源编号 / 版本' };
+    // The editor labels and field keys also work as paste headers, alongside the shorter scan labels.
+    const deviceFields = [
+      ['alias', '器件别名', '如 NM18 / PM50 / QNPN / RP_HI / CMIM', '器件', 'model', 'device', 'name'],
+      ['category', '类别', '如 低压MOS / LDMOS / BJT / 电阻 / 电容', '类型'],
+      ['voltageDomain', '电压域', '如 1.8 V / 5 V', '电压', 'vdd'],
+      ['maxRatings', '额定耐压与降额', '如 VGS/VDS ≤ 1.98 V', '绝对最大额定值', '额定与降额', '耐压', 'rating'],
+      ['dcChar', '简要直流特征 (DC)', '如 Vth=0.45V, μnCox=210μA/V² 或 gm/Id=12时 Id/W=4.2μA/μm, gm·ro=48',
+        '简要直流特征', '直流特征', '直流', 'DC特征', 'dc'],
+      ['acChar', '简要交流与失配 (AC)', '如 fT=18GHz, Cgg/W=1.6fF/μm, Cgd/W=0.35fF/μm, AVT=4.5mV·μm',
+        '简要交流与失配', '交流与失配', '交流特征', '交流', 'AC特征', 'ac'],
+      ['onResistance', '导通 / 方块阻值', '功率管 Ron·A 或电阻 Rsh(Ω/□) 与温漂 TC',
+        '导通电阻', '导通方块阻', '导通特性与工况', '方块阻值'],
+      ['switching', '开关 / 电容密度', '功率管 Qg/Coss 或电容 Carea(fF/μm²) 与底板寄生',
+        '开关特性', '开关电容', '电容密度'],
+      ['sizingNote', '扫描沟道 L 与尺寸建议', '如 L=0.5μm 扫描基准，推荐 W/L 与指宽范围',
+        '尺寸建议', '尺寸模型范围', '沟道与尺寸', '尺寸', 'sizing'],
+      ['sourceRef', '来源编号 / 仿真工况', '如 Spectre dc+ac @ TT 27°C VDS=0.9V',
+        '来源编号 / 版本', '工况来源', '来源', '出处', '工况', 'source'],
+    ];
+    // A measurement needs its label even when it is the only column for this field.
+    const measurements = {
+      dcChar: ['Vth', 'Vth0', 'Vt', 'unCox', 'uCox', 'upCox', 'μnCox', 'μpCox', 'μCox', 'KP', 'KN', 'beta',
+        'lambda', 'λ', 'VA', 'Early', 'gm/Id', 'gm_id', 'gmid', 'gmoverid', 'Vdsat', 'Vov', 'V*', 'Vstar',
+        'Id/W', 'Jd', 'gm·ro', 'gm*ro', 'gmro', 'Av0', 'gds', 'gds/Id', 'ro', 'VBE', 'dVBE/dT', 'Ic', 'hFE'],
+      acChar: ['fT', 'Cgg', 'Cgg/W', 'Cgs', 'Cgs/W', 'Cgd', 'Cgd/W', 'Cdd', 'Cdd/W', 'Cdb', 'Cdb/W',
+        'AVT', 'Pelgrom', 'KF', 'flicker'],
+      onResistance: ['Ron', 'Ron·A', 'Ron*A', 'RonA', 'RDSon', 'RDS(on)', 'Rsh', 'Rsheet', 'TC', 'TC1', 'TC2'],
+      switching: ['Qg', 'Qgd', 'Qgs', 'Qsw', 'Coss', 'Ciss', 'Crss', 'Carea', 'Cmim', 'Cpip', 'Cmom'],
+      sizingNote: ['L', 'W', 'W/L', 'Lmin', 'nf', 'fingers', '沟道'],
+      maxRatings: ['VDSmax', 'VGSmax', 'BVdss', 'SOA'],
+    };
     const containers = { rules: $('registryRules'), devices: $('registryDevices') };
     const limits = { rules: 8, devices: 40 };
     function add(kind, value = {}) {
@@ -1508,7 +1543,7 @@
       row.innerHTML = `<div class="pmic-registry-fields${rule ? ' is-rule' : ''}">${rule ?
         field('规则标题', 'ruleTitle', value.title, 80, '', 0, true) +
         field('规则内容与适用条件', 'ruleBody', value.body, 800, '填写数值、单位、工况与依据', 2, true) :
-        Object.entries(deviceFields).map(([key, label]) => field(label, key, value[key], 240, '', 0, key === 'alias')).join('')}
+        deviceFields.map(([key, label, placeholder]) => field(label, key, value[key], 240, placeholder, 0, key === 'alias')).join('')}
         </div><button type="button" class="ghost mini">移除${rule ? '规则' : '器件'}</button>`;
       row.querySelector('button').onclick = () => {
         row.remove();
@@ -1522,6 +1557,102 @@
       for (const item of entry[kind] || []) add(kind, item);
       button.onclick = () => add(kind)?.querySelector('input').focus();
     }
+    function deviceTableRows(raw) {
+      const cleanCell = (value) => value.replace(/\s+/g, ' ').trim();
+      const text = String(raw ?? '').replace(/\r\n?/g, '\n');
+      const lines = text.split('\n').filter((line) => line.trim());
+      const header = lines[0] || '';
+      const divider = /^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/;
+      if (/^\s*\|/.test(header) || (header.includes('|') &&
+          (!/[,\t]/.test(header) || (lines.length > 1 && divider.test(lines[1].trim()))))) {
+        return lines.map((line) => line.trim().replace(/^\||(?<!\\)\|$/g, '').split(/(?<!\\)\|/)
+          .map((cell) => cleanCell(cell).replace(/\\\|/g, '|')))
+          .filter((row) => !row.every((cell) => /^:?-+:?$/.test(cell)));
+      }
+      // Parse whole records so quoted commas, doubled quotes and embedded line breaks stay in one input.
+      const delimiter = header.includes('\t') ? '\t' : ',';
+      const rows = [];
+      let row = [], cell = '', quoted = false;
+      for (let i = 0; i <= text.length; i++) {
+        const ch = text[i];
+        if (quoted) {
+          if (ch === undefined) throw Error('引号未闭合，请检查粘贴的器件表。');
+          if (ch !== '"') cell += ch;
+          else if (text[i + 1] === '"') { cell += '"'; i++; }
+          else quoted = false;
+        } else if (ch === '"' && !cell.trim()) {
+          quoted = true;
+        } else if (ch === delimiter || ch === '\n' || ch === undefined) {
+          row.push(cleanCell(cell));
+          cell = '';
+          if (ch !== delimiter) {
+            if (row.some(Boolean)) rows.push(row);
+            row = [];
+          }
+        } else cell += ch;
+      }
+      return rows;
+    }
+    $('parsePdkDeviceTableBtn').onclick = () => {
+      const status = $('registryDevicePasteStatus');
+      const raw = $('registryDevicePaste').value;
+      if (raw.length > 120000) {
+        status.textContent = '粘贴内容超过 120,000 字上限，未追加，请分批粘贴。';
+        return;
+      }
+      let rows;
+      try { rows = deviceTableRows(raw); }
+      catch (e) { status.textContent = e.message; return; }
+      const normalize = (s) => s.normalize('NFKC').toLowerCase().replace(/μ/g, 'u').replace(/[^\p{L}\p{N}*]+/gu, '');
+      const keys = new Map();
+      for (const [key, label, , ...aliases] of deviceFields) {
+        for (const name of [key, label, ...aliases]) keys.set(normalize(name), { key });
+        for (const name of measurements[key] || []) keys.set(normalize(name), { key, measurement: true });
+      }
+      const headers = rows.shift() || [], columns = new Map(), unmapped = [];
+      headers.forEach((header, i) => {
+        const match = keys.get(normalize(header));
+        if (!match) {
+          if (header) unmapped.push(header);
+          return;
+        }
+        const { key, measurement } = match;
+        if (!columns.has(key)) columns.set(key, []);
+        columns.get(key).push({ i, header, measurement });
+      });
+      const ignored = unmapped.length ? '已忽略未识别列：' + unmapped.join('、') + '。' : '';
+      if (columns.get('alias')?.length !== 1) {
+        status.textContent = '首行表头须包含一列器件别名（alias）。' + ignored;
+        return;
+      }
+      const aliasIndex = columns.get('alias')[0].i;
+      if (rows.some((cells) => cells[aliasIndex] && cells.length > headers.length)) {
+        status.textContent = '数据列多于表头，未追加。请核对分隔符，CSV 中含逗号的单元格须用双引号括起。' + ignored;
+        return;
+      }
+      let added = 0, skipped = 0, omittedCap = 0, clipped = false;
+      for (const cells of rows) {
+        if (!cells[aliasIndex]) { skipped++; continue; }
+        if (containers.devices.childElementCount >= limits.devices) { omittedCap++; continue; }
+        const device = {};
+        for (const [key, group] of columns) {
+          const value = group.map(({ i, header, measurement }) => {
+            const val = cells[i] || '';
+            return val && (measurement || group.length > 1) && !val.includes('=') ? header + '=' + val : val;
+          }).filter(Boolean).join(', ');
+          if (value.length > 240) clipped = true;
+          device[key] = short(value, 240, 240, '');
+        }
+        add('devices', device);
+        added++;
+      }
+      if (added) form.dataset.unsaved = '1';
+      status.textContent = `已追加 ${added} 行器件特征。` +
+        (skipped ? `已跳过 ${skipped} 行缺少器件别名的数据。` : '') +
+        (clipped ? '超长字段已截断至 240 字，请核对。' : '') +
+        (containers.devices.childElementCount >= limits.devices ? `已达 ${limits.devices} 行上限` +
+          (omittedCap ? `（其余 ${omittedCap} 行未追加）。` : '。') : '') + ignored;
+    };
     const drafts = $('registryDrafts');
     $('registryDocument').onchange = (event) => {
       const file = event.target.files[0];

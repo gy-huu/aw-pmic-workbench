@@ -735,8 +735,9 @@ def _read_object(path):
 
 
 _BUNDLE_SCHEMA = "aw.pmic.pdk_bundle.v1"
-_DEVICE_FIELDS = ("alias", "category", "voltageDomain", "maxRatings", "onResistance",
-                  "switching", "sizingNote", "sourceRef")
+_DEVICE_FIELDS = ("alias", "category", "voltageDomain", "maxRatings",
+                  "dcChar", "acChar", "onResistance", "switching",
+                  "sizingNote", "sourceRef")
 
 
 def _rows(value, field, limit=None):
@@ -772,6 +773,33 @@ def _pdk_summary(row):
                 node=_line(row.get("node", ""), "工艺节点", 80), visibility=visibility)
 
 
+def _device_text(item, key):
+    return re.sub(r"\s*[\r\n]+\s*", " ", _text(item.get(key, ""), 800, key)).strip()
+
+
+def _pdk_devices(devices):
+    return [{key: _device_text(item, key) for key in _DEVICE_FIELDS}
+            for item in _rows(devices, "器件选型表", 40)]
+
+
+def _import_device(item, previous):
+    # Legacy bundles omit these keys. Explicit values, including empty strings, take precedence.
+    if "dcChar" in item and "acChar" in item:
+        return item
+    alias = _device_text(item, "alias").casefold()
+    domain = _device_text(item, "voltageDomain").casefold()
+    by_alias = [d for d in previous if d["alias"].casefold() == alias]
+    matches = [d for d in by_alias if d["voltageDomain"].casefold() == domain]
+    if len(matches) == 1:
+        match = matches[0]
+    elif len(by_alias) == 1 and (not domain or not by_alias[0]["voltageDomain"]):
+        # An alias alone is sufficient only when one side lacks the voltage domain.
+        match = by_alias[0]
+    else:
+        return item
+    return {"dcChar": match["dcChar"], "acChar": match["acChar"], **item}
+
+
 def _pdk_fields(row):
     rules, slots = [], set()
     for i, rule in enumerate(_rows(row.get("rules", []), "工艺规则", 8), 1):
@@ -780,10 +808,8 @@ def _pdk_fields(row):
         slots.add(slot)
         rules.append(dict(slotKey=slot, title=_line(rule.get("title", ""), "规则标题", 80),
                           body=_text(rule.get("body", ""), 800, "规则正文", required=True)))
-    devices = [{key: _text(item.get(key, ""), 800, key) for key in _DEVICE_FIELDS}
-               for item in _rows(row.get("devices", []), "器件选型表", 40)]
     return dict(_pdk_summary(row), docPath=_line(row.get("docPath", ""), "工艺文档路径", 512),
-                rules=rules, devices=devices)
+                rules=rules, devices=_pdk_devices(row.get("devices", [])))
 
 
 def _reference_summary(row):
@@ -962,6 +988,8 @@ class PmicAssistantStore:
         self._bindings = _read_object(self.root / "project_bindings.json")
         self._registry = dict(pdkProfiles=[], referenceLibs=[])
         self._registry.update(_read_object(self.root / "pdk_registry.json"))
+        for profile in self._registry["pdkProfiles"]:
+            profile["devices"] = _pdk_devices(profile.get("devices", []))
         self._profiles = _read_object(self.root / "project_profiles.json")
         self._scan_cache = _read_object(self.root / "cadence_scan_cache.json")
         self._inventory_snapshots = OrderedDict()
@@ -1070,17 +1098,23 @@ class PmicAssistantStore:
             match = next((r for r in rows if r["code"].casefold() == code), None)
             _need(not key or not match or match == previous, "工艺代号与已有条目重复。")
             previous = previous or match
+        prior_fields = previous
+        if pdk and previous:
+            prior_fields = dict(_pdk_fields(previous), archived=previous.get("archived", False))
         if importing:
             # A shared bundle cannot replace local paths, unarchive or relax an existing local restriction.
             entry = {k: v for k, v in entry.items() if k not in ("docPath", "id", "archived")}
             if previous and previous["visibility"] == "local_only":
                 entry["visibility"] = "local_only"
+            if pdk and previous and "devices" in entry:
+                entry["devices"] = [_import_device(d, prior_fields["devices"])
+                                    for d in _rows(entry["devices"], "器件选型表", 40)]
         merged = {**(previous or {}), **entry}
         archived = _flag(merged.get("archived", False), "归档标志")
         _need(previous or not archived, "未找到要归档的条目。")
         fields = _pdk_fields(merged) if pdk else _reference_fields(merged, self.current_environment_identity())
         fields["archived"] = archived
-        if previous and all(previous.get(k) == v for k, v in fields.items()):
+        if previous and all(prior_fields.get(k) == v for k, v in fields.items()):
             return previous
         saved = dict(fields, id=previous["id"] if previous else key or prefix + uuid.uuid4().hex[:16],
                      rev=previous.get("rev", 1) + 1 if previous else 1, updatedAt=_now())

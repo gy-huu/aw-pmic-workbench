@@ -51,13 +51,34 @@ python3 "$SKILL/scripts/spectre_to_aw_csv.py" --input tran.tran.tran --signals V
 
 「知识库」的「🧬 工艺库与参考设计库」管理本机跨项目台账 `pdk_registry.json`。`saveRegistryEntry` 按 `entryType` 处理下列输入。
 
-- `pdk` 在 `entry` 中显式填写 `code`、`visibility`、`rules[]`（≤ 8 条，稳定且唯一的 `slotKey`、`title`、`body`）和 `devices[]`（≤ 40 项，含 `alias/category/voltageDomain/maxRatings/onResistance/switching/sizingNote/sourceRef`）。按 NDA 选择 `local_only`，只有取得外发授权才用 `model_allowed`。
+- `pdk` 在 `entry` 中显式填写 `code`、`visibility`、`rules[]`（≤ 8 条，稳定且唯一的 `slotKey`、`title`、`body`）和 `devices[]`（≤ 40 项，含 `alias/category/voltageDomain/maxRatings/dcChar/acChar/onResistance/switching/sizingNote/sourceRef`）。按 NDA 选择 `local_only`，只有取得外发授权才用 `model_allowed`。
 - `ref` 登记 `name/pdkCode/lib/topCell` 与 `cells[]`（`name/views/isTestbench`）。本机路径和环境标识不可外发。
 - `export` 仅取返回的脱敏 JSON `bundle`（`schema="aw.pmic.pdk_bundle.v1"`），排除参考库、文档路径、已归档和仅本机的工艺。复查自由文本后再交换。`import` 传 `bundle`，按代号合并，保留本机路径及已有 `local_only` 限制。
 
+**器件 DC/AC 特征与选型表**　`pdkRegistry.pdkProfiles[].devices[]` 每项含 10 个单行字符串字段。服务端每字段上限 800 字，前端表单每格上限 240 字。
+
+导入旧版 8 字段 `aw.pmic.pdk_bundle.v1` 时，缺少的 `dcChar`、`acChar` 默认补为 `""`。合并同代号工艺时，仅对省略的键尝试保留本机已有值。先按 `alias + voltageDomain` 不区分大小写唯一匹配。仅当新旧一方未填电压域且原表中 `alias` 唯一时，才可只按别名匹配。两边电压域均非空且不同，或匹配不唯一时，缺失项留空。显式传入 `""` 会清空对应字段，空值不能当作零。
+
+- 在 PDK 层按器件、沟道长度和偏置记录单器件的简要 DC/AC 特征。`sourceRef` 注明来源编号、模型版本、工艺角、温度和偏置条件，数值带单位。
+- `dcChar`（简要直流特征）记录 MOS、LDMOS 的 `Vth`、`μCox` 或各 `gm/Id` 档位下的 `Vdsat`、`Id/W`、`gm·ro`。BJT 记录 `VBE` 与温漂。
+- `acChar`（简要交流与失配）记录 `fT`、`Cgg/W`、`Cgd/W` 与失配系数 `AVT`。
+- `onResistance` 记录导通电阻或电阻的 `Rsh/TC`（方块阻值与温度系数）。`switching` 记录开关特性或电容的 `Carea`（单位面积电容）和底板寄生。
+
+**本机批量填入 `devices[]`**　展开「从单管 DC/AC 扫描表」，批量粘贴 CSV、TSV 或 Markdown 表格。首行须含一列 `alias`（器件别名），CSV 中含逗号的单元格用双引号括起。点「解析并追加到器件表」仅在本机解析，不调用模型。每次最多 120,000 字，超限整批不追加。
+
+单独的 `dcChar` 或 `acChar` 列直接填入原值。`gm/Id`、`Id/W`、`Vth`、`fT`、`Cgg/W`、`Cgd/W`、`Rsh`、`Carea` 等测量列按表头顺序合并到对应字段，即使只有一列也保留 `列名=值`，如 `gm/Id=12 V^-1`。值中已有 `=` 时不重复加列名。
+
+解析时跳过空行和缺少别名的行，将格内换行与连续空白合并为一个空格。合并后每格最多 240 字，连同已有器件最多 40 行。系统列出已忽略的未识别列，提示字段截断和未追加行数。核对工况和单位后点「保存档案」。
+
+**尺寸推导**　先按上下游场景耦合关系，结合上游驱动能力、下游扇出与寄生，框定负载与瞬态区间。参照目标 PDK 器件的简要 DC/AC 特征，用 `gm/Id` 设计法或适用的传统 `μCox` 平方律正向推导工作点，再映射到几何初值。严禁用大范围盲目扫参代替机理设计。
+
+缺少目标 PDK 器件表征时，M1/M2 可暂用同节点基准参数，须标明来源、工况和假设，并在挂账清单中列出目标 PDK 校准项。M3/M4 仍未校准的器件表征缺口须标为逾期。M4 缺少真实目标 PDK 表征或 PEX 后仿证据时不得签核。
+
 **分步补齐项目档案**　顶栏 `#profileChip` 独立于目标编辑器。以 `projectId`、`targetPdkId` 和 `referenceLibIds`（≤ 4 个）调用 `previewProjectProfile`，核对 `cardPlan` 和 `budgetImpact`。由有权限的工程师确认后，以相同选择和唯一 `requestId` 调用 `applyProjectProfile`。档案或卡片有变时重新预览。
 
-按槽位核对 `appliedCards` 和 `projectProfile.materializedCards`。每个 `pdk_rule:<slotKey>` 生成一张规格基线规则卡，非空器件表汇总为一张 `pdk_devices` 经验卡，每个 `ref_lib:<id>` 生成一张「参考设计清单」笔记。确认后为现行项目卡，清单不计模块进度，禁止 `convertKnowledgeCard(targetLibrary="personal")`。同版同内容重复应用不增卡，升版按差异更新。已撤回槽位需新建卡，共享卡改为仅本机时先撤回旧卡，再以新编号保存本机卡。
+按槽位核对 `appliedCards` 和 `projectProfile.materializedCards`。每个 `pdk_rule:<slotKey>` 生成一张规格基线规则卡，非空器件表汇总为一张 `pdk_devices` 经验卡（`[<code>] 核心器件 DC/AC 特征与降额选型表`），每个 `ref_lib:<id>` 生成一张「参考设计清单」笔记。确认后为现行项目卡，清单不计模块进度，禁止 `convertKnowledgeCard(targetLibrary="personal")`。同版同内容重复应用不增卡，升版按差异更新。已撤回槽位需新建卡，共享卡改为仅本机时先撤回旧卡，再以新编号保存本机卡。
+
+应用项目档案后，`pdk_devices` 在 3,600 字的必带卡预算内只收录完整器件行，超出时在卡尾注明省略行数。目标 PDK 为 `model_allowed` 时，各派工岗位自动带入该卡。芯助模型咨询（`askAssistant`）与任务规划（`planTask`）也优先自动带入，摘要预算分别为 1,800 字和 600 字。`local_only` 卡仅留本机。
 
 在 `#memPdkFilters` 按 `PDK:<code>` 筛选。派工自动剔除 `local_only` 卡，计算必带预算时跳过这些卡。显式要求外发受限卡会被拦截。仅在展示或组包时标明「跨工艺参考」，不改正文或 `card_digest`。跨工艺须重算尺寸与耐压裕量。
 

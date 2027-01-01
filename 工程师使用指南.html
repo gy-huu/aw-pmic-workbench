@@ -267,10 +267,22 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <p>同项目跨轮接力只自动沿用上轮已选、仍有效且版次未变的卡，换版后需重新确认。仅输入卡号或命中关键词不会自动带入。需要排除时选「本轮排除」。若将 M 卡转为项目草稿，请另行审查其共享和模型外发范围。</p>
 <h3>🧬 工艺库（PDK）与参考设计库</h3>
 <ol>
-<li><strong>登记</strong>　在「知识库」点「🧬 工艺库与参考设计库」。全局台账 <code>pdk_registry.json</code> 仅存本机，跨项目可用。为工艺代号填写规则 <code>rules[]</code>（最多 8 条）和器件表 <code>devices[]</code>（最多 40 项）。参考库另记原工艺、顶层及单元视图。</li>
-<li><strong>核对保密范围</strong>　新建界面的 <code>visibility</code> 默认「仅本机」（<code>local_only</code>），相关卡片不发给模型。按 NDA 核实外发授权后才选「允许模型使用」（<code>model_allowed</code>）。「导出脱敏 JSON」只带未归档且允许模型使用的工艺，排除原件路径和参考库。导入同代号档案保留已有的仅本机限制，交换前仍须检查自由文本。</li>
+<li><strong>登记</strong>　在「知识库」点「🧬 工艺库与参考设计库」。全局台账 <code>pdk_registry.json</code> 仅存本机，跨项目可用。为工艺代号填写规则 <code>rules[]</code>（最多 8 条）和器件表 <code>devices[]</code>（最多 40 项）。参考库另记原工艺、顶层及单元视图。
+<p><strong>器件 DC/AC 特征与选型表</strong>　<code>devices[]</code> 每行含 10 个单行字符串字段，依次为 <code>alias/category/voltageDomain/maxRatings/dcChar/acChar/onResistance/switching/sizingNote/sourceRef</code>。服务端每字段上限 800 字，前端表单每格上限 240 字。</p>
+<ul>
+<li>在 PDK 层按器件、沟道长度和偏置记录单器件的简要 DC/AC 特征。<code>sourceRef</code> 注明来源编号、模型版本、工艺角、温度和偏置条件，数值带单位。</li>
+<li><code>dcChar</code>（简要直流特征）记录 MOS、LDMOS 的 <code>Vth</code>、<code>μCox</code> 或各 <code>gm/Id</code> 档位下的 <code>Vdsat</code>、<code>Id/W</code>、<code>gm·ro</code>。BJT 记录 <code>VBE</code> 与温漂。</li>
+<li><code>acChar</code>（简要交流与失配）记录 <code>fT</code>、<code>Cgg/W</code>、<code>Cgd/W</code> 与失配系数 <code>AVT</code>。</li>
+<li><code>onResistance</code> 记录导通电阻或电阻的 <code>Rsh/TC</code>（方块阻值与温度系数）。<code>switching</code> 记录开关特性或电容的 <code>Carea</code>（单位面积电容）和底板寄生。</li>
+</ul>
+<p><strong>批量填入 <code>devices[]</code></strong>　展开「从单管 DC/AC 扫描表」，批量粘贴 CSV、TSV 或 Markdown 表格。首行须含一列 <code>alias</code>（器件别名），CSV 中含逗号的单元格用双引号括起。点「解析并追加到器件表」仅在本机解析，不调用模型。每次最多 120,000 字，超限整批不追加。</p>
+<p>单独的 <code>dcChar</code> 或 <code>acChar</code> 列直接填入原值。<code>gm/Id</code>、<code>Id/W</code>、<code>Vth</code>、<code>fT</code>、<code>Cgg/W</code>、<code>Cgd/W</code>、<code>Rsh</code>、<code>Carea</code> 等测量列按表头顺序合并到对应字段，即使只有一列也保留 <code>列名=值</code>，如 <code>gm/Id=12 V^-1</code>。值中已有 <code>=</code> 时不重复加列名。</p>
+<p>解析时跳过空行和缺少别名的行，将格内换行与连续空白合并为一个空格。合并后每格最多 240 字，连同已有器件最多 40 行。系统列出已忽略的未识别列，提示字段截断和未追加行数。核对工况和单位后点「保存档案」。</p></li>
+<li><strong>核对保密范围</strong>　新建界面的 <code>visibility</code> 默认「仅本机」（<code>local_only</code>），相关卡片不发给模型。按 NDA 核实外发授权后才选「允许模型使用」（<code>model_allowed</code>）。「导出脱敏 JSON」只带未归档且允许模型使用的工艺，排除原件路径和参考库。导入同代号档案保留已有的仅本机限制，交换前仍须检查自由文本。
+<p>导入旧版 8 字段 <code>aw.pmic.pdk_bundle.v1</code> 时，缺少的 <code>dcChar</code>、<code>acChar</code> 默认补为 <code>""</code>。合并同代号工艺时，仅对省略的键尝试保留本机已有值。先按 <code>alias + voltageDomain</code> 不区分大小写唯一匹配。仅当新旧一方未填电压域且原表中 <code>alias</code> 唯一时，才可只按别名匹配。两边电压域均非空且不同，或匹配不唯一时，缺失项留空。显式传入 <code>""</code> 会清空对应字段，空值不能当作零。</p></li>
 <li><strong>分步补齐项目档案</strong>　立项后点顶栏「🧬 项目档案」（<code>#profileChip</code>）。绑定目标工艺后，该按钮显示「🧬 档案 · &lt;工艺代号&gt;」。在档案内点「管理全局工艺与参考库 →」可直达知识库的全局台账。为项目选择目标工艺和最多 4 个参考库后，点「预览变更」（<code>previewProjectProfile</code>），核对卡片差异与派工预算，再由工程师「确认应用」（<code>applyProjectProfile</code>）。项目档案 <code>projectProfile</code> 按槽位更新现行项目卡，重复应用相同内容不增卡。工艺升版后须重新预览、确认。</li>
-<li><strong>复核结果</strong>　在「目标与规格」查规则卡，在「知识库」查器件选型表和「参考设计清单」。清单不计入模块设计进度，也不能转为本人知识。在「工艺」筛选栏（<code>#memPdkFilters</code>）按 <code>PDK:&lt;code&gt;</code> 标签筛选，当前项目工艺标有「（当前）」。见「跨工艺参考」警示时，按目标工艺重算尺寸和耐压裕量。</li>
+<li><strong>复核结果</strong>　在「目标与规格」查规则卡，在「知识库」查器件选型表「[工艺代号] 核心器件 DC/AC 特征与降额选型表」和「参考设计清单」。清单不计入模块设计进度，也不能转为本人知识。在「工艺」筛选栏（<code>#memPdkFilters</code>）按 <code>PDK:&lt;code&gt;</code> 标签筛选，当前项目工艺标有「（当前）」。见「跨工艺参考」警示时，按目标工艺重算尺寸和耐压裕量。
+<p>应用项目档案后，<code>pdk_devices</code> 在 3,600 字的必带卡预算内只收录完整器件行，超出时在卡尾注明省略行数。目标 PDK 为 <code>model_allowed</code> 时，各派工岗位自动带入该卡。芯助模型咨询（<code>askAssistant</code>）与任务规划（<code>planTask</code>）也优先自动带入，摘要预算分别为 1,800 字和 600 字。<code>local_only</code> 卡仅留本机。</p></li>
 </ol>
 <h3>项目经验 K001 ↔ 本人知识 M001</h3>
 <div class="gridwrap"><table><thead><tr><th scope="col">操作</th><th scope="col">入口与结果</th><th scope="col">保存前核对</th></tr></thead><tbody><tr><td>项目经验 → 本人知识</td><td>打开未撤回的 K001，点「吸收到本人知识」</td><td>保留来源项目和原版次，去除保密代号，补充跨项目适用条件与例外</td></tr><tr><td>本人知识 → 项目经验</td><td>切换到目标项目，打开 M001，点「转入项目知识」</td><td>对照本项目工艺、电源、温度、负载，重建项目内依据</td></tr><tr><td>一键转化</td><td>点「一键直接存为待核草稿」</td><td>保留原卡和版次，移除两个规格标签。弹窗中刚做的修改不会带入新卡</td></tr></tbody></table></div>
@@ -406,9 +418,16 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <p>直派未收到回执时，先核对作业列表。在原表单重试且输入和预览指纹均未变化时，系统会复用原请求号。若已受理但进度未显示，点刷新查看作业，勿另建一轮。</p>
 <h3>M1–M4 四阶渐进宽容度</h3>
 <p>派工前在「本轮迭代阶段与宽容度」选择本轮要核实的边界。新作业默认 M1，「评审纪要与规格提炼」无需选择阶段。</p>
-<p><strong>正向设计</strong>　各 AI 岗位默认遵循正向芯片工程师准则。次级寄生与扇出未定时，先按 IC 典型值估算负载，拍出可直接用于 Virtuoso/Spectre 仿真的具体器件初值，如晶体管沟道宽度、长度和补偿电容值。初值保留 2～4 位工程有效数字，列出 4～12 条核心物理算式。次级假设自动归入挂账清单，在 M1–M4 螺旋迭代中用实际参数逐项核销。各阶段都须满足硬边界。</p>
+<p><strong>正向设计</strong>　复核 AI 给出的器件尺寸时，按以下顺序检查推导依据。</p>
+<ol>
+<li><strong>确定场景。</strong> 根据上下游场景耦合关系，结合上游驱动能力、下游扇出与寄生，框定负载与瞬态区间。分别列出启动、稳态和负载跳变时的电流、摆幅与时间要求。</li>
+<li><strong>推导工作点和几何初值。</strong> 参照目标 PDK 器件的简要 DC/AC 特征，先由电路指标求所需跨导与压降裕量。采用 <code>gm/Id</code> 设计法时，按选定档位求 <code>Id = gm ÷ (gm/Id)</code>，查同一沟道长度和偏置下的 <code>Id/W</code>，由 <code>W = Id ÷ (Id/W)</code> 求宽度。对长沟道、强反型饱和区 MOS，也可用传统 <code>μCox</code> 平方律 <code>Id ≈ μCox × (W/L) × (VGS − Vth)² / 2</code> 反算宽长比。</li>
+<li><strong>验证边界。</strong> 用 Virtuoso/Spectre 复核工作区、带宽和瞬态响应。只围绕推导值做有依据的局部扫描，严禁用大范围盲目扫参代替机理设计。缺少工艺数据时列出待补项，不能猜测尺寸。</li>
+</ol>
+<p>初值保留 2～4 位工程有效数字，列出 4～12 条核心物理算式。次级假设列入挂账清单，在 M1–M4 迭代中用实际参数逐项核销。各阶段都须满足硬边界。</p>
+<p>缺少目标 PDK 器件表征时，M1/M2 可暂用同节点基准参数，须标明来源、工况和假设，并在挂账清单中列出目标 PDK 校准项。M3/M4 仍未校准的器件表征缺口须标为逾期。M4 缺少真实目标 PDK 表征或 PEX 后仿证据时不得签核。</p>
 <div class="gridwrap"><table><thead><tr><th scope="col">阶段</th><th scope="col">宽容度</th><th scope="col">本轮核对重点</th></tr></thead><tbody>
-<tr><td>M1 初版破局</td><td>高宽容</td><td>确认主拓扑和一阶指标，按典型负载估算器件初值，将扇出与寄生假设挂账。</td></tr>
+<tr><td>M1 初版破局</td><td>高宽容</td><td>确认主拓扑和一阶指标，按负载区间与工艺特征推导工作点和尺寸，将扇出与寄生假设挂账。</td></tr>
 <tr><td>M2 内部与 PVT</td><td>中宽容</td><td>复核支路衔接、偏置失配和极限工艺、电压、温度角的裕量。</td></tr>
 <tr><td>M3 接口联调</td><td>严接口</td><td>用真实扇出、阻抗和阈值核销接口假设，核对启动与保护时序。</td></tr>
 <tr><td>M4 后仿签核</td><td>零宽容</td><td>回代版图 PEX 寄生，复核热电安全工作区（SOA），清零挂账。有未决缺陷或待复核算式时不能放行。</td></tr>
@@ -420,7 +439,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <li><strong>精准勾选打回</strong>　点「打回问题步骤修改重核」。有真断点时默认只选对应执行步骤，否则预选全部卡点步骤。核对步骤号与问题，按需改选并补充修改指示后确认打回。下游复核与汇总会重做。若打回首步预研，依赖它的执行步骤也要重跑。</li>
 <li><strong>跨轮接力</strong>　点「带挂账项进入下一轮」，核对推荐阶段、沿用依据与精简任务说明。逐条补充核销方法，可直接派工或经派工预览确认。同项目内版次未变的本人知识（M###）自动沿用上轮选择，换版后需重新确认。</li>
 </ul>
-<p><strong>例</strong>　比较器输出扇出未定时，M1 可假设驱动 4 个输入，每个输入电容为 5.0 fF，连线寄生为 10 fF。按 4 × 5.0 fF + 10 fF = 30 fF 的负载估算输出级尺寸，将假设挂账。M3 按实际扇出复核翻转延迟，M4 用 PEX 寄生复验。若输出极性与保护逻辑相反，应打回对应步骤，要求更正极性并重核保护时序。</p>
+<p><strong>比较器示例（假设值）</strong>　若下游保护逻辑接入 2～4 个输入，每个输入为 5.0 fF，连线寄生为 10 fF，M1 估算负载为 20～30 fF。若输出须在 2.0 ns 内变化 1.0 V，最大负载下所需的平均充放电电流至少为 <code>30 fF × 1.0 V ÷ 2.0 ns = 15 μA</code>。结合上游驱动摆幅和 PDK 数据分别核算上拉、下拉管的工作区与尺寸，挂账记录负载假设。M3 按实际扇出复核翻转延迟，M4 用 PEX 寄生复验。若输出极性与保护逻辑相反，应打回对应步骤，要求更正极性并重核保护时序。</p>
 <p><strong>回查证据</strong>　展开原始派工计划可查验收条件与协作流程。步骤默认收起，仅提问中或失败的步骤默认展开。先看步骤摘要和算式徽章，展开后读交付正文，再按需查看原始指令、检索轨迹和冻结知识包。<code>aw-cards</code> 以候选卡预览展示，点「查看原文」可核对完整内容。</p>
 <h3>三层任务拆解、行为级锁框与同质多 Agent 优中选优工作流</h3>
 <p><strong>1 个总控分派专员 + 1～6 个共享经验库的通用执行 Agent</strong>。模型配置保留四组共 11 个核心席位。并行的电路（<code>design</code>）或版图（<code>layout</code>）Agent 共享完整的项目经验库和本轮获授权的经验库。总控按子任务分工，同一岗位可并行承担多个子任务。即使只优化一个小模块，也能让多个 Agent 同时探索不同路线。</p>
