@@ -2,6 +2,7 @@
 
 from collections import deque
 import json
+import math
 from pathlib import Path
 import re
 
@@ -148,7 +149,7 @@ _PMIC_LAYOUT_THINKING = (
     "严禁用大范围盲目扫参（Parametric Sweep）代替版图寄生、压降与热隔离机理核算。"
 )
 _PMIC_RESEARCH_THINKING = (
-    "提取所给资料中的电路连接、物理场景、稳态与高 di/dt 瞬态工况及器件参数，逐项注明出处与证据缺口。"
+    "提取资料中的电路连接、物理场景、稳态与高 di/dt 瞬态工况及器件参数，区分原文与本项目初设，注明出处与证据缺口。"
     "对照目标 PDK:* 器件 DC/AC 特征，指出跨工艺须按 gm/Id 或 μCox 重算的工作点与几何参数。"
     "严禁编造出处、孤立瞎猜或建议大范围盲目扫参。"
 )
@@ -293,9 +294,8 @@ _WORK_CALC = (
 )
 
 _PMIC_NOTE_STYLE = (
-    "\n像资深芯片工程师交设计手记，开头直入正题，严禁背诵“依据项目架构 VX、冻结快照 XX、前置工作卡 @v2 第几节”等公文套话。"
-    "引用就近标在相关表格行或结论旁，遵守本岗指定的交付结构。"
-    "所有推算数值保留 2～4 位有效数字，如 0.71 mV、430 nA、1.6 MHz，严禁脱离片上阻容容差的伪精度长小数。"
+    "\n按本岗结构写设计手记，开门见山，避免公文套话。引用紧随表格行或结论。"
+    "推算值按器件容差保留 2～4 位有效数字，如 0.71 mV。"
 )
 _PMIC_WORK_STYLE = (
     "\n设计正文依次写清以下五项。"
@@ -308,13 +308,12 @@ _PMIC_WORK_STYLE = (
     "禁止用简单加减法凑行数。"
 )
 _PMIC_SYSTEM_WORK_STYLE = (
-    "\n架构正文依次写清以下五项。"
-    "① 系统拓扑、控制调制路线取舍与闭环传递机理。"
-    "② 按应用场景与 PDK 耐压/功率器件能力的四本全局总账定量分解（Iq / 精度失调 RSS / 环路带宽与传播延迟 / 损耗效率与热面积账）。"
-    "③ 所负责维度的片内模块定量配额（targets）、端口电平阻抗与扇出边界（interface）及推荐攻关批次（P1～P3）对照表，"
-    "不越级下沉算小信号管 W/L。"
-    "④ 最易发生的 1～3 个系统级耦合失效风险（环路次谐波或模式切换抖动、上下电时序竞争、高 di/dt 地弹串扰、热电 SOA 越界等）。"
-    "⑤ 顶层闭环或 Verilog-A 行为级最小验证激励、观测节点与通过判据，严禁用大范围盲目扫参代替系统传递与总账核算。"
+    "\n架构正文分五项。"
+    "① 拓扑与调制取舍、闭环传递机理。"
+    "② 按应用场景与 PDK 能力定量分解四本全局总账。"
+    "③ 模块配额（targets）、端口边界（interface）与攻关批次（P1～P3）对照表，不越级下沉算小信号管 W/L。"
+    "④ 1～3 个系统级耦合风险，如次谐波、时序竞争、地弹或热电 SOA 越界。"
+    "⑤ 顶层闭环或 Verilog-A 行为级最小验证激励、观测节点与通过判据。"
     "aw-calc 只留 4～12 条决定系统四本总账、环路交越与损耗边界的核心物理算式，禁止用简单加减法凑行数。"
 )
 _PMIC_LAYOUT_WORK_STYLE = (
@@ -323,13 +322,14 @@ _PMIC_LAYOUT_WORK_STYLE = (
     "② 按上下游稳态电流与瞬态 di/dt 回路，参照 PDK 金属、过孔及匹配特征，给出压降与寄生定量推导链。"
     "③ 能照着落图的核心器件分指、护环与关键网络金属层、线宽、间距、过孔阵列及寄生估算对照表。"
     "④ 最易发生的 1～3 个具体版图或物理失效机制。"
-    "⑤ 最小 Virtuoso/DRC/LVS/PEX 核验点、观测网络与通过判据，严禁用大范围盲目扫参代替物理核算。"
+    "⑤ 最小 Virtuoso/DRC/LVS/PEX 核验点、观测网络与通过判据。"
     "aw-calc 只留 4～12 条决定核心参数的物理算式，优先核对电流密度、过孔分流、压降、寄生与发热，禁止用简单加减法凑行数。"
 )
 _PMIC_WORK_CALC = (
-    "\n将核心算式在文末合并为一个 ```aw-calc 围栏，块内只写 JSON 数组。"
-    "每行仅用 label、expression、claimed、unit、tolerance 五个字符串字段。统一单位后代入数值，"
-    f"claimed 与正文精度一致，tolerance 为考虑舍入的非负绝对容差。{_CALC_EXPRESSION}"
+    "\n文末单个 ```aw-calc 围栏只写 JSON 数组，逐行仅含字符串 label、expression、claimed、unit、tolerance（含舍入的非负绝对容差）。"
+    "calc_verify 支持十进制、科学计数、四则、括号、pi、sqrt/ln/log10/exp 和弧度制 atan/sin/cos，atan 转相位角（度）须 * 180 / pi。"
+    "^ 或 ** 指数限 -24..24 整数常量，开方用 sqrt(...)，禁用 ^0.5。"
+    'claimed 与正文精度一致，unit 仅作标签，expression 须显式换算 SI 倍率，如 0.1*0.005*1e3 对应 claimed="0.5"、unit="mV"。'
 )
 
 _MATURITY_DIRECTIVES = {
@@ -356,7 +356,7 @@ _M1_SYSTEM_WORK = (
     "不越级下沉算小信号子模块内部晶体管 W/L，严禁用大范围盲目扫参代替总账与环路核算。"
 )
 _M1_WORK_NOTES = (
-    "正文直给结论、参数表与 aw-calc，普通子支路控制在 900～2000 字，禁止免责套话。"
+    "普通子支路控制在 900～2000 字。"
     "文末列 2～5 条一行式【挂账假设】，逐条注明建议归入 M2、M3 或 M4 核销。"
 )
 _M1_OPT_FRAME = (
@@ -464,25 +464,94 @@ _TIER_DIRECTIVES = {
 }
 
 
+_CALC_DIAGNOSTIC = "【本机算式复算诊断】"
+
+
+def _scale_hint(claimed, computed):
+    """Suggest a conversion only for like-signed, nonzero values within 2% of a known ratio."""
+    try:
+        ratio = float(str(claimed).replace("−", "-")) / float(str(computed).replace("−", "-"))
+    except (ValueError, ZeroDivisionError):
+        return ""
+    if not math.isfinite(ratio) or ratio <= 0:
+        return ""
+    for factor, conversion in ((180 / math.pi, "* 180 / pi"), (math.pi / 180, "* pi / 180")):
+        if math.isclose(ratio, factor, rel_tol=0.02):
+            return f"疑似弧度与角度换算偏差，核对是否需 {conversion}"
+    power = math.log10(ratio)
+    exponent = 3 * round(power / 3)
+    if exponent and abs(power - exponent) <= math.log10(1.02):
+        return f"疑似 SI 单位倍率偏差，核对是否需 ×10^{exponent}"
+    return ""
+
+
+def calc_diagnostics(result):
+    """Render host checks from this result only. Keep passed rows in the count, not the detail."""
+    calc = result.get("calc") or {}
+    rows = result.get("checks") or calc.get("rows") or []
+    errors = []
+    for row in rows:
+        if row.get("status") == "pass" and not row.get("formatError"):
+            continue
+        item = {k: row.get(k) for k in ("label", "expression", "claimed", "computed", "unit")}
+        item["error"] = row.get("error") or row.get("message") or row.get("status")
+        hint = _scale_hint(item["claimed"], item["computed"])
+        if hint:
+            item["hint"] = hint
+        errors.append(item)
+    bad_format = calc.get("formatError") or any(r.get("formatError") for r in rows)
+    failed = calc.get("failed") or len(errors) or int(bool(bad_format))
+    if not (rows or failed or bad_format):
+        return ""
+    summary = f"通过 {len(rows) - len(errors)} 项，待核 {failed} 项。"
+    if bad_format:
+        summary += "aw-calc 格式错误，须提供单个完整 JSON 数组围栏。"
+    if errors:
+        summary += json.dumps(errors, ensure_ascii=False, separators=(",", ":"))
+    return "\n\n" + _CALC_DIAGNOSTIC + summary
+
+
 _PRIOR_BOUNDARY = re.compile(r"风险|待核|边界|反例|阈值|裕度|裕量|冲突|缺口|结论")
 _PRIOR_QUANTITY = re.compile(
     r"\d|[=<>≤≥≈≠±×÷%℃°Ω]|(?<![A-Za-z])(?:[fpnuμµmkMG]?(?:V|A|W|F|H|Hz|s|Ohm)|dB|ppm)(?![A-Za-z])"
 )
+_PRIOR_BLOCK = re.compile(
+    r"^[ \t]*(?P<fence>(?P<mark>[`~])(?P=mark){2,})[ \t]*(?:aw-calc|aw-topology|verilog(?:-?a)?)\b"
+    r".*?^[ \t]*(?P=fence)(?P=mark)*[ \t]*\r?$"
+    rf"|^{re.escape(_CALC_DIAGNOSTIC)}[^\r\n]*\Z",
+    re.MULTILINE | re.DOTALL | re.IGNORECASE,
+)
+_TABLE_SEPARATOR = re.compile(r"\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?")
 
 
 def compact_prior_text(text, limit=1100):
-    """Budget the prose only. Keep every calculation and behavioral model fence intact."""
+    """Budget prose and complete table rows, preserving fenced artifacts and host diagnostics."""
     if not isinstance(text, str) or len(text) <= 1200:
         return text
 
-    body = r"[ \t]*(?:aw-calc|veriloga?)\b.*?"
-    parts = re.split(rf"(```{body}```|~~~{body}~~~)", text, flags=re.DOTALL | re.IGNORECASE)
-    blocks = parts[1::2]
-    prose = "\n".join(parts[::2]).strip()
+    blocks = []
+
+    def protect(match):
+        blocks.append(match.group())
+        return "\n"
+
+    prose = _PRIOR_BLOCK.sub(protect, text).strip()
+    lines = prose.splitlines()
     candidates = {}
     in_summary = False
-    for index, line in enumerate(prose.splitlines()):
+    table = None
+    for index, line in enumerate(lines):
         key = line.strip()
+        # Outer pipes are optional in GFM. Require a pipe in the delimiter so that
+        # a horizontal rule under a line of prose does not start a table.
+        if "|" not in key:
+            table = None
+        elif (table is None and index + 1 < len(lines) and "|" in lines[index + 1]
+              and _TABLE_SEPARATOR.fullmatch(lines[index + 1].strip())):
+            table = index
+            continue
+        elif table is not None and index == table + 1:
+            continue
         if not key:
             in_summary = False
             continue
@@ -498,19 +567,29 @@ def compact_prior_text(text, limit=1100):
             priority = 2
         else:
             priority = 3
-        if key not in candidates or priority < candidates[key][0]:
-            candidates[key] = (priority, index, line)
+        identity = (table, key)
+        if identity not in candidates or priority < candidates[identity][0]:
+            candidates[identity] = (priority, index, table)
 
     # Choose by priority, then restore the source order, counting newline separators.
     selected = {}
-    remaining = limit
-    for _, index, line in sorted(candidates.values()):
-        if len(line) <= remaining:
-            selected[index] = line
-            remaining -= len(line) + 1
-    digest = "\n".join(selected[i] for i in sorted(selected)) if selected else prose[:limit]
+    remaining = limit + 1  # The last line needs no trailing newline.
+    for _, index, table in sorted(candidates.values()):
+        # Charge the header once, atomically with the first selected row of this table.
+        group = {index: lines[index]}
+        if table is not None and table not in selected:
+            group[table] = ("\n" if table else "") + lines[table]
+            group[table + 1] = lines[table + 1]
+        cost = sum(len(line) + 1 for line in group.values())
+        if cost <= remaining:
+            selected.update(group)
+            remaining -= cost
+    digest = "\n".join(selected[i] for i in sorted(selected)).lstrip("\n")
+    if not digest and lines and "|" not in lines[0]:
+        digest = lines[0][:limit]
     digest += f"\n[…上游长文已自动提炼核心结论、算式与风险摘要，原文共 {len(text)} 字]"
-    return "\n".join([digest, *blocks])
+    result = "\n".join([digest, *blocks])
+    return result if len(result) < len(text) else text
 
 
 def compact_prior_map(t, prior, *, slim=False):
@@ -555,6 +634,8 @@ def _core_followup(t, fields, *, slim=False):
         raise ValueError("追问或退回的输入版本已变化，请核对当前交付。")
     fields["最新要求"] = recent.pop()["text"]
     fields["原交付"] = previous["text"]
+    if slim and t.get("coreRun") and t["mode"] == "return":
+        fields["原交付"] += calc_diagnostics(previous)
     if slim and t["mode"] == "ask" and len(previous["text"]) > 1800:
         fields["原交付"] = compact_prior_text(previous["text"], limit=1600)
     fields["相关历史"] = [{"类型": e["kind"], "内容": e["text"][:1200]} for e in recent]
@@ -619,12 +700,9 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
     if pmic_core:
         if pmic_distill:
             instructions = "只整理所选意见，保留原话出处、前提、反例与疑问，不新增设计结论或推断采纳状态。"
-        elif pmic_research:
-            prompt += "\n区分原文工况与本项目初设，逐项注明可移植的证据和待重算的参数。"
-        else:
+        elif not pmic_research:
             prompt += (
-                "\n作为芯片研发专员，直接给出明确工程判断、拓扑与参数推导、假设工况及具体物理/电路失效风险与验证判据。"
-                "用户只拍板有实质影响的架构取舍与方向决策，常规参数选型、审查复算与归纳由 AI 直接给出明确结论；"
+                "\n作为芯片研发专员，直接给出工程判断，只请用户裁决影响架构或方向的取舍。"
                 "依据不足时按上下游场景耦合框定量级区间并参照 PDK 器件特征推导，标明假设依据、适用边界与待核销条件。"
             )
         prompt += (
@@ -697,7 +775,7 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
     elif t["phase"] == "manual":
         prompt += "\n直接在 deliverable 交付用户请求的完整成果。日常任务 needs_decision=false，decision 为空。仅需人类做重大取舍时置 true 并给出可选项与推荐。next_step 列出具体下一步。"
         schema = FINAL
-    else:
+    elif not (pmic_prompt and t["phase"] == "work"):
         prompt += "\n给出本岗位独立完成的交付。按实际需要给出正文、公式、决策表、设计、测试清单或代码。通常不超过1100字。不要重复其他岗位职责。"
     if schema is CHECK:
         prompt += CHECK_RULE
@@ -707,7 +785,6 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
     if pmic_prompt:
         prompt += _PMIC_NOTE_STYLE
         if t["phase"] == "work" and not pmic_distill:
-            prompt = prompt.replace("通常不超过1100字。", "")
             if pmic_research:
                 prompt += "\n仅在有依据且需复算原文数据时附算式，不补造缺失的参数。" + _PMIC_WORK_CALC
             else:
@@ -723,7 +800,7 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
             f"{_CALC_EXPRESSION}claimed 为结论数值，tolerance 为有依据的非负绝对容差。"
             "先统一单位，禁止调用工具。仅在有依据时写计算行，无计算无需附块。"
         )
-    if t.get("reportMode")=="engineering" and t["phase"]=="check":
+    if t.get("phase") == "check" and (pmic_core or t.get("reportMode") == "engineering"):
         prompt += (
             "\n结合本机独立算术复算记录，重点核查输入工况、量纲换算与物理公式适用边界。"
             if pmic_core else "\n关注本机独立算术核对记录，另查输入、单位换算和公式适用性。算术一致不能代替工程验证。"
@@ -780,7 +857,12 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
                     directive = _TIER_DIRECTIVES["system"]["summary"] + architecture_rules["summary"] + sections
             else:
                 directive = _TIER_DIRECTIVES.get(tier, {}).get(stage)
-                if route_step and stage == "frame":
+                if pmic_prompt and tier == "system" and stage == "frame":
+                    directive += (
+                        "为使 Spectre dcOp/tran 收敛，.va 须包含 disciplines.vams，比较器和开关的离散输出用 "
+                        "transition()/slew() 平滑，idt() 须限幅并复位。"
+                    )
+                elif route_step and stage == "frame":
                     directive = f"第 1 步输出《{PMIC_ROUTE_FRAME}》。统一输入输出、负载、激励、四本总账、测量方法和淘汰判据。"
                 elif tier == "subblock_opt" and stage_level == "m1" and stage == "frame":
                     directive = _M1_OPT_FRAME

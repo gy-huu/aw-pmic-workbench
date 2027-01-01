@@ -342,12 +342,16 @@ def _ensure_architectures(db):
     _protect(db, "project_architectures")
 
 
-def _architecture_versions(db, pid, *, include_refs=False, include_latest=False):
+def _architecture_versions(db, pid, *, include_refs=False, include_latest=False, include_blocks=False):
     if not _architectures_exist(db):
         return []
     pins = "" if not include_refs else """,refs,
                   CASE WHEN json_type(topology,'$.drawingBasis')='object'
                        THEN json_extract(topology,'$.drawingBasis') END AS drawingBasis"""
+    if include_blocks:
+        # Only verified revisions can receive attributable engineering evidence.
+        pins += """,CASE WHEN status='verified' AND json_type(topology,'$.blocks')='array'
+                        THEN json_extract(topology,'$.blocks') END AS _blocks"""
     versions = [dict(row) for row in db.execute(
         f"""SELECT rev,title,status,run_id AS runId,job_id AS jobId,job_version AS jobVersion,
                   goal_rev AS goalRev,length(markdown) AS chars,
@@ -355,8 +359,10 @@ def _architecture_versions(db, pid, *, include_refs=False, include_latest=False)
                   json_array_length(open_risks) AS riskCount,reason,at{pins}
            FROM project_architectures WHERE project_id=? ORDER BY rev DESC""", (pid,)
     )]
-    if include_refs:
-        for item in versions:
+    for item in versions:
+        if include_blocks:
+            item["_blocks"] = json.loads(item["_blocks"] or "[]")
+        if include_refs:
             item["refs"] = json.loads(item["refs"])
             if basis := item.pop("drawingBasis"):
                 item["drawingBasis"] = json.loads(basis)
@@ -450,16 +456,20 @@ def card_digest(card):
     return hashlib.sha256(_dump(content).encode()).hexdigest()
 
 
+def _pinned_card_rows(db, pid, refs):
+    # Visit pins first so SQLite uses the full (project_id, id, rev) index.
+    return db.execute(
+        """SELECT r.* FROM json_each(?) p CROSS JOIN card_revisions r
+           ON r.project_id IN (?,?) AND r.id=json_extract(p.value,'$.id')
+           AND r.rev=json_extract(p.value,'$.rev')""", (_dump(refs), pid, PERSONAL_PROJECT_ID)
+    )
+
+
 def _architecture_digests(db, pid, refs):
     # Each pin names exactly one revision per id, which need not be the current head.
     if not refs:
         return {}
-    # Visit pins first so SQLite uses the full (project_id, id, rev) index.
-    return {row["id"]: card_digest(_card(row)) for row in db.execute(
-        """SELECT r.* FROM json_each(?) p CROSS JOIN card_revisions r
-           ON r.project_id IN (?,?) AND r.id=json_extract(p.value,'$.id')
-           AND r.rev=json_extract(p.value,'$.rev')""", (_dump(refs), pid, PERSONAL_PROJECT_ID)
-    )}
+    return {row["id"]: card_digest(_card(row)) for row in _pinned_card_rows(db, pid, refs)}
 
 
 def _architecture_pins(db, pid, refs):
@@ -1234,11 +1244,12 @@ class CoreStore:
 
     classify_for_archive = staticmethod(classify_for_archive)
 
-    def list_architectures(self, project_id, *, include_refs=False, include_latest=False):
+    def list_architectures(self, project_id, *, include_refs=False, include_latest=False, include_blocks=False):
         _identifier(project_id, "P")
         with self._open() as db:
             _versions(db, project_id)
-            return _architecture_versions(db, project_id, include_refs=include_refs, include_latest=include_latest)
+            return _architecture_versions(db, project_id, include_refs=include_refs,
+                                          include_latest=include_latest, include_blocks=include_blocks)
 
     def architecture_snapshot(self, project_id, rev):
         """Read one validated revision after the caller has already listed its history."""
@@ -1248,7 +1259,7 @@ class CoreStore:
             _versions(db, project_id)
             return _architecture(db, project_id, rev)
 
-    def get_architecture(self, project_id, rev=None, *, include_refs=False):
+    def get_architecture(self, project_id, rev=None, *, include_refs=False, include_blocks=False):
         _identifier(project_id, "P")
         if rev not in (None, ""):
             if type(rev) is str and re.fullmatch(r"[0-9]{1,16}", rev):
@@ -1256,7 +1267,7 @@ class CoreStore:
             _revision(rev)
         with self._open() as db:
             _versions(db, project_id)
-            versions = _architecture_versions(db, project_id, include_refs=include_refs)
+            versions = _architecture_versions(db, project_id, include_refs=include_refs, include_blocks=include_blocks)
             current = versions[0]["rev"] if versions else 0
             _match(current or not rev, "项目架构版本不存在，请刷新后核对。")
             return dict(projectId=project_id, currentRev=current, versions=versions,
@@ -1763,6 +1774,29 @@ class CoreStore:
         if personal_version:
             snapshot["omittedPersonalRevisions"] = personal_version
         return snapshot, history
+
+    def batch_card_revisions(self, project_id, pins, *, heads=None):
+        """Read only the requested revisions. Missing pins remain absent for callers to reject."""
+        _identifier(project_id, "P")
+        pairs = {(_identifier(key, "K"), _revision(rev)) for key, rev in pins}
+        if not pairs:
+            return {}
+        with self._open() as db:
+            _versions(db, project_id)
+            if heads is None:
+                heads = _heads(db, project_id)
+                if self.collab:
+                    self.collab.annotate_cards(db, project_id, heads)
+            refs = [dict(id=key, rev=rev) for key, rev in pairs if key in heads]
+            reasons, cause = _staleness(heads)
+            result = {}
+            for row in _pinned_card_rows(db, project_id, refs):
+                card = _card(row, project_id)
+                head = heads[card["id"]]
+                if head.get("sharedFromRev") and card["rev"] >= head["sharedFromRev"]:
+                    card.update(shared=True, domain=head["domain"], sharedFromRev=head["sharedFromRev"])
+                result[card["id"], card["rev"]] = _display(card, heads, reasons, cause)
+        return result
 
     def history(self, project_id, card_id):
         _identifier(project_id, "P")

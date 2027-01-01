@@ -254,7 +254,14 @@
       const a = p.audit;
       const labels = { conflict: '存在冲突', needs_detail: '需补充细节', duplicate: '疑似重复', merge: '建议合并',
         clear: '未发现冲突', clean: '未发现冲突' };
-      const related = (a.related || a.conflicts || []).map((item) => {
+      const hits = pmic ? [...(a.conflicts || []), ...(a.related || [])] : (a.related || a.conflicts || []);
+      const seen = new Set();
+      const related = hits.map((item) => {
+        if (pmic) {
+          const key = item.id || item.code || JSON.stringify([item.title, item.why || item.issue]);
+          if (seen.has(key)) return '';
+          seen.add(key);
+        }
         const card = state().cards.find((c) => c.id === item.id && c.shared);
         const label = [item.code || card?.code, item.title || card?.title, item.why || item.issue].filter(Boolean).join(' · ');
         return '<div>' + (links && card ? titleLink('card', label, card.id, p.id, false) : h(label)) + '</div>';
@@ -264,10 +271,7 @@
         ${summary ? '<div>' + h(summary) + '</div>' : ''}${related}
         ${(a.questions || []).map((q) => '<div>' + h(q) + '</div>').join('')}</div>`;
     }
-    function proposalPanel(r) {
-      const all = r.cardProposals || [];
-      if (!all.length) return '';
-      const mine = new Set(pendingKnowledge(r));
+    function proposalTiles(r, proposals, mine) {
       const tile = (p) => {
         const c = p.card || {}, key = 'proposal:' + p.id;
         const resolved = state().cards.find((item) => item.id === p.resolvedCardId && item.shared);
@@ -300,11 +304,26 @@
             resolved.code + ' R' + p.resolvedRev, resolved.id, 'textlink', 'data-rev="' + h(p.resolvedRev) + '"') : ''}
           ${controls.length ? '<div class="tail">' + controls.join('') + '</div>' : ''}</article>`;
       };
+      return proposals.map(tile).join('');
+    }
+    if (pmic) window.document?.addEventListener('toggle', ({ target }) => {
+      if (!target.open || !target.matches('details[data-team-closed]')) return;
+      const r = room();
+      const closed = (r.cardProposals || []).filter((p) => !openProposal(p));
+      target.insertAdjacentHTML('beforeend', proposalTiles(r, closed, new Set()));
+      delete target.dataset.teamClosed;
+    }, true);
+    function proposalPanel(r) {
+      const all = r.cardProposals || [];
+      if (!all.length) return '';
+      const mine = new Set(pendingKnowledge(r));
       const closed = all.filter((p) => !openProposal(p));
+      const lazy = pmic && closed.length > 6;
       return `<section class="panel team-takeovers"><div class="panel-head"><h2>共同项目知识 · 查重与合入协同</h2>
         ${tag('待我处理 ' + mine.size, mine.size ? 'warn' : '')}</div>
-        <div class="cv-list">${all.filter(openProposal).map(tile).join('')}
-        ${closed.length ? '<details><summary>处理记录 · ' + closed.length + '</summary>' + closed.map(tile).join('') + '</details>' : ''}
+        <div class="cv-list">${proposalTiles(r, all.filter(openProposal), mine)}
+        ${closed.length ? '<details' + (lazy ? ' data-team-closed' : '') + '><summary>处理记录 · ' + closed.length +
+          '</summary>' + (lazy ? '' : proposalTiles(r, closed, mine)) + '</details>' : ''}
         </div></section>`;
     }
     function sharedArchitecturePanel(r) {

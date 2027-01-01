@@ -14,6 +14,12 @@ REFERENCE = re.compile(
 )
 NOTICE = "所选图纸或审阅状态已变化。请重新选择同版材料并预览。"
 DEVICE_KEYS = frozenset("w l m nf fingers r c res cap mult wf wt".split())
+STIMULUS_KEYS = frozenset("vdc idc dc acm pacmag source v1 v2 i1 i2 td tr tf pw per freq".split())
+PMIC_KEYS = DEVICE_KEYS | STIMULUS_KEYS | frozenset("value ind temp esr dcr area pj model".split())
+_SOURCE_OR_LOAD = re.compile(
+    r"(?:^|[/_.])(?:[vi](?:in|out|dc|dd|ss|bat|ref|bias|src|source|pulse|pwl|sin|ac|\d)|[vircl]?load|supply|source|src)",
+    re.I,
+)
 WAVE_STATS = ("min", "atMin", "max", "atMax", "final")
 OPTIONAL_WAVE_STATS = ("steadyMean", "steadyRipplePp", "settlingTime", "bandwidth3dBHz")
 AC_STATS = ("dcGainDb", "ugbHz", "phaseMarginDeg", "gainMarginDb")
@@ -71,7 +77,7 @@ def parameter_rows(values):
     return rows
 
 
-def instance_parameters(inst):
+def instance_parameters(inst, *, keys=DEVICE_KEYS):
     """Merge direct device attributes without hiding conflicting explicit params."""
     params = inst.get("params", {})
     if type(params) is not dict:
@@ -80,13 +86,33 @@ def instance_parameters(inst):
     known = {k.casefold(): v for k, v in params.items() if type(k) is str}
     for name, value in inst.items():
         key = name.casefold()
-        if key not in DEVICE_KEYS:
+        if key not in keys:
             continue
         if key not in known:
             merged[name] = value
         elif value != known[key] or (type(value) is bool) != (type(known[key]) is bool):
             conflicts[name] = value
     return merged, conflicts
+
+
+def _instance_priority(entry):
+    """Stable sort across both views so late operating conditions survive the excerpt limit."""
+    _, inst = entry
+    name = inst.get("name", inst.get("id"))
+    if isinstance(name, str) and _SOURCE_OR_LOAD.search(name):
+        return 0
+    params = inst.get("params", {})
+    for fields in (inst, params):
+        if isinstance(fields, dict) and any(isinstance(k, str) and k.casefold() in STIMULUS_KEYS for k in fields):
+            return 0
+    return 1
+
+
+def _model_token(value):
+    if type(value) is not str or not value.isprintable() or not 1 <= len(value) <= 48:
+        return False
+    token = unicodedata.normalize("NFKC", value)
+    return token not in (".", "..") and not re.search(r"[/\\:\s]", token)
 
 
 def validate(value):
@@ -123,7 +149,7 @@ def wire(value):
     )
 
 
-def describe(d, *, rows=None):
+def describe(d, *, rows=None, pmic_only=False):
     """Return a bounded excerpt. Optional structured rows obey the same disclosure limit."""
     state = {
         "approved": "已接收的材料",
@@ -198,7 +224,7 @@ def describe(d, *, rows=None):
         unit = scalar(wave.get("unit", "s"))
         title = "波形，时间单位 s" if unit == "s" else f"波形，横轴单位 {unit or 's'}"
         summary = wave.get("acSummary")
-        if type(summary) is dict:
+        if unit == "Hz" and type(summary) is dict:
             stats = {k: summary[k] for k in AC_STATS if number(summary.get(k))}
             if stats:
                 add("AC环路摘要", stats)
@@ -206,23 +232,38 @@ def describe(d, *, rows=None):
             stats = {k: channel.get(k) for k in ("name", "unit", *WAVE_STATS)}
             stats.update({k: channel[k] for k in OPTIONAL_WAVE_STATS if k in channel})
             add(title, stats)
-    for view, title in ((sch, "原理图实例"), (layout, "版图实例")):
-        for inst in (view or {}).get("instances", []):
-            pins = inst.get("pins", [])
-            merged, conflicts = instance_parameters(inst)
-            if not all(type(key) is str and (type(v) is str or number(v)) for key, v in merged.items()):
-                raise ValueError("实例参数只接受文字或有限数值。")
-            params = {k: scalar(v) for k, v in merged.items() if k.casefold() in DEVICE_KEYS}
-            if not (pins or params):
-                continue
-            item = dict(
-                name=scalar(inst.get("name", inst.get("id"))),
-                params=params,
-                pins=[[scalar(p.get("name")), scalar(p.get("net"))] for p in pins],
-            )
-            if conflicts:
-                item["direct"] = {k: scalar(v) for k, v in conflicts.items()}
-            add(title, item)
+    keys = PMIC_KEYS if pmic_only else DEVICE_KEYS
+
+    def disclosed(fields):
+        return {
+            k: scalar(v) for k, v in fields.items()
+            if k.casefold() in keys and (k.casefold() != "model" or _model_token(v))
+        }
+
+    instances = (
+        (title, inst)
+        for view, title in ((sch, "原理图实例"), (layout, "版图实例"))
+        for inst in (view or {}).get("instances", [])
+    )
+    if pmic_only:
+        instances = sorted(instances, key=_instance_priority)
+    for title, inst in instances:
+        pins = inst.get("pins", [])
+        merged, conflicts = instance_parameters(inst, keys=keys)
+        if not all(type(key) is str and (type(v) is str or number(v)) for key, v in merged.items()):
+            raise ValueError("实例参数只接受文字或有限数值。")
+        params = disclosed(merged)
+        direct = disclosed(conflicts)
+        if not (pins or params or direct):
+            continue
+        item = dict(
+            name=scalar(inst.get("name", inst.get("id"))),
+            params=params,
+            pins=[[scalar(p.get("name")), scalar(p.get("net"))] for p in pins],
+        )
+        if direct:
+            item["direct"] = direct
+        add(title, item)
     if omitted:
         lines.append(f"另有 {omitted} 项超出本段限额，未转交。不得推测其内容，需要时请工程师补充。")
     return "\n".join(lines), omitted

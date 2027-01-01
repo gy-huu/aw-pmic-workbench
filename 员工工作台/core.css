@@ -3981,7 +3981,8 @@ body.aw-core[data-edition="pmic"] #archBlockInspector .chip {
 .arch-flow-caption.is-active .arch-label-bg { stroke: var(--mint); }
 .arch-svg-flow.is-active path { stroke: var(--mint); stroke-width: 2.8px; }
 .arch-flow-caption.is-active text { fill: var(--mint); font-weight: 700; }
-.arch-diagram-wrap:has(.arch-svg-block.is-active) .arch-svg-flow:not(.is-active) { opacity: .12; }
+/* Dim other visible wires without revealing branches hidden in trunk mode. */
+.arch-diagram-wrap:where(:has(.arch-svg-block.is-active)) .arch-svg-flow:not(.is-active) { opacity: .12; }
 .arch-diagram-wrap:has(.arch-svg-block.is-active) .arch-flow-caption:not(.is-active),
 .arch-diagram-wrap[data-edge-mode="trunk"] [data-trunk="false"]:not(.is-active) {
   opacity: 0;
@@ -4018,6 +4019,7 @@ body.aw-core[data-edition="pmic"] #lifecycleStrip [data-status=verified] {
   border-color: var(--mint-line);
   color: var(--mint);
 }
+body.aw-core[data-edition="pmic"] #lifecycleStrip [data-status=info],
 .pmic-lifecycle-strip button.ghost:hover {
   background: var(--cyan-bg);
   border-color: var(--cyan-line);
@@ -4971,6 +4973,27 @@ body.aw-core[data-edition="pmic"] .pmic-registry-fields {
 }
 body.aw-core[data-edition="pmic"] .pmic-registry-fields.is-rule {
   grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+body.aw-core[data-edition="pmic"] #registryDevices {
+  container-type: inline-size;
+}
+body.aw-core[data-edition="pmic"] #registryDevices .pmic-registry-fields {
+  gap: 6px 8px;
+}
+body.aw-core[data-edition="pmic"] #registryDevices .form-group {
+  gap: 2px;
+}
+body.aw-core[data-edition="pmic"] #registryDevices input {
+  padding: 5px 8px;
+}
+/* Keep DC and AC summaries side by side, with room for multiple readings. */
+@container (min-width: 760px) {
+  body.aw-core[data-edition="pmic"] #registryDevices .pmic-registry-fields {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  body.aw-core[data-edition="pmic"] #registryDevices .form-group:has(:is([name="dcChar"], [name="acChar"])) {
+    grid-column: span 2;
+  }
 }
 body.aw-core[data-edition="pmic"] .pmic-registry-entry {
   padding: 12px;

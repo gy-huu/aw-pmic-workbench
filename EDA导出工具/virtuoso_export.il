@@ -115,7 +115,9 @@ procedure(awGeoNet(obj esc)
 procedure(awGeoParams(port inst esc counts)
   let((keys values cdf key sep)
     keys = '("w" "l" "m" "nf" "fingers" "r" "c" "vdc" "model"
-             "mult" "wf" "wt" "res" "cap" "dc" "idc" "value" "ind")
+             "mult" "wf" "wt" "res" "cap" "dc" "idc" "value" "ind"
+             "v1" "v2" "i1" "i2" "td" "tr" "tf" "pw" "per"
+             "acm" "pacmag" "esr" "dcr" "temp")
     values = makeTable('awGeoValues nil)
     when(isCallable('cdfGetInstCDF)
       cdf = car(errset(cdfGetInstCDF(inst) nil)))

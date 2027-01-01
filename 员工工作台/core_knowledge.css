@@ -505,6 +505,19 @@ html[data-theme='light'] .ck-root .ck-lenses button[aria-pressed='true'] {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.ck-root .ck-rel-links .ck-parameter {
+  width: 100%;
+  max-width: 100%;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.ck-root .ck-parameter small {
+  display: block;
+  color: var(--ck-muted);
+  font-size: 12px;
+}
 .ck-root .ck-warning {
   border-left: 2px solid var(--ck-red);
   border-radius: 6px;
@@ -878,7 +891,7 @@ body.aw-core[data-edition="pmic"] #pmicAssistPanel .pa-team button {
   border-bottom-color: var(--line);
 }
 body.aw-core[data-edition="pmic"] .pa-team .pa-icon { color: var(--soft); }
-body.aw-core[data-edition="pmic"] .pa-group .pa-item { border-left: 3px solid var(--pa-tone); }
+body.aw-core[data-edition="pmic"] #pmicAssistPanel .pa-group .pa-item { border-left: 3px solid var(--pa-tone); }
 body.aw-core[data-edition="pmic"] .pa-feed summary { cursor: pointer; color: var(--soft); margin: 12px 0 6px; }
 body.aw-core[data-edition="pmic"] .pa-feed details .pa-item { background: var(--subtle); }
 body[data-edition="pmic"] .pa-item {

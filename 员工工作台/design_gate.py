@@ -31,6 +31,7 @@ class SubjectConflict(Conflict):
 
 
 _WAL_SETUP = threading.Lock()
+_SHARED_SOURCES = threading.local()
 _LIMIT = 8 * 1024 * 1024
 _LOCAL_SOURCE_LIMITS = {
     "libCellView": 240, "designPath": 512, "geometryFile": 240, "wavePath": 512,
@@ -1000,6 +1001,31 @@ class ReviewGate:
         with self._open() as db:
             return _request(db, rid, digest, project) if db is not None else None
 
+    @contextmanager
+    def shared_sources(self, project_id):
+        project = _id(project_id, "P")
+        cache = {}
+        previous = getattr(_SHARED_SOURCES, "active", None)
+        _SHARED_SOURCES.active = (self, project, cache)
+        try:
+            yield
+        finally:
+            _SHARED_SOURCES.active = previous
+
+    def _active_cache(self, project):
+        shared = getattr(_SHARED_SOURCES, "active", None)
+        return shared[2] if shared and shared[0] is self and shared[1] == project else None
+
+    def _project_sources(self, db, project, *, latest=None):
+        cached = self._active_cache(project)
+        if cached is not None:
+            if latest is not None:
+                cached["latest"] = latest
+            if "rows" not in cached:
+                cached["rows"] = _local_sources(db, project)
+            return cached["rows"]
+        return _local_sources(db, project)
+
     def view(self, project_id):
         project = _id(project_id, "P")
         with self._open() as db:
@@ -1028,7 +1054,7 @@ class ReviewGate:
                 totals[subject] = totals.get(subject, 0) + 1
                 number[row["id"]] = totals[subject]
             comments = _feedback(db, project)
-            sources = _local_sources(db, project)
+            sources = self._project_sources(db, project, latest=latest)
             return [
                 _decorate(
                     _render(row, latest.get(row["subject"], ""), comments.get(row["id"], []),
@@ -1120,14 +1146,21 @@ class ReviewGate:
         with self._open() as db:
             if not _has_sandboxes(db):
                 return []
+            return self._sandbox_rows(db, project, self._project_sources(db, project))
+
+    @staticmethod
+    def _sandbox_rows(db, project, sources=None):
+        if not _has_sandboxes(db):
+            return []
+        if sources is None:
             sources = _local_sources(db, project)
-            return [
-                _render_sandbox(row, local_source=sources.get((row["id"], row["rev"])))
-                for row in db.execute(
-                    f"SELECT {_SANDBOX_COLUMNS} FROM sandbox_sketches WHERE project=? ORDER BY updated DESC",
-                    (project,),
-                )
-            ]
+        return [
+            _render_sandbox(row, local_source=sources.get((row["id"], row["rev"])))
+            for row in db.execute(
+                f"SELECT {_SANDBOX_COLUMNS} FROM sandbox_sketches WHERE project=? ORDER BY updated DESC",
+                (project,),
+            )
+        ]
 
     def sandbox_detail(self, project_id, sandbox_id):
         project, key = _id(project_id, "P"), _id(sandbox_id, "S")
@@ -1137,7 +1170,9 @@ class ReviewGate:
                 "SELECT * FROM sandbox_sketches WHERE project=? AND id=?", (project, key)
             ).fetchone()
             _fresh(row, "当前项目没有这份本机沙盒稿。")
-            local = _local_source(db, project, key, row["rev"])
+            cached = self._active_cache(project)
+            local = (cached["rows"].get((key, row["rev"]))
+                     if cached and "rows" in cached else _local_source(db, project, key, row["rev"]))
             return _render_sandbox(row, detail=True, local_source=local)
 
     def delete_sandbox(self, project_id, sandbox_id, request_id=None, *, rev=None, sha=None):
@@ -1243,20 +1278,24 @@ class ReviewGate:
             seat = db.execute(
                 "SELECT * FROM design_seats WHERE project=? AND id=?", (project, key)
             ).fetchone() if _has_seats(db) else None
-            current = _baseline(db, project, row["subject"])
+            cached = self._active_cache(project)
+            current = (cached["latest"].get(row["subject"], "")
+                       if cached and "latest" in cached else _baseline(db, project, row["subject"]))
             if seat and seat["origin"] == "peer":
                 current = db.execute(
                     """SELECT a.sha FROM accepted a JOIN design_seats s USING(id,project,subject)
                        WHERE project=? AND subject=? ORDER BY s.major DESC LIMIT 1""",
                     (project, row["subject"]),
                 ).fetchone()[0]
+            source = (cached["rows"].get((key, row["rev"]))
+                      if cached and "rows" in cached else _local_source(db, project, key, row["rev"]))
             return _decorate(
                 _render(
                     row,
                     current,
                     _feedback(db, project, key).get(key, []),
                     detail=True,
-                    local_source=_local_source(db, project, key, row["rev"]),
+                    local_source=source,
                 ),
                 seat, prior + 1,
             )

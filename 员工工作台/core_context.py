@@ -134,6 +134,9 @@ _CONDITION = re.compile(
     r"(?<![a-z0-9_])(vin|vout|vdd|vcc|iout|iload|temp|tj|ta|fsw|rload|输入电压|输出电压|电源电压|负载电流|负载电阻|负载|温度|结温|环境温度|开关频率|电阻值?|阻抗)"
     r"\s*(?:(?:[:=]|为|取|设为|是)\s*)?" + _QUANTITY
 )
+_BOUND_QUALIFIER = re.compile(
+    r"\s*(?:[(\[【]\s*)?(?:(?:min(?:imum)?|max(?:imum)?|typ(?:ical)?)(?![a-z0-9_])|最小|最大|典型|上限|下限|额定|峰值)"
+)
 _ALIAS = {
     "输入电压": "vin",
     "输出电压": "vout",
@@ -292,7 +295,7 @@ def _quantity(n, unit):
     return dim, Decimal((value.sign, value.digits, value.exponent + exp))
 
 
-def _conditions(raw):
+def _conditions(raw, *, skip_bounds=True):
     """Recognize explicit named operating points. Never compare unrelated numbers."""
     s = _normal(raw)
     found = defaultdict(set)
@@ -303,13 +306,15 @@ def _conditions(raw):
         tail = s[match.end() : match.end() + 12]
         if re.match(r"\s*(?:至|到|[-~–—/]|或|、\s*[+-]?[0-9]|以上|以下|以内|±|[<>])", tail):
             continue
+        if skip_bounds and _BOUND_QUALIFIER.match(s, match.end()):
+            continue
         dim, value = _quantity(n, unit)
         found[(_ALIAS.get(name, name), dim)].add(value)
     return {key: next(iter(values)) for key, values in found.items() if len(values) == 1}
 
 
-def _conflict(scope, role, conditions):
-    conditions_here = _conditions(scope)
+def _conflict(scope, role, conditions, *, skip_bounds=True):
+    conditions_here = _conditions(scope, skip_bounds=skip_bounds)
     conflicts = sorted(
         k[0].upper() for k, v in conditions_here.items() if k in conditions and conditions[k] != v
     )
@@ -667,14 +672,14 @@ class _Picker:
         self.alerts = defaultdict(list)
         self.selected = {}
         self.omitted = dict.fromkeys(local_only, "本机保密工艺（local_only），未外发模型")
-        conditions = _conditions(task)
+        conditions = _conditions(task, skip_bounds=pmic_only)
         for key, c in cards.items():
             if key in local_only:
                 continue
             try:
                 _validate(c, key in self.notes)
                 self.refs[key] = _refs(c)
-                conflict = _conflict(c.get("scope", ""), role, conditions)
+                conflict = _conflict(c.get("scope", ""), role, conditions, skip_bounds=pmic_only)
                 if conflict:
                     self.conflicts[key] = conflict
                     self.alerts[key].append(_name(c) + " " + conflict + "，仅用于核对边界，不得直接套用。")
@@ -685,7 +690,7 @@ class _Picker:
                 # A stale/invalid boundary is never included, but its scope still
                 # distinguishes it from a required same-condition counterexample.
                 if c.get("kind") == "counterexample" and _string(c.get("scope"), 2000):
-                    if conflict := _conflict(c["scope"], role, conditions):
+                    if conflict := _conflict(c["scope"], role, conditions, skip_bounds=pmic_only):
                         self.conflicts[key] = conflict
         for other in sorted(cards, key=lambda k: _name(cards[k])):
             if other in self.unselected_personal or other in local_only:
@@ -800,6 +805,15 @@ class _Picker:
 
     def size(self, part):
         return sum(len(self._block(k)) for k in part)
+
+    def select_optional(self, key, reason, remaining):
+        try:
+            part = self.bundle(key, reason, remaining=remaining)
+        except _Issue as exc:
+            self.omitted[key] = str(exc)
+            return 0
+        self.selected.update(part)
+        return self.size(part)
 
     def describe(self, prefix, suffix, *, pmic_only):
         keys = sorted(self.selected, key=lambda key: _order(self.cards[key]))
@@ -979,15 +993,7 @@ def build_context(
         )
     ranks = []
     if not blockers:
-        query = _terms(task)
-        specialist = pmic_only and role in (_MODULE_SPECIALIST_ROLES if scoped else _SPECIALIST_ROLES)
-        auto_limit = MAX_PMIC_MODULE_AUTO_CARDS if scoped else MAX_PMIC_SPECIALIST_AUTO_CARDS
-        # Subtasks influence retrieval but never change operating-point checks.
-        subtask_terms = _terms(subtask) if specialist and subtask.strip() else (set(), set(), set())
-        words = _ROLE_WORDS if specialist else _CLASSIC_ROLE_WORDS
-        role_terms = _terms(
-            " ".join([role, *_ROLES[role], words.get(role, "")]) if role != "custom" else ""
-        )
+        rankable = []
         for key in eligible:
             if key in picker.selected or key in picker.invalid or key in picker.excluded or key in deferred_specs:
                 continue
@@ -1000,6 +1006,27 @@ def build_context(
             if not auto:
                 picker.omitted[key] = "本轮只整理明确选择的资料"
                 continue
+            # Reserve the bound process table before spending the lexical retrieval budget.
+            # As an optional group it must still fit with its evidence and counterexamples.
+            card_tags = cards[key].get("tags", ())
+            if (pmic_only and target_pdk_code and "器件选型表" in card_tags
+                    and any(code.casefold() == target_pdk_code.casefold() for code in extract_pdk_codes(card_tags))):
+                used += picker.select_optional(key, "目标工艺器件选型表", budget - used)
+                continue
+            rankable.append(key)
+
+        query = _terms(task)
+        specialist = pmic_only and role in (_MODULE_SPECIALIST_ROLES if scoped else _SPECIALIST_ROLES)
+        auto_limit = MAX_PMIC_MODULE_AUTO_CARDS if scoped else MAX_PMIC_SPECIALIST_AUTO_CARDS
+        # Subtasks influence retrieval but never change operating-point checks.
+        subtask_terms = _terms(subtask) if specialist and subtask.strip() else (set(), set(), set())
+        words = _ROLE_WORDS if specialist else _CLASSIC_ROLE_WORDS
+        role_terms = _terms(
+            " ".join([role, *_ROLES[role], words.get(role, "")]) if role != "custom" else ""
+        )
+        for key in rankable:
+            if key in picker.selected:
+                continue  # Already bundled as evidence for the device table.
             score, reason = _rank(
                 cards[key], query, role_terms, tags, specialist=specialist, subtask_terms=subtask_terms,
                 target_pdk_code=target_pdk_code, module_focus=module_focus,
@@ -1017,13 +1044,10 @@ def build_context(
                     f"已达单专员自动检索精简上限（{auto_limit} 条），避免无关上下文膨胀"
                 )
                 continue
-            try:
-                part = picker.bundle(key, reason, remaining=budget - used)
-                used += picker.size(part)
-                picker.selected.update(part)
+            cost = picker.select_optional(key, reason, budget - used)
+            if cost:
+                used += cost
                 auto_bundles += 1
-            except _Issue as exc:
-                picker.omitted[key] = str(exc)
         text, items, alerts = picker.describe(prefix, suffix, pmic_only=pmic_only)
         warnings.extend(alerts)
         if len(text) != used or used > budget:

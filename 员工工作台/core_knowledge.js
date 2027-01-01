@@ -1173,16 +1173,38 @@
       if (total > 1) list.append(pager('page', page, total));
     }
 
+    function parameterLinks() {
+      const item = data.nodes.get(focusId), rows = new Map();
+      for (const row of data.items.values()) {
+        if (row.type !== 'parameter') continue;
+        const attached = item.materialId === row.materialId || data.down.get(focusId)?.has(row.id);
+        const inRun = item.type === 'run' && (item.id === row.runId || data.incoming.get(focusId)?.has(row.materialId));
+        if (attached || inRun) rows.set(row.id, row);
+      }
+      return rows;
+    }
+
     function renderRelations(section, key) {
-      const refs = data[key].get(focusId);
+      const parameters = key === 'parameters';
+      const refs = parameters ? parameterLinks() : data[key].get(focusId);
+      if (!refs.size) return;
       const links = el('div', 'ck-rel-links');
       // Reserve the preceding page's space so a short last page cannot
       // lower the scroll limit or move the pager out from under the pointer.
       const previous = section.querySelector('.ck-rel-links');
       if (previous) links.style.minHeight = previous.getBoundingClientRect().height + 'px';
       const total = Math.ceil(refs.size / 12), index = Math.min(relationPages.get(key) || 0, total - 1);
-      const name = key === 'incoming' ? '上游依据' : '下游影响与产出';
+      const name = parameters ? '结构参数与改动' : key === 'incoming' ? '上游依据' : '下游影响与产出';
       for (const id of [...refs.keys()].slice(index * 12, (index + 1) * 12)) {
+        if (parameters) {
+          const row = refs.get(id);
+          const entry = has('onInspect') ? button('inspect', row.title, 'ck-parameter', row.materialId)
+            : el('div', 'ck-parameter', row.title);
+          entry.dataset.name = row.name;
+          entry.append(el('small', '', row.summary));
+          links.append(entry);
+          continue;
+        }
         const n = data.nodes.get(id);
         const b = button('focus', n.code, '', id);
         if (n.library) b.prepend(libraryBadge(n));
@@ -1214,6 +1236,11 @@
       if (data.affected.has(item.id)) {
         const warning = el('p', 'ck-warning', item.reason || '这条路径上有依据需要复查，请核对引用版本。');
         expandable(details, [warning], '展开失效原因');
+      }
+      if (pmic) {
+        const section = el('section', 'ck-relations');
+        renderRelations(section, 'parameters');
+        if (section.childElementCount) details.append(section);
       }
       for (const key of ['incoming', 'outgoing']) {
         if (!data[key].get(item.id)?.size) continue;
@@ -1505,6 +1532,7 @@
   window.PmicAssistant = function createPmicAssistant(ctx) {
     const { $, h, api, uid, toast, tell, modal, close, project, state, projectReadOnly } = ctx;
     const onOpenCard = ctx.onOpenCard || ctx.openCard;
+    const pmicModelText = ctx.pmicModelText || ((value) => String(value || ''));
     const keys = { pin: 'aw.pmic.assist.pin.v1', seen: 'aw.pmic.assist.seen.v1', scope: 'aw.pmic.assist.scope.v1' };
     function load(key) {
       try { return localStorage.getItem(keys[key]); } catch { return null; }
@@ -1741,11 +1769,6 @@
         } else lastQuestion.delete(key);
       }
       return [...all.values()].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
-    }
-    function pmicModelText(text) {
-      const parts = String(text || '').split(/\s*·\s*/);
-      const labels = { low: '低', medium: '中', high: '高', xhigh: '极高', priority: '优先响应', default: '标准队列' };
-      return parts.map((part, i) => i >= 2 && Object.hasOwn(labels, part) ? labels[part] : part).join(' · ');
     }
     function runCard(r, recent = false) {
       const index = rows.indexOf(r);
@@ -2410,6 +2433,13 @@
             conclusion,
           ].filter(Boolean).join('\n').slice(0, 4000).replace(/[\uD800-\uDBFF]$/, '');
           const specDraft = specialist(task, 'auto');
+          const source = fullRun?.coreArchRev ? fullRun : steps.find((step) => step.coreArchRev) || r;
+          if (next && ctx.relaySources) {
+            Object.assign(specDraft, ctx.relaySources({ ...source, nextStep: next }, specDraft.taskTier));
+          } else if (source.coreArchRev) {
+            specDraft.sourceArchRev = source.coreArchRev;
+            if (source.coreBlockId) specDraft.sourceBlockId = source.coreBlockId;
+          }
           if (fullRun) {
             const original = steps[0]?.coreBasis;
             if (original && selectableDrawings().some(([key, d]) => key === original && !d.stale && d.sourceCurrent !== false))

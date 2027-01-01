@@ -201,6 +201,7 @@
     if (!container || typeof container.replaceChildren !== 'function') throw Error('请提供几何视图容器。');
     active.get(container)?.destroy();
     const root = el('section', 'root');
+    const pmic = document.body.dataset.edition === 'pmic';
     const compact = options.compact === true;
     root.classList.toggle('dv-compact', compact);
     const valid = data?.schema === 'aw.design.geometry.v1';
@@ -848,15 +849,24 @@
       labelsTaken.clear();
       suppressed = 0;
       // Reserve selected text first, so colliding labels are neither painted over nor selectable.
-      const labels = [], highlighted = [];
+      const labels = [], highlighted = [], hotShapes = [];
+      // Cull in native coordinates before projecting paths. Text uses a screen
+      // font, so its native anchor alone cannot tell us whether it is visible.
+      const [left, top] = world(-8, -8), [right, bottom] = world(width + 8, height + 8);
+      const minShape = 0.75 / scale;
       for (const row of view.rows) {
         if (!visible(row)) continue;
         if (row.kind === 'label') {
           if (row !== selected) (chosen(row) ? highlighted : labels).push(row);
-        } else if (!chosen(row)) trace(row, false);
+          continue;
+        }
+        const box = row.box;
+        if (pmic && (box[0] > right || box[2] < left || box[1] > top || box[3] < bottom)) continue;
+        if (chosen(row)) hotShapes.push(row);
+        else if (!pmic || row === selected || Math.max(box[2] - box[0], box[3] - box[1]) >= minShape)
+          trace(row, false);
       }
-      if (selected || net)
-        for (const row of view.rows) if (row.kind !== 'label' && visible(row) && chosen(row)) trace(row, true);
+      for (const row of hotShapes) trace(row, true);
       if (selected?.kind === 'label' && visible(selected)) trace(selected, true);
       for (const row of highlighted) trace(row, true);
       for (const row of labels) trace(row, false);
@@ -865,6 +875,7 @@
       labelStatus.textContent = suppressed ? '简化 ' + suppressed + ' 条标注 · 可放大或查看参数' : '';
       if (frames)
         for (const { p, row } of view.pins) {
+          if (pmic && (p.x < left || p.x > right || p.y < bottom || p.y > top)) continue;
           const hot = net ? str(p.net) === net : row === selected;
           ctx.fillStyle = hot ? colors.accent : colors.pin;
           const a = x(p.x),
@@ -1699,6 +1710,7 @@
       else details();
     }
     function change(code) {
+      if (pmic && code === mode && view) return;
       const keep =
         mode !== code &&
         ['topology', 'schematic', 'pinmap'].includes(mode) &&
@@ -1754,6 +1766,7 @@
       sidebar();
       fit();
       if (table) (mode === 'pinmap' ? mapController : topology).sync(true);
+      return true;
     }
     function contains(row, px, py, tol) {
       const { box: b, o, kind } = row;
@@ -1806,8 +1819,7 @@
       if (!b || !root.contains(b)) return;
       const op = b.dataset.dvAction;
       if (views.has(op)) {
-        change(op);
-        emitSelection();
+        if (change(op)) emitSelection();
         return;
       }
       if (op === 'in' || op === 'out') {

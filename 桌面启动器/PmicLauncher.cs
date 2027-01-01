@@ -845,8 +845,9 @@ internal sealed class Tray : ApplicationContext
 
     private void WaitForServer()
     {
+        const int startupTimeout = 25000, recoveryTimeout = 90000;
         var clock = Stopwatch.StartNew();
-        while (!stopping && clock.ElapsedMilliseconds < 25000)
+        while (!stopping)
         {
             Thread.Sleep(150);
             int? code = null;
@@ -854,6 +855,9 @@ internal sealed class Tray : ApplicationContext
             {
                 if (stopping) return;
                 if (owned != null && owned.Exited) code = owned.SafeExitCode();
+                // Large databases can still be recovering after the usual startup
+                // window. Only a live process started by this tray gets extra time.
+                else if (clock.ElapsedMilliseconds >= (owned != null ? recoveryTimeout : startupTimeout)) break;
             }
             if (code.HasValue)
             {

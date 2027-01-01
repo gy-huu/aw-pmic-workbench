@@ -287,9 +287,10 @@ class _LocalOnlyEvidence(Exception):
     """An otherwise eligible group would require a confidential card."""
 
 
-def _evidence_group(key, by_id, reverse, seen, remaining, chars, *, local_only, target_pdk_code):
-    """Walk through supplied pins too, but charge only for previously unseen bodies."""
+def _evidence_group(key, by_id, reverse, seen, remaining, chars, *, quota_seen, local_only, target_pdk_code):
+    """Charge bodies to this search, but only new distinct pins to the run."""
     queue, visited, group = deque([key]), set(), []
+    run_remaining = MAX_RUN_REFS - len(quota_seen)
     while queue:
         item = queue.popleft()
         if item in visited:
@@ -301,7 +302,9 @@ def _evidence_group(key, by_id, reverse, seen, remaining, chars, *, local_only, 
         if item not in seen:
             banner = core_context.cross_pdk_banner(card, target_pdk_code)
             chars += len(banner) + len(card["body"])
-            if len(group) >= remaining or chars > MAX_SEARCH_CHARS:
+            if item not in quota_seen:
+                run_remaining -= 1
+            if run_remaining < 0 or len(group) >= remaining or chars > MAX_SEARCH_CHARS:
                 return None
             group.append((card, banner))
         queue.extend(ref["id"] for ref in card.get("refs", ()))
@@ -309,7 +312,7 @@ def _evidence_group(key, by_id, reverse, seen, remaining, chars, *, local_only, 
     return group, chars
 
 
-def search_knowledge(view, queries, card_codes, bound, *, target_pdk_code="", local_only_codes=()):
+def search_knowledge(view, queries, card_codes, bound, *, target_pdk_code="", local_only_codes=(), run_bound=None):
     """Admit complete evidence groups from the authorized live project snapshot."""
     terms = [_fold(q).split() for q in queries]
     by_id = {c["id"]: c for c in view["cards"] if c["projectId"] == view["project"]["id"]}
@@ -334,6 +337,7 @@ def search_knowledge(view, queries, card_codes, bound, *, target_pdk_code="", lo
             continue
         candidates.append((rank, card))
     seen = set(bound)
+    quota_seen = seen.copy() if run_bound is None else set(run_bound) | seen
     if not candidates:
         return dict(cards=[], notices=notices), []
     if all(c["id"] in seen for _, c in candidates):
@@ -351,24 +355,26 @@ def search_knowledge(view, queries, card_codes, bound, *, target_pdk_code="", lo
         if not _current_evidence(c):
             notices.append("存在待核、撤回或需复查的记录，不可作为现行依据。")
             continue
-        remaining = min(MAX_SEARCH_CARDS - len(cards), MAX_RUN_REFS - len(seen))
+        remaining = MAX_SEARCH_CARDS - len(cards)
         if len(sizes) >= MAX_SEARCH_HITS:
             remaining = 0
         try:
             bundle = _evidence_group(key, by_id, reverse, seen, remaining, chars,
-                                     local_only=local_only, target_pdk_code=target_pdk_code)
+                                     quota_seen=quota_seen, local_only=local_only, target_pdk_code=target_pdk_code)
         except _LocalOnlyEvidence:
             notices.append(_LOCAL_ONLY_NOTICE)
             continue
         if bundle is None:
             notices.append("已达本批或本轮引用/篇幅上限，未发送不完整依据组。")
-            if remaining <= 0:
+            # With separate step visibility a later group may reuse only existing run pins.
+            if remaining <= 0 or (run_bound is None and len(quota_seen) >= MAX_RUN_REFS):
                 break
             continue
         group, chars = bundle
         sizes.append(len(group))
         for card, banner in group:
             seen.add(card["id"])
+            quota_seen.add(card["id"])
             refs.append(dict(id=card["id"], rev=card["rev"]))
             entry = {k: card[k] for k in ("code", "rev", "kind", "title", "body", "scope", "source", "reason")}
             entry["body"] = banner + entry["body"]

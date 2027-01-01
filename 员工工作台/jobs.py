@@ -130,15 +130,14 @@ def _core_error(exc, task, protect):
 
 def arithmetic(msg):
     """Only opt-in, fenced numeric rows. Treat all other model text as inert."""
-    header = r"(```|~~~)[ \t]*aw-calc\b"
-    heads = re.findall(header, msg, re.IGNORECASE)
+    heads = re.findall(r"^[ \t]*(`{3,}|~{3,})[ \t]*aw-calc\b", msg, re.MULTILINE | re.IGNORECASE)
     if not heads:
         return []
     import calc_verify
     try:
         if len(heads) != 1:
             raise ValueError
-        block = re.search(r"^[ \t]*" + header + r"[ \t]*\r?\n(.*?)^[ \t]*\1[ \t]*\r?$",
+        block = re.search(r"^[ \t]*(```|~~~)[ \t]*aw-calc\b[ \t]*\r?\n(.*?)^[ \t]*\1[ \t]*\r?$",
                           msg, re.MULTILINE | re.DOTALL | re.IGNORECASE)
         if not block:
             raise ValueError
@@ -1449,6 +1448,9 @@ class Desk:
     def prior(self, t):
         if t.get("coreRun"):
             prior = {k: body(self.rows[k]) for k in t["deps"]}
+            if getattr(self, "slim_prior", False) and t.get("phase") in ("check", "review"):
+                for key in prior:
+                    prior[key] += team.calc_diagnostics(current(self.rows[key]) or {})
             if sum(len(text) for text in prior.values()) > core_jobs.UPSTREAM_LIMIT:
                 raise core_jobs.InputBudget(
                     f"前置正文合计超过 {core_jobs.UPSTREAM_LIMIT} 字，未发送。请先退回上游压缩并保留关键项，再重新核验。"

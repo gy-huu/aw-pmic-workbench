@@ -12,19 +12,29 @@
     if (!grant) return;
     const title = document.getElementById('loginTitle');
     const message = document.getElementById('loginMessage');
+    // The shared entry page receives PMIC branding in its title before /core loads.
+    const pmic = document.body?.dataset?.edition === 'pmic' || /PMIC/i.test(document.title);
     title.textContent = '正在确认本机登录';
     message.textContent = '正在核对启动凭据。不会调用模型或连接虚拟机。';
     (async () => {
+      let reason = '无法连接本机工作台服务或连接超时。请检查托盘中的服务状态，再从桌面图标重新打开。';
       try {
         const r = await browserFetch('/api/session', {method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({ticket:grant}),cache:'no-store',redirect:'error',signal:AbortSignal.timeout(8000)});
+        reason = r.status === 401
+          ? '启动凭据已过期或已使用。请从桌面图标或系统托盘重新打开工作台，并在 60 秒内进入。'
+          : '本机服务未能确认登录。请从系统托盘重新打开工作台。';
         const data = await r.json();
         if (!r.ok || !/^[a-zA-Z0-9_-]{43}$/.test(data.proof)) throw Error();
+        reason = '浏览器无法保存本机登录信息。请允许浏览器保存本机站点数据，再从桌面图标重新打开。';
         localStorage.setItem(storageKey,data.proof);
+        if (pmic && proof() !== data.proof) throw Error();
+        reason = '未能自动打开工作台。请点击下方「已在此浏览器登录，返回工作台」。';
         location.replace('/');
       } catch {
         title.textContent = '需要重新从桌面进入';
-        message.textContent = '启动凭据仅可使用一次，60 秒后失效。请允许浏览器保存本机站点数据，再从启动器重新打开。';
+        message.textContent = pmic ? reason :
+          '启动凭据仅可使用一次，60 秒后失效。请允许浏览器保存本机站点数据，再从启动器重新打开。';
       }
     })();
     return;

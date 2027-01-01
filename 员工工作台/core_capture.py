@@ -1445,6 +1445,7 @@ _VALUE_COL = re.compile(r"限值|目标|要求|最小|最大|典型|单位|数�
 _MISSING_CONDITION = "原文未注明明确工况（温度/供电/负载/工艺角），请人工核对适用条件"
 _MISSING_SCOPE = "原文未注明完整工况，复用或转现行前须人工核对原文档。"
 _MISSING_UNIT = "数值未注明明确单位，请人工核对单位"
+_METRIC_CONFLICT = "同指标存在不同数值描述，请人工核对原件"
 
 
 def _review_reasons(text):
@@ -1585,7 +1586,7 @@ def _pipe_cells(text, *, markdown):
     return [cell.strip().replace("\0", "|") for cell in text.split("|")]
 
 
-def _collect_specs(blocks, originals):
+def _collect_specs(blocks, originals, *, conflict_notes=None):
     metrics, deliveries, constraints, pending = [], [], [], []
     header, last_table, header_line = [], None, ""
     prev_line_no = 0
@@ -1620,13 +1621,20 @@ def _collect_specs(blocks, originals):
             deliveries.append(item.copy())
         if _CONSTRAINT.search(text) and len(constraints) < 20:
             constraints.append(item.copy())
-        if len(metrics) < 32:
+        if len(metrics) < 256:
             row = _metric(text, loc, cells, header)
             if row:
                 metrics.append(row)
                 if header:
                     # Keep min/typ/max and any units supplied only in the column label.
                     originals[loc] = f"{text}\n{header_line}"
+    conflicts = _metric_conflicts(metrics)
+    if conflict_notes is not None:
+        conflict_notes.extend(conflicts)
+    if len(metrics) > 32:
+        # Reserve both sides of conflicts before other rows, then restore document order.
+        ranked = sorted(range(len(metrics)), key=lambda i: _METRIC_CONFLICT not in metrics[i]["checkReason"])
+        metrics = [metrics[i] for i in sorted(ranked[:32])]
     return metrics, deliveries, constraints, pending
 
 
@@ -1696,12 +1704,13 @@ def _metric_conflicts(metrics):
         for other, numbers in previous:
             if numbers == values:
                 continue
-            reason = "同指标存在不同数值描述，请人工核对原件"
             for row in (other, metric):
                 row["needsCheck"] = True
-                if reason not in row["checkReason"]:
-                    row["checkReason"] = (row["checkReason"] + "。" + reason).lstrip("。")
-            conflicts.append(f"指标「{name}」在 {other['loc']} 与 {metric['loc']} 存在不同数值描述，请人工核对原件以哪处为准。")
+                if _METRIC_CONFLICT not in row["checkReason"]:
+                    row["checkReason"] = (row["checkReason"] + "。" + _METRIC_CONFLICT).lstrip("。")
+            # Keep marking every pair, but only retain the review budget plus one overflow note.
+            if len(conflicts) < 25:
+                conflicts.append(f"指标「{name}」在 {other['loc']} 与 {metric['loc']} 存在不同数值描述，请人工核对原件以哪处为准。")
         previous.append((metric, values))
     return conflicts
 
@@ -1728,7 +1737,7 @@ def _review_notes(warnings, conflicts, metrics, pending):
 
 
 def _draft_cards(parsed, tags, originals, metrics, deliveries, constraints, pending):
-    conflicts = [m for m in metrics if "同指标存在不同数值" in m["checkReason"]]
+    conflicts = [m for m in metrics if _METRIC_CONFLICT in m["checkReason"]]
     scopes = {m["loc"]: m["condition"] for m in metrics}
     groups = (metrics, constraints, conflicts + pending, deliveries)
     cards = []
@@ -1821,8 +1830,8 @@ def organize_spec_document(parsed, *, mode="project_spec", existing_goal="") -> 
     heading = next((b["text"] for b in blocks if b["kind"] == "heading" and b["loc"] in originals), "")
     project = " ".join(heading.split()).strip(" #*_-【】") or posixpath.splitext(parsed["fileName"])[0]
     research = re.compile(r"调研|路线对比|路线比较|方案对比|路线调查|竞品分析|文献综述")
-    metrics, deliveries, constraints, pending = _collect_specs(blocks, originals)
-    conflicts = _metric_conflicts(metrics)
+    conflicts = []
+    metrics, deliveries, constraints, pending = _collect_specs(blocks, originals, conflict_notes=conflicts)
     notes = _review_notes(parsed["warnings"], conflicts, metrics, pending)
     technical = research.search(project) or len(research.findall(text)) > len(metrics)
     topics = re.findall(r"低功耗|高精度|增益|带宽|电压|电流|温度|纹波|噪声|可靠性|版图|后仿|前仿|"

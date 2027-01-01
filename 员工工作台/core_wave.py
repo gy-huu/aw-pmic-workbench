@@ -36,11 +36,13 @@ _SWEEP = re.compile(
 )
 _SWEEP_UNITS = {
     "s": _TIME_EXPONENT,
-    "Hz": {"hz": 0, "khz": 3, "mhz": 6, "ghz": 9},
+    "Hz": {"hz": 0, "khz": 3, "ghz": 9},
     "°C": {"°c": 0, "c": 0, "degc": 0},
-    "V": {"v": 0, "mv": -3},
-    "A": {"a": 0, "ma": -3, "ua": -6, "µa": -6, "μa": -6},
+    "V": {"v": 0},
+    "A": {"a": 0, "ua": -6, "µa": -6, "μa": -6},
 }
+_RADIANS = ("rad", "radian", "radians")
+_PHASE_UNITS = ("deg", "°", *_RADIANS)
 _NUM = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _BAD = re.compile(r"[\x00-\x1f\x7f\ufeff\u202a-\u202e\u2066-\u2069]")
 _UNIT = r"(?:[fpnumµμkKMGTP]|meg)?(?:V|A|W|s|Hz|F|H|Ω|Ohm|ohm|C|K|dB|dBm|%|ppm|deg|rad|°|°C)"
@@ -63,7 +65,7 @@ def _column(raw):
     return text
 
 
-def _sweep(text):
+def _sweep(text, *, pmic_only=True):
     """Use the same strict axis grammar to detect a second sweep among signals."""
     parsed = _TIME.fullmatch(text) or _SWEEP.fullmatch(text.lower())
     if not parsed:
@@ -76,12 +78,24 @@ def _sweep(text):
     axis = _SWEEP_NAMES.get(name, "s")
     units = _SWEEP_UNITS[axis]
     unit = (suffix or axis).lower()
+    if not pmic_only:
+        legacy = {"Hz": {"mhz": 6}, "V": {"mv": -3}, "A": {"ma": -3}}.get(axis, {})
+        if unit in legacy:
+            return name, axis, legacy[unit]
+    # Preserve legacy time labels such as TIME [MS]. Only electrical axes distinguish m from M.
+    elif axis in ("Hz", "V", "A"):
+        if unit == "m" + axis.lower():
+            suffix_pos = next((parsed.start(i) for i in (2, 3, 4) if parsed.group(i)), -1)
+            raw_prefix = text[suffix_pos] if 0 <= suffix_pos < len(text) else ""
+            return name, axis, -3 if raw_prefix == "m" else 6
+        if unit == "meg" + axis.lower():
+            return name, axis, 6
     if unit in units:
         return name, axis, units[unit]
     return None
 
 
-def _signal(raw, *, ac=False):
+def _signal(raw, *, ac=False, pmic_only=True):
     name, unit = _column(raw), ""
     square = re.fullmatch(r"(.*?)\s*\[([^\[\]]*)\]", name)
     parens = re.fullmatch(r"(.*?)\(([^()]*)\)", name)
@@ -91,9 +105,10 @@ def _signal(raw, *, ac=False):
     elif parens:
         # Spaced suffixes are explicit. Keep attached probe arguments such as ID(M_HS).
         stem, inner = parens.groups()
+        ac_units = ("db", *_PHASE_UNITS) if pmic_only else ("db", "deg")
         if stem[-1:].isspace() or (
             stem.strip().upper() not in ("V", "I", "P", "VT", "IT")
-            and (_ATTACHED_UNIT.fullmatch(inner.strip()) or (ac and inner.strip().lower() in ("db", "deg")))
+            and (_ATTACHED_UNIT.fullmatch(inner.strip()) or (ac and inner.strip().lower() in ac_units))
         ):
             name, unit = stem, inner
             _need(unit.strip(), "信号单位不能为空。")
@@ -183,12 +198,12 @@ def _select(size, channels, extrema):
     return sorted(keep)
 
 
-def _parse(text):
+def _parse(text, *, pmic_only=True):
     rows = csv.reader(StringIO(text.removeprefix("\ufeff"), newline=""), strict=True)
     header = next(rows, [])
     _need(2 <= len(header) <= 9, "需要横轴列和 1 至 8 个具名信号列。")
     first = _column(header[0])
-    sweep = _sweep(first)
+    sweep = _sweep(first, pmic_only=pmic_only)
     if not sweep and _TIME.fullmatch(first):
         raise ValueError("时间单位仅支持 s、ms、us、µs、ns、ps。")
     _need(sweep, "第一列应为时间、频率、温度或直流电压、电流扫描列，请检查名称和单位。")
@@ -198,10 +213,10 @@ def _parse(text):
     seen = {axis_name}
     labels = []
     for raw in header[1:]:
-        name, unit = _signal(raw, ac=axis == "Hz")
+        name, unit = _signal(raw, ac=axis == "Hz", pmic_only=pmic_only)
         key = unicodedata.normalize("NFKC", name).casefold()
         _need(
-            key not in seen and not _sweep(raw.strip()),
+            key not in seen and not _sweep(raw.strip(), pmic_only=pmic_only),
             "信号列名重复，或出现第二个时间列或第二个扫描列。",
         )
         seen.add(key)
@@ -267,15 +282,60 @@ def _interpolate(values, j, fraction):
     return values[j - 1] + fraction * (values[j] - values[j - 1])
 
 
+def _frequency_at(times, j, fraction):
+    """The crossing fraction is shared by log frequency, dB gain and unwrapped phase."""
+    left, right = times[j - 1], times[j]
+    if fraction in (0, 1) or left <= 0 or right <= 0:
+        return _interpolate(times, j, fraction)
+    low, high = math.log10(left), math.log10(right)
+    # log10 can round adjacent positive floats to the same value.
+    return min(right, max(left, 10.0 ** (low + fraction * (high - low))))
+
+
+def _phase_degrees(values, unit):
+    """Unwrap only the analysis copy, preserving the original samples and their extrema."""
+    radians = unit.strip().lower() in _RADIANS
+    phase = array("d")
+    previous = None
+    offset = 0.0
+    for sample in values:
+        angle = math.degrees(sample) if radians else sample
+        if previous is not None:
+            delta = angle - previous
+            if abs(delta) > 180.0:
+                # Compare adjacent raw angles so exact +/-180° steps keep their sign after a wrap.
+                turns = math.ceil((abs(delta) - 180.0) / 360.0)
+                offset -= math.copysign(360.0 * turns, delta)
+        phase.append(angle + offset)
+        previous = angle
+    return phase
+
+
 def _ac_summary(times, gain, phase):
+    summary = dict(dcGainDb=gain[0])
+    unity = _crossing(gain, 0.0)
+    if unity:
+        summary["ugbHz"] = _metric(_frequency_at(times, *unity))
+    if phase is None:
+        return summary
+
+    # Spectre stb starts near +180° and reaches its stability boundary at 0°.
+    target = 0.0 if phase[0] > 45.0 else -180.0
+    if unity:
+        summary["phaseMarginDeg"] = _metric(_interpolate(phase, *unity) - target)
+    boundary = _crossing(phase, target)
+    if boundary:
+        summary["gainMarginDb"] = _metric(-_interpolate(gain, *boundary))
+    return summary
+
+
+def _legacy_ac_summary(times, gain, phase):
     summary = dict(dcGainDb=gain[0])
     unity = _crossing(gain, 0.0)
     if unity:
         summary["ugbHz"] = _metric(_interpolate(times, *unity))
     if phase is None:
         return summary
-
-    # Prefer an explicit -180° crossing. Positive loop phase (e.g. +180° -> 0° stb) uses 0° as boundary.
     positive_loop = phase[0] > 45 and min(phase) > -180
     target = 0.0 if positive_loop else -180.0
     for j in range(1, len(phase)):
@@ -284,10 +344,7 @@ def _ac_summary(times, gain, phase):
             right -= 360.0
         if unity and j == unity[0]:
             ph = left + unity[1] * (right - left)
-            if positive_loop:
-                pm = ph - 360.0 if ph > 180 else ph
-            else:
-                pm = ph + 180.0
+            pm = (ph - 360.0 if ph > 180 else ph) if positive_loop else ph + 180.0
             summary["phaseMarginDeg"] = _metric(pm)
         if left > target >= right and "gainMarginDb" not in summary:
             at_boundary = _interpolate(gain, j, (left - target) / (left - right))
@@ -296,7 +353,7 @@ def _ac_summary(times, gain, phase):
     return summary
 
 
-def summarize(text: str) -> dict:
+def summarize(text: str, *, pmic_only: bool = True) -> dict:
     """Normalize only the sweep axis. Signal values retain their original units."""
     _need(
         type(text) is str and 0 < len(text) <= MAX_BYTES,
@@ -308,7 +365,7 @@ def summarize(text: str) -> dict:
         raise ValueError("请提供有效的 UTF-8 CSV 文本。") from None
     _need(len(raw) <= MAX_BYTES, "波形 CSV 超过 8 MiB，请先缩小数据范围。")
     try:
-        axis, times, labels, channels = _parse(text)
+        axis, times, labels, channels = _parse(text, pmic_only=pmic_only)
     except csv.Error:
         raise ValueError("CSV 引号、换行或单元格长度异常，请检查原文。") from None
     extrema = [(values.index(min(values)), values.index(max(values))) for values in channels]
@@ -331,14 +388,25 @@ def summarize(text: str) -> dict:
         if axis == "s" and len(times) >= 5:
             channel.update(_steady(times, values))
         elif axis == "Hz":
-            if unit.lower() == "db" or "db" in name.lower():
-                if gain is None:
-                    gain = values
-                crossing = _crossing(values, values[0] - 3.0)
-                if crossing:
-                    channel["bandwidth3dBHz"] = _metric(_interpolate(times, *crossing))
-            elif phase is None and (unit.lower() in ("deg", "°") or re.search(r"phase|相位", name, re.I)):
-                phase = values
+            if pmic_only:
+                angle_unit = unit.lower() in _PHASE_UNITS
+                if unit.lower() == "db" or (not angle_unit and "db" in name.lower()):
+                    if gain is None:
+                        gain = values
+                    crossing = _crossing(values, values[0] - 3.0)
+                    if crossing:
+                        channel["bandwidth3dBHz"] = _metric(_frequency_at(times, *crossing))
+                elif phase is None and (angle_unit or re.search(r"phase|相位", name, re.I)):
+                    phase = _phase_degrees(values, unit)
+            else:
+                if unit.lower() == "db" or "db" in name.lower():
+                    if gain is None:
+                        gain = values
+                    crossing = _crossing(values, values[0] - 3.0)
+                    if crossing:
+                        channel["bandwidth3dBHz"] = _metric(_interpolate(times, *crossing))
+                elif phase is None and (unit.lower() in ("deg", "°") or re.search(r"phase|相位", name, re.I)):
+                    phase = values
         series.append(channel)
     wave = dict(
         schema="aw.core.wave.v1",
@@ -349,5 +417,9 @@ def summarize(text: str) -> dict:
         digest=sha256(raw).hexdigest(),
     )
     if gain is not None:
-        wave["acSummary"] = _ac_summary(times, gain, phase)
+        wave["acSummary"] = (_ac_summary if pmic_only else _legacy_ac_summary)(times, gain, phase)
     return wave
+
+
+# EDA importers use the same validation and summary contract as the review service.
+parse_csv = summarize

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>工程师使用指南 · AW PMIC辅助工作台 V1.0 正式版</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2300675d'/%3E%3Cpath d='M3 17h6l4-10 5 18 4-8h7' fill='none' stroke='%23fff' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2300675d'/%3E%3Cpath d='M3 17h6l4-10 5 18 4-8h7' fill='none' stroke='%23fff' stroke-width='3'/%3E%3C/svg%3E">
 <style>
 :root {
   color-scheme:light;
@@ -172,7 +172,7 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <div class="hero">
   <div><span class="tag">AW PMIC辅助工作台 V1.0 正式版</span>
   <h1>工程师使用指南</h1>
-  <p>从一份 Buck 规格开始，记录依据、导入图纸与波形，再回到原始工程复核。示例只演示操作，实际判据以本项目获核实的规格为准。</p></div>
+  <p>本指南适用于 v1.0.5。从一份 Buck 规格开始，记录依据、导入图纸与波形，再回到原始工程复核。示例只演示操作，实际判据以本项目获核实的规格为准。</p></div>
   <svg viewBox="0 0 260 158" role="img" aria-label="合成示例，VOUT 启动、跌落和恢复示意">
     <g stroke="#315267" fill="none"><path d="M10 34H250M10 58H250M10 82H250M10 106H250M10 130H250M10 34V130M50 34V130M90 34V130M130 34V130M170 34V130M210 34V130M250 34V130"/></g>
     <path d="M10 130L42 103L76 57L94 52L110 54L146 54L148 64L155 57L180 54L215 54L217 47L224 52L250 54" fill="none" stroke="#72efd1" stroke-width="3" stroke-linejoin="round"/>
@@ -195,6 +195,7 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <ol><li><strong>第 1 分钟 · 安装与启动</strong>　在 Windows 10/11 上运行 <code>AW-PMIC-Workbench-1.0-Setup-&lt;tag&gt;.exe</code>，再双击桌面「PMIC辅助工作台」图标。使用便携版时，完整解压 <code>AW-PMIC-Workbench-1.0-Portable-&lt;tag&gt;.zip</code>，双击 <code>PMIC辅助工作台.exe</code>。两版都默认打开无地址栏的独立窗口。</li>
 <li><strong>第 2 分钟 · 建立项目</strong>　确认窗口显示「AW PMIC辅助工作台 V1.0 正式版」，填项目名、长期目标和不可违反的约束。选择个人项目并创建。在侧栏进入「目标与规格」，点「新增规格或硬边界」，选「立项待拍板疑问」，将“负载跳变时，VOUT 最低值和恢复时间的验收限值是多少？”存为待核草稿。</li>
 <li><strong>第 3 分钟 · 试读材料</strong>　点「图纸与验证」进入工程审阅，以训练对象导入 <code>EDA导出工具/模板/</code> 内的 JSON 与 CSV。检查两张图和三个通道。演示数据不要作为真实工程证据。回到主控台，在快速记录中写下测量方法，按 Ctrl + Enter 保存，再到「知识库」查看。</li></ol>
+<p><strong>无法进入工作台时</strong>　启动凭据过期或已使用，请从桌面或托盘重新打开，并在 60 秒内进入。若提示无法保存登录信息，请允许浏览器保存本机站点数据。若连接超时，请先查看托盘中的服务状态。</p>
 <p><strong>0 秒立项</strong>　新建项目时上传规格书，提炼过程中可点「立即创建项目（后台自动导入规格）」。<strong>后台自动导入规格期间请保持工作台窗口开启。</strong>目标留空时，系统先显示后台提炼的占位提示。占位目标仍在时，工作包预览、派工和结项归档均被拦截。等后台填入目标，或由工程师在「修订项目目标」中核对并保存实际目标后再继续。导入的规格卡仍须逐张核实。</p>
 <h3>Windows 主控端与 Linux EDA 服务器双端分工</h3>
 <p><strong>便携 ZIP 可以上传到 Linux，按<a href="#ch05">第 05 章</a>只解压所需工具即可。</strong> 约 11 MB 的便携包中，<code>PMIC辅助工作台.exe</code>、<code>安装AI技能.exe</code> 和 <code>卸载PMIC辅助工作台.exe</code> 都是 Windows x64 程序。切勿用包内的 <code>.exe</code> 或 <code>runtime\</code> 在 Linux 上启动工作台服务。</p>
@@ -207,17 +208,17 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <li><strong>传轻量工具导出审阅件</strong>　按<a href="#ch05">第 05 章</a>用 <code>scp -r</code> 上传到 <code>~/aw-pmic-tools</code> 等授权目录，在 Linux 生成并检查脱敏的 <code>.json</code> / <code>.csv</code>，取回 Windows 后在「图纸与验证」导入审阅。需要外部 AI 助手时，再按<a href="#ch09">第 09 章</a>安装技能。</li>
 </ol>
 <h3>6+1 工作区 · 从主控台找下一步</h3>
-<p>个人项目常驻六个工作区。在「主控台」先看顶置全链路进度条，点对应项可回到该阶段。<strong>目标 R* · 项目架构 V* · 现行规格 · 图纸基线 · AI 作业 · 模块经验</strong> 中的 R 和 V 分别标明目标与架构版本。</p>
+<p>个人项目常驻六个工作区。在「主控台」先看顶置全链路进度条，点对应项可回到该阶段。<strong>目标 R* · 项目架构 V* · 现行规格 · 图纸基线 · AI 作业 · 模块经验</strong> 中的 R 和 V 分别标明目标与架构版本。若架构显示「AI 复核完成（待仿真）」，请先核对验证缺口。点进「项目架构」可核对所选版本是否标明「工程已验证架构」。</p>
 <p><strong>双栏研发主控台</strong>　窗口宽度不超过 960 px 时，待办区排在进度区上方。</p>
 <ul>
-<li><strong>左栏看进度</strong>　「芯片模块覆盖地图」按最新架构展示片内模块。蓝色空心点表示设计中，蓝色实心点表示已交付，紫色表示验证中（<code>verified</code>），绿色表示已接收（<code>accepted</code>），琥珀色表示需复查。点「已接收」「验证中」「有材料」或「需复查」查看对应模块的证据明细，点「显示全部」清除筛选。点待设计模块可一键发起子模块设计。在「已完成研发脉络」按轮次查看里程碑、结论摘要和产出。回到作业原文和验证记录核实具体电路工况与波形判据。</li>
-<li><strong>右栏处理待办</strong>　「待你处理」统一待办收件箱集中列出拍板与复核事项，有待核草稿时可点「去批量验核」。结合「依据与变更影响」核对最近工程变更，再点「建议下一步推进」中的接力卡。核对模块边界后，可直接派工或先预览工作包。</li>
+<li><strong>左栏看进度</strong>　「芯片模块覆盖地图」按最新架构展示片内模块。蓝色空心点表示设计中，蓝色实心点表示已交付，紫色表示验证中（<code>verified</code>），绿色表示已接收（<code>accepted</code>），琥珀色表示需复查。点「已接收」「验证中」「有材料」或「需复查」查看对应模块的证据明细，点「显示全部」清除筛选。点待设计模块可发起子模块设计。已接收表示材料留版，验证状态要看该版的独立验证记录。在「已完成研发脉络」按轮次查看里程碑、结论摘要和产出。回到作业原文和验证记录核实具体电路工况与波形判据。</li>
+<li><strong>右栏处理待办</strong>　「待你处理」统一待办收件箱集中列出拍板与复核事项，有待核草稿时可点「去批量验核」。结合「依据与变更影响」核对最近工程变更，再点「建议下一步推进」中的接力卡。接力沿用原架构版次。若下一步明确转向其他模块，请核对新模块的任务书。转回系统级时，任务不再绑定原模块。</li>
 </ul>
 <p><strong>在主控台查看信号流</strong>　有模块或引脚时，点覆盖地图旁的「展开信号流图」就能在原处查看，再点「收起信号流图」折叠。尚无架构时，点「快速生成模块信号流图」，选图纸或按绑定模块、简述和规格生成。默认在本机生成。未选图纸时，可在核对外发范围后勾选模型辅助，补充连线建议。仅发送简述和脱敏模块名及其编号，不附带已有连线、图纸或本人知识。生成的新版本须对照原理图和网表复核。</p>
 <p class="muted"><strong>核对状态摘要</strong>　<code>state.architectures[0]</code> 的 <code>blocks</code>、<code>flows</code>、<code>openRisks</code> 分别列出片内模块、信号流和最多 4 项风险。<code>state.runs[*]</code> 的 <code>milestoneTitle</code>、<code>conclusionBrief</code>、<code>nextStep</code>、<code>producedCardCount</code> 分别是本轮标题、结论摘要、下一步建议和未撤回的项目卡数。卡数包含待核草稿。</p>
 <div class="gridwrap"><table><thead><tr><th scope="col">工作区</th><th scope="col">何时进入</th></tr></thead><tbody>
 <tr><td>主控台</td><td>查模块进度和各轮交付，处理待办或发起下一轮设计与复核。</td></tr>
-<tr><td>目标与规格</td><td>核对芯片指标、硬边界和待拍板问题。结项时使用本页底部的「项目管理与结项归档…」。</td></tr>
+<tr><td>目标与规格</td><td>核对芯片指标、硬边界和待拍板问题。结项时使用本页顶部的「项目管理与结项归档…」。</td></tr>
 <tr><td>项目架构</td><td>把已核实的指标分配到模块，查看系统架构、典型应用和模块接口。</td></tr>
 <tr><td>图纸与验证</td><td>审阅候选图纸、对照波形和基线，或在本机沙盒试改。</td></tr>
 <tr><td>AI 作业</td><td>直接派工或先预览工作包，跟进追问、退回和交付。</td></tr>
@@ -263,11 +264,13 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <h3>知识库 · 设计方法与证据</h3>
 <p>从侧栏进入「知识库」，顶部可切换「本项目模块经验」「本人跨项目知识」「历史结项存档」。项目经验和本人知识与「目标与规格」一样，采用全宽双列可折叠卡片。点卡头展开或收起详情，也可用「展开全部」或「叠放收起」切换整页。复查时核对结论引用的版次，以及上游修订影响的下游结论。</p>
 <p>点「新建项目经验」，记录设计经验、失效反例、电路 / 版图设计准则、架构与设计决定、仿真与实测证据或设计随手记。例如，可记录如何在负载跳变波形中测量 VOUT 最低值和恢复时间。要跨项目复用这套方法，可点「新建本人知识」。</p>
+<p><strong>追溯参数</strong>　在「知识库」或主控台点「依据与变更影响」，选中有关联参数的图纸、作业或知识卡节点。到「结构参数与改动」核对参数前后值、单位和变更理由，点参数行可打开对应图纸。</p>
+<p><strong>协同提案</strong>　在「知识库 → 本项目模块经验」处理「项目知识查重与同步待办」。本人知识和历史存档分区不显示项目提案。规格提案在「目标与规格」处理。到「团队协同」先核对冲突项，再看相关条目，展开「处理记录」回查已办提案。</p>
 <p class="alert"><strong>本人跨项目知识（M001 等）仅存本机，可供本机所有项目检索，查重完全离线，不参加内网团队协同同步或云端知识审核。</strong> 新建独立作业时，<code>M###</code> 卡默认不自动带入。首次选入或跨项目使用时，工程师须在直接派工或派工预览前选「手动随包带入」，所选卡片才会随工作包发送给所选 AI 模型。对已生效且未过期的本人卡点「用于新任务」，会在新作业中预选该卡并绑定当前版次。</p>
 <p>同项目跨轮接力只自动沿用上轮已选、仍有效且版次未变的卡，换版后需重新确认。仅输入卡号或命中关键词不会自动带入。需要排除时选「本轮排除」。若将 M 卡转为项目草稿，请另行审查其共享和模型外发范围。</p>
 <h3>🧬 工艺库（PDK）与参考设计库</h3>
 <ol>
-<li><strong>登记</strong>　在「知识库」点「🧬 工艺库与参考设计库」。全局台账 <code>pdk_registry.json</code> 仅存本机，跨项目可用。为工艺代号填写规则 <code>rules[]</code>（最多 8 条）和器件表 <code>devices[]</code>（最多 40 项）。参考库另记原工艺、顶层及单元视图。
+<li><strong>登记</strong>　在「知识库」点「🧬 工艺库与参考设计库」，再点「＋ 新建工艺库」。全局台账 <code>pdk_registry.json</code> 仅存本机，跨项目可用。为工艺代号填写规则 <code>rules[]</code>（最多 8 条）和器件表 <code>devices[]</code>（最多 40 项）。参考库另记原工艺、顶层及单元视图。
 <p><strong>器件 DC/AC 特征与选型表</strong>　<code>devices[]</code> 每行含 10 个单行字符串字段，依次为 <code>alias/category/voltageDomain/maxRatings/dcChar/acChar/onResistance/switching/sizingNote/sourceRef</code>。服务端每字段上限 800 字，前端表单每格上限 240 字。</p>
 <ul>
 <li>在 PDK 层按器件、沟道长度和偏置记录单器件的简要 DC/AC 特征。<code>sourceRef</code> 注明来源编号、模型版本、工艺角、温度和偏置条件，数值带单位。</li>
@@ -276,7 +279,8 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <li><code>onResistance</code> 记录导通电阻或电阻的 <code>Rsh/TC</code>（方块阻值与温度系数）。<code>switching</code> 记录开关特性或电容的 <code>Carea</code>（单位面积电容）和底板寄生。</li>
 </ul>
 <p><strong>批量填入 <code>devices[]</code></strong>　展开「从单管 DC/AC 扫描表」，批量粘贴 CSV、TSV 或 Markdown 表格。首行须含一列 <code>alias</code>（器件别名），CSV 中含逗号的单元格用双引号括起。点「解析并追加到器件表」仅在本机解析，不调用模型。每次最多 120,000 字，超限整批不追加。</p>
-<p>单独的 <code>dcChar</code> 或 <code>acChar</code> 列直接填入原值。<code>gm/Id</code>、<code>Id/W</code>、<code>Vth</code>、<code>fT</code>、<code>Cgg/W</code>、<code>Cgd/W</code>、<code>Rsh</code>、<code>Carea</code> 等测量列按表头顺序合并到对应字段，即使只有一列也保留 <code>列名=值</code>，如 <code>gm/Id=12 V^-1</code>。值中已有 <code>=</code> 时不重复加列名。</p>
+<p>单独的 <code>dcChar</code> 或 <code>acChar</code> 列直接填入原值。<code>gm/Id</code>、<code>Id/W</code>、<code>Vth</code>、<code>fT</code>、<code>Cgg/W</code>、<code>Cgd/W</code>、<code>Rsh</code>、<code>Carea</code> 等测量列按表头顺序合并到对应字段，即使只有一列也保留 <code>列名=值</code>。只有单元格开头已写同一指标的赋值时才省去列名。</p>
+<p><strong>带单位的表头</strong>　可用 <code>gm/Id(1/V)</code>、<code>fT[GHz]</code>、<code>Id/W(uA/um)</code>、<code>Ron*A(mOhm*mm2)</code>。纯数字会补上表头单位。以 <code>fT(GHz)</code> 为例，填 <code>3</code> 得到 <code>fT=3 GHz</code>。若 <code>gm/Id</code> 一格填 <code>12 V^-1 @ L=0.5µm</code>，仍会生成 <code>gm/Id=12 V^-1 @ L=0.5µm</code>。追加后可直接修改每行的 10 个字段。</p>
 <p>解析时跳过空行和缺少别名的行，将格内换行与连续空白合并为一个空格。合并后每格最多 240 字，连同已有器件最多 40 行。系统列出已忽略的未识别列，提示字段截断和未追加行数。核对工况和单位后点「保存档案」。</p></li>
 <li><strong>核对保密范围</strong>　新建界面的 <code>visibility</code> 默认「仅本机」（<code>local_only</code>），相关卡片不发给模型。按 NDA 核实外发授权后才选「允许模型使用」（<code>model_allowed</code>）。「导出脱敏 JSON」只带未归档且允许模型使用的工艺，排除原件路径和参考库。导入同代号档案保留已有的仅本机限制，交换前仍须检查自由文本。
 <p>导入旧版 8 字段 <code>aw.pmic.pdk_bundle.v1</code> 时，缺少的 <code>dcChar</code>、<code>acChar</code> 默认补为 <code>""</code>。合并同代号工艺时，仅对省略的键尝试保留本机已有值。先按 <code>alias + voltageDomain</code> 不区分大小写唯一匹配。仅当新旧一方未填电压域且原表中 <code>alias</code> 唯一时，才可只按别名匹配。两边电压域均非空且不同，或匹配不唯一时，缺失项留空。显式传入 <code>""</code> 会清空对应字段，空值不能当作零。</p></li>
@@ -321,14 +325,14 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <li><strong>🧭 多架构路线比选</strong>　在主控台或「项目架构」发起比选。用相同的输入、输出和负载阶跃条件，对比瞬态与带宽优先、低静态功耗优先、外围精简与鲁棒性优先三条路线。在「L1 架构路线比选裁决」中核对量化矩阵及淘汰依据，选定主路线，点「🏛 按选定路线展开全芯片架构拆分」。已有架构时可点「🧭 架构路线重评」。</li>
 <li><strong>🏛 L1 系统拆解（Top-Down）</strong>　主路线已定时，也可直接点「发起全芯片系统架构规划」。由 <code>architect</code> 确定闭环和工作模态，<code>rd_budget</code> 分解四本全局总账（静态电流 Iq、精度、带宽与延迟、功率损耗），<code>rd_interface</code> 划分模块和端口。核对可在 Spectre 运行的 <code>Verilog-A</code> 行为模型及每个片内模块的《个体模块设计任务书》。L1 不计算小信号管 <code>W/L</code>。</li>
 <li><strong>🧩 L2/L3 个体模块按序攻关</strong>　按 <code>phase</code> 从 P1 基准、偏置与功率级，推进到 P2 控制与调制环路，再到 P3 保护、监测与时序逻辑。点框图模块，核对定量配额 <code>targets</code> 和上下游电平、阻抗及扇出边界 <code>interface</code>，带入 L2 子支路设计。参照目标 PDK 的 DC/AC 特征，用 <code>gm/Id</code> 或适用的 <code>μCox</code> 平方律推导工作点和尺寸，再用 L3 比选局部优化方案。</li>
-<li><strong>🔄 已完成模块反哺校准顶层架构（Bottom-Up）</strong>　在主控台点「🔄 模块实算反哺架构」，或在架构页点「🔄 汇总已完成模块反哺校准」。核对原架构 V 版、作业、经验卡及图纸或沙盒的证据，再派工。逐项对比原配额和同工况实算值，重调平四本总账，更新模型参数与接口，交付新版架构。未完成模块保留原假设并列为待核。</li>
+<li><strong>🔄 已完成模块反哺校准顶层架构（Bottom-Up）</strong>　至少有一个已完成模块可用于校准时，在主控台点「🔄 模块实算反哺架构」，或在架构页点「🔄 汇总已完成模块反哺校准」。核对原架构 V 版、作业、经验卡及图纸或沙盒的证据，再派工。若同一模块已有批准图纸和作业摘要，请对照 <code>图纸 D-… · r… · 作业 R-…</code> 下的原配额与实算摘要。逐项对比原配额和同工况实算值，重调平四本总账，更新模型参数与接口，交付新版架构。未完成模块保留原假设并列为待核。</li>
 </ol>
 <p><strong>对账示例（假设值）</strong>　若基准模块的静态电流配额为 3.5 μA，同工况实算为 4.1 μA，则超出 0.6 μA。先核对整芯片剩余裕量，再决定调整该支路或重分配配额。请分别标明手算推导、电路仿真与流片实测的数据来源与对应工况。</p>
 <h3>核对架构图和版本</h3>
 <ol>
-<li><strong>核对全貌</strong>　在主控台发起系统架构规划，或在「AI 作业」选「写入项目架构」。进入「项目架构」切换版本，对照系统架构 Markdown 和一张 TI 数据手册风格的三列交互式 SVG。典型应用原理图与芯片内部模块框图合在一起，左侧为输入电路，中间为片内模块与信号流，右侧为输出电路。Buck 从 SW/LX 经外接电感到 VOUT，LDO 从输出引脚直接接负载与输出电容。器件值与网络须回原理图复查。</li>
+<li><strong>核对全貌</strong>　在主控台发起系统架构规划，或在「AI 作业 → 分工与产出」选「系统级架构总览」。进入「项目架构」切换版本，对照系统架构 Markdown 和一张 TI 数据手册风格的三列交互式 SVG。典型应用原理图与芯片内部模块框图合在一起，左侧为输入电路，中间为片内模块与信号流，右侧为输出电路。Buck 从 SW/LX 经外接电感到 VOUT，LDO 从输出引脚直接接负载与输出电容。器件值与网络须回原理图复查。</li>
 <li><strong>追信号</strong>　有连线时可切换「精简主干（默认）」与「全部连线」。精简视图用「⇢ 广播×N」和「⇠ 汇总×N」标出收起的多路输出和输入。点击模块聚焦相关连线，再点同一模块取消聚焦。</li>
-<li><strong>拆分任务</strong>　点击 SVG 模块或章节标题，核对职责、接口与信号，选「按此模块边界发起子模块设计」。例如从 Buck 的电流检测模块发起设计，在预览中核查采样范围与延迟预算。要留下方法，可划选原文，点「选中段落 → 提炼小型知识卡」，在知识库待核区复查。</li>
+<li><strong>拆分任务</strong>　点击 SVG 模块或章节标题，核对职责、接口与信号，选「按此模块边界发起子模块设计」。选中模块后，可在框图下方点「查看作业」或「查看已接收图纸」核对已有材料。点「提炼此模块为小型知识卡」，核对模块名、攻关批次、配额、接口、职责、信号和相连信号流。只需摘取原文时，划选段落或表格，点「选中段落 → 提炼小型知识卡」。提炼结果存入本项目待核区。</li>
 <li><strong>局部更新</strong>　目标或规格升版后，查看「依据有更新 · 带入新版规格局部刷新架构」。核对变更清单后，可直接派工或先预览工作包。仅复查受影响的模块、接口和预算。保留现有架构与未受影响的设计，修订稿另存新版本。待核、需复查或已撤回的条目不能充当现行依据。</li>
 </ol>
 <p>人工修订时，<code>saveArchitecture</code> 用 <code>baseRev</code> 指明所编辑的架构 V 版，沿用该版的目标、引用和未决风险。若在正文中更新拓扑，<code>aw-topology.blocks</code> 只列片内模块。将外接电感、电容和反馈分压等写在 <code>application</code> 或正文中。</p>
@@ -336,12 +340,13 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <section id="ch04" aria-labelledby="h04">
 <h2 id="h04"><span>04</span>图纸与验证 · 工程审阅与原件复核</h2>
 <h3>从候选到留版</h3>
-<p>进入「图纸与验证」（原“图纸 / 工程审阅”），选职责域和稳定的对象名，提交候选，填变更理由、参数前后值及验证记录。上传原理图 / 版图 JSON 和仿真波形 CSV。在工作台窗口内打开审阅，点「专注宽屏」扩展图面，使用页内对照查看候选与基线的差异。</p>
+<p>进入「图纸与验证」，点「＋ 提交候选版」，选职责域和稳定的对象名，填变更理由、参数前后值及验证记录。上传原理图 / 版图 JSON 和仿真波形 CSV。在工作台窗口内打开审阅，点「专注宽屏」扩展图面，使用页内对照查看候选与基线的差异。</p>
 <p>退回微调沿用主版并增加修订，如 V1 r1 → V1 r2。接收后再提交变更进入新主版。候选微调可能仅保留最新附件，原始版本要另行留存。</p>
 <div class="gridwrap"><table><thead><tr><th scope="col">审阅视图</th><th scope="col">操作</th><th scope="col">重点回查</th></tr></thead><tbody><tr><td>原理图与连接表</td><td>点器件、引脚或参数，切换网名连线，与基线对照</td><td>模型、W/L、m、nf、引脚顺序及同名网络</td></tr><tr><td>版图</td><td>拖动平移、滚轮缩放、Home 适配。完整审阅中按 M 测距</td><td>层与用途、线宽、间距、过孔阵列、是否缺层或裁剪</td></tr><tr><td>仿真波形</td><td>选择通道，移动游标读值，定位极值，对照同工况两版</td><td>启动峰值和时刻、同步 VIN / ILOAD、跌落、恢复时间和稳态窗口</td></tr></tbody></table></div>
-<p><strong>M 键两段式测距</strong>　在完整原理图或版图聚焦图面，按 <code>M</code> 或点「测距」，第一击定起点，移到目标边缘后第二击定终点。读取 ΔX、ΔY、直线距离和曼哈顿距离，确认坐标单位。Esc 先清除未完成起点，再退出；可用 M 切换。网名逻辑图、自动排布框图和未知 UU 不能当作版图物理尺寸。</p>
+<p><strong>M 键两段式测距</strong>　在完整原理图或版图聚焦图面，按 <code>M</code> 或点「测距」，第一击定起点，移到目标边缘后第二击定终点。读取 ΔX、ΔY、直线距离和曼哈顿距离，确认坐标单位。再点当前视图标签会保留缩放、选中对象和测距状态。Esc 先清除未完成起点，再退出；可用 M 切换。网名逻辑图、自动排布框图和未知 UU 不能当作版图物理尺寸。</p>
+<p><strong>波形读数</strong>　游标同步显示同一采样点上最多 8 个通道的读数。AC 扫描中，<code>-3dB 带宽</code> 属于所选增益曲线。<code>环路(增益通道/相位通道)</code> 后的 DC 增益、UGB、PM 和 GM 取自文件中首个增益通道与首个相位通道。切换曲线时先核对这对通道名，确认它们对应同一环路。</p>
 <h3>标注原始工程文件本地位置</h3>
-<p>候选（<code>stage</code>）或沙盒（<code>stageSandbox</code>）替换或移除图纸、波形附件时，会清除 <code>localSource</code> 中对应的旧路径，验证记录各行重置为「未验证」（<code>unverified</code>）。按新材料重新标注和验证。修订时用 <code>expectedLocalSource</code> 核对打开原稿时的标注快照。若另一窗口已补标，请重读当前版本，核对差异后重新提交。</p>
+<p>候选（<code>stage</code>）或沙盒（<code>stageSandbox</code>）替换或移除图纸、波形附件时，会清除 <code>localSource</code> 中对应的旧路径，验证记录各行重置为「未验证」（<code>unverified</code>）。按新材料重新标注和验证。修订时用 <code>expectedLocalSource</code> 核对打开原稿时的标注快照。编辑时若提示标注冲突，请重读当前版本，核对差异后重新提交。审阅期间若另一窗口只更新了本机标注，页面会刷新未编辑的工况，保留已输入的审阅意见。</p>
 <ol><li>提交时查看「本机原始文件位置」。几何顶层可带入标注，同名字段优先采用 <code>localSource</code>，再取 <code>sourceMeta</code>。核实库 / 单元 / 视图、原理图或版图路径、原始波形 / PSF 路径、仿真工况 / 工艺角、本地复核检验提示。选取附件时记录几何和波形文件名，合计七项 <code>localSource</code>。旁路 .source.json 供人工补标。</li><li>已有本机候选、批准版 D-* 或沙盒 S-* 可点「标注/修改原始文件位置」→「保存本机标注」。核实当前修订，防止沿用旧路径。补标不改材料指纹。同事镜像只读，向原负责人索取复验依据。</li><li><strong>去本地复核检验</strong>　到标注的 EDA 主机，以原账号只读打开对应库、单元、视图和已保存版次。核对导出指纹、层名、坐标、实例参数与实际网络。以同一 test、仿真历史、PVT、供电、负载与 PEX 版本在 ViVA 打开原始分析，放大事件窗口，重读极值及同时刻的其他通道。</li><li>本机路径只填在「本机原始文件位置」的 <code>localSource</code> 标注区。验证记录 <code>checks</code> 仅写脱敏工况与验证读数。区分未验证、失败与已验证。原件失配时先退回补证。失败项会阻止接收；知悉未验证项不会令其通过。工作台接收只保存该版材料，正式 DRC、LVS、后仿签核另行完成。</li></ol>
 <h3>审阅结论如何复用</h3>
 <p>批准或退回只记录审阅结果，不再自动生成决定卡。要复用测量方法或失效教训，显式点「提炼为模块经验卡」，核对版次、工况和适用范围后保存待核稿。若改变了模块边界或信号接口，点「发起架构修订」，列明受影响的模块及复验要求。</p>
@@ -380,12 +385,12 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <p>使用 <code>spectre_to_aw_csv.py</code> 读取 PSF ASCII、ViVA / ADE .vcsv、常规 CSV 或 ASCII print 表。二进制 PSF 先在 ViVA 导出实数瞬态。每组 X 轴都须明确为时间轴并标注时间单位。<code>--dialect auto</code> 采用 Spectre 倍率（<code>1M</code> 为一百万，<code>1m</code> 为千分之一），SPICE 表请指定 <code>--dialect spice</code>。多组 X,Y 在共同区间按时间并集线性插值。截窗参数始终用秒，输出时间列可选 s、ms、us、ns。</p>
 <p>PSF ASCII 时间轴按 <code>SWEEP</code> 引用的 <code>TYPE</code> 单位缩放。若两处时间单位冲突，或 ViVA 注释与显式列头的通道名、量纲或倍率矛盾，转换会中止。请核对原始导出设置。</p>
 <div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>python3 &quot;$TOOLS/spectre_to_aw_csv.py&quot; --input tran.tran.tran --output tran.csv --format auto --signals VIN,VOUT,ILOAD --time-unit us --tstart 0 --tstop 2e-4 --max-rows 50000 --sim-condition &quot;TT 27C VIN 5V&quot; --write-source-meta</code></pre></div>
-<div class="gridwrap"><table><thead><tr><th scope="col">检查项</th><th scope="col">限制与动作</th></tr></thead><tbody><tr><td>图纸</td><td><code>aw.design.geometry.v1</code>，Y 轴向上，图元和实例合计 ≤ 30,000。也允许只提交含有效 <code>wave</code> 摘要（<code>aw.core.wave.v1</code>）的审阅材料，无需图元或实例。几何 JSON 最大嵌套深度为 24 层（根为 0），总节点数不超过 600,000。几何含波形摘要 ≤ 8 MiB，完整随单示意稿 ≤ 4 MiB</td></tr><tr><td>波形</td><td>UTF-8 CSV，横轴严格递增（支持瞬态时间 <code>s/ms/us/ns/ps</code>、AC 频率 <code>freq [Hz/kHz/MHz/GHz]</code> 及直流温度/电压/电流扫描），1～8 个有限数值通道，2～100,000 行样本，≤ 8 MiB。网页直接上传 CSV 时严格拒绝重复时间戳。瞬态自动提取尾段 20% 稳态均值、纹波与建立时间，AC 自动提取 DC 增益、UGB、PM 与 GM。</td></tr><tr><td>复查</td><td>降采样保护去重与截窗后的各通道全局 min/max 时刻。核对 <code>tran.csv.source.json</code> 原始 SHA-256 与秒制极值。界面摘要最多 600 点，局部脉宽须回原波形</td></tr></tbody></table></div>
+<div class="gridwrap"><table><thead><tr><th scope="col">检查项</th><th scope="col">限制与动作</th></tr></thead><tbody><tr><td>图纸</td><td><code>aw.design.geometry.v1</code>，Y 轴向上，图元和实例合计 ≤ 30,000。也允许只提交含有效 <code>wave</code> 摘要（<code>aw.core.wave.v1</code>）的审阅材料，无需图元或实例。几何 JSON 最大嵌套深度为 24 层（根为 0），总节点数不超过 600,000。几何含波形摘要 ≤ 8 MiB，完整随单示意稿 ≤ 4 MiB</td></tr><tr><td>波形</td><td>UTF-8 CSV，横轴严格递增（支持瞬态时间 <code>s/ms/us/ns/ps</code>、AC 频率 <code>freq [Hz/kHz/MHz/GHz]</code> 及直流温度/电压/电流扫描），1～8 个有限数值通道，2～100,000 行样本，≤ 8 MiB。网页直接上传 CSV 时严格拒绝重复时间戳。瞬态不少于 5 点时提取尾段 20% 稳态均值、纹波与建立时间。AC 指标按可用的增益、相位和交越点显示，缺项请回查原波形。</td></tr><tr><td>复查</td><td>降采样保护去重与截窗后的各通道全局 min/max 时刻。核对 <code>tran.csv.source.json</code> 原始 SHA-256 与秒制极值。界面摘要最多 600 点，局部脉宽须回原波形</td></tr></tbody></table></div>
 <h3>第三步：取回 Windows 审阅</h3>
 <p>在 Linux 检查图名、网名、信号名和自由文本，确认已脱敏。<code>--strip-source-meta</code> 把图纸定位信息分开保存，<code>--write-source-meta</code> 另存波形来源和极值。<code>raw.json</code> 和所有 <code>.source.json</code> 旁路文件只留在导出端本地，不回传、不共享。</p>
 <p>在 Windows 的空接收目录打开 PowerShell，只取回生成的审阅件。末尾的 <code>.</code> 表示当前目录。只导出一项时删去另一项，网表框图则把 <code>review.json</code> 换成 <code>block.json</code>。</p>
 <div class="snippet"><div><span>SH</span><button class="copy" type="button" aria-label="复制命令或公式">复制</button></div><pre><code>scp eda_server:/work/export/review.json eda_server:/work/export/tran.csv .</code></pre></div>
-<p>在 Windows「图纸与验证」附件区导入 JSON 和 CSV，核对图层、通道、时间单位与极值。原始路径只填入「本机原始文件位置」的 <code>localSource</code>，<code>checks</code> 只写脱敏工况与验证读数。</p>
+<p>在 Windows「图纸与验证 → 提交候选版」或「本机跨模块沙盒」的附件区导入 JSON 和 CSV，核对图层、通道、时间单位与极值。原始路径只填入「本机原始文件位置」的 <code>localSource</code>，<code>checks</code> 只写脱敏工况与验证读数。</p>
 <h3>模板与脚本下载</h3><div class="downloads"><a href="/eda-tools/template_geometry.json" data-file="EDA导出工具/模板/原理图与版图标准模板.geometry.json" download>↓ 几何模板 · JSON</a><a href="/eda-tools/template_waveform.csv" data-file="EDA导出工具/模板/仿真波形标准模板.csv" download>↓ 波形模板 · CSV</a><a href="/eda-tools/virtuoso_export.il" data-file="EDA导出工具/virtuoso_export.il" download>↓ Virtuoso · SKILL</a><a href="/eda-tools/virtuoso_to_aw.py" data-file="EDA导出工具/virtuoso_to_aw.py" download>↓ 几何与网表 · Python</a><a href="/eda-tools/spectre_to_aw_csv.py" data-file="EDA导出工具/spectre_to_aw_csv.py" download>↓ 波形 · Python</a></div><p class="muted">离线下载使用发行包中的同级 EDA导出工具 目录。单独复制指南后仍可阅读和检索。</p></section>
 <section id="ch06" aria-labelledby="h06">
 <h2 id="h06"><span>06</span>AI 作业、模型配置与工程师裁决</h2>
@@ -414,6 +419,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <p>PMIC V1.0 不再显示旧版行政中心和部门层级。打开旧配置时，界面会将这两级的覆盖自动折算到对应研发岗位，保存时清空旧层级的覆盖。</p>
 <p>Gemini API Key 只填在专用输入框，Windows 使用当前用户的 DPAPI 保险箱加密保存。请核对密钥来源及额度，禁止把密钥粘进提示、卡片、文件名和截图。</p>
 <h3>选择产出归宿 <code>deliveryTarget</code></h3>
+<p>在「任务边界与验收」选阶段，填写「本次要得到什么」和「怎样才算完成」。在「② 分工与产出」选择「系统级架构总览」「模块级设计经验」或「专项分析与核算」。评审纪要与规格提炼不显示阶段和产出归宿选项。</p>
 <div class="gridwrap"><table><thead><tr><th scope="col">本轮选择</th><th scope="col">适用场景和交付位置</th></tr></thead><tbody>
 <tr><td>写入项目架构<br><code>architecture</code></td><td>系统规划、模块边界或接口预算发生变化。到「项目架构」核对版本、正文和拓扑。</td></tr>
 <tr><td>沉淀模块经验卡<br><code>cards</code></td><td>要复用设计方法或失效反例。到「知识库 → 本项目模块经验」核实待核草稿。</td></tr>
@@ -422,8 +428,8 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <h3>新建作业与派工</h3>
 <p>新建作业时，核对任务、阶段和验收条件后，可点「⚡ 直接派工」。若已开放本地只读目录，系统会自动弹出派工预览，请核对目录范围后再点「确认派工」。</p>
 <p>也可点「预览工作包」，查看各岗上下文预算，核对模型、卡片版次、可用与预载技能、资料外发范围和调用上限后点「确认派工」。只读文件的片段也可能进入模型，请仅开放允许外发的目录。</p>
-<p>预览时若取消追加顶部要求，本次只预览下方任务说明。之后直接派工仍会合并顶部要求。合并后超长时请先精简，系统保留原文。</p>
-<p>直派未收到回执时，先核对作业列表。在原表单重试且输入和预览指纹均未变化时，系统会复用原请求号。若已受理但进度未显示，点刷新查看作业，勿另建一轮。</p>
+<p>预览时若取消追加顶部要求，本次只预览下方任务说明。之后直接派工仍会合并顶部要求。合并后超长时请先精简，系统保留原文。切换分派预设前，若系统提示将覆盖手写子任务，请先核对内容。确认切换后，可点「撤销预设覆盖，恢复刚才的手写子任务」。</p>
+<p>直派未收到回执时，先核对作业列表。在同一项目切回原草稿重试时，只要没有编辑表单且预览指纹未变，系统会复用原请求号。编辑草稿或派工完成后，后续直派使用新请求号。若已受理但进度未显示，点刷新查看作业，勿另建一轮。</p>
 <h3>M1–M4 四阶渐进宽容度</h3>
 <p>派工前在「本轮迭代阶段与宽容度」选择本轮要核实的边界。新作业默认 M1，「评审纪要与规格提炼」无需选择阶段。</p>
 <p><strong>正向设计</strong>　复核 AI 给出的器件尺寸时，按以下顺序检查推导依据。</p>
@@ -445,7 +451,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <ul>
 <li><strong>一键带挂账放行</strong>　方向可接受且只剩可挂账假设时，核对处理方式，可填备注后直接确认放行。末步已交付时直接结案，模型调用为 0 次。若暂停在汇总前，将调用 1 次汇总岗，汇总通过算式检查后自动放行。候选经验卡进入待核区，须逐张核实后启用。</li>
 <li><strong>精准勾选打回</strong>　点「打回问题步骤修改重核」。有真断点时默认只选对应执行步骤，否则预选全部卡点步骤。核对步骤号与问题，按需改选并补充修改指示后确认打回。下游复核与汇总会重做。若打回首步预研，依赖它的执行步骤也要重跑。</li>
-<li><strong>跨轮接力</strong>　点「带挂账项进入下一轮」，核对推荐阶段、沿用依据与精简任务说明。逐条补充核销方法，可直接派工或经派工预览确认。同项目内版次未变的本人知识（M###）自动沿用上轮选择，换版后需重新确认。</li>
+<li><strong>跨轮接力</strong>　点「带挂账项进入下一轮」，核对推荐阶段、沿用依据与精简任务说明。上轮有结论摘要时，任务说明会保留一行「上轮基线」。对照原交付逐条补充核销方法，确认后再派工。同项目内版次未变的本人知识（M###）自动沿用上轮选择，换版后需重新确认。</li>
 </ul>
 <p><strong>比较器示例（假设值）</strong>　若下游保护逻辑接入 2～4 个输入，每个输入为 5.0 fF，连线寄生为 10 fF，M1 估算负载为 20～30 fF。若输出须在 2.0 ns 内变化 1.0 V，最大负载下所需的平均充放电电流至少为 <code>30 fF × 1.0 V ÷ 2.0 ns = 15 μA</code>。结合上游驱动摆幅和 PDK 数据分别核算上拉、下拉管的工作区与尺寸，挂账记录负载假设。M3 按实际扇出复核翻转延迟，M4 用 PEX 寄生复验。若输出极性与保护逻辑相反，应打回对应步骤，要求更正极性并重核保护时序。</p>
 <p><strong>回查证据</strong>　展开原始派工计划可查验收条件与协作流程。步骤默认收起，仅提问中或失败的步骤默认展开。先看步骤摘要和算式徽章，展开后读交付正文，再按需查看原始指令、检索轨迹和冻结知识包。<code>aw-cards</code> 以候选卡预览展示，点「查看原文」可核对完整内容。</p>
@@ -459,14 +465,15 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <tr><td><strong>L3 小模块优化</strong>（<code>subblock_opt</code>）</td><td>先记录现有方案的性能基线和瓶颈，统一硬边界、测试工况与评价指标。</td><td>3～6 个通用电路或版图 Agent 并行竞标，分别评估方案A、方案B、方案C 等不同优化路线。独立审查岗定量比选，交由工程师拍板。</td></tr>
 </tbody></table></div>
 <p><strong>L3 多方案裁决</strong>　独立审查岗（砚衡 <code>tech_challenge</code>）复算各方案的 <code>aw-calc</code> 算式，淘汰违反硬边界的方案，输出《多方案定量横向比选与优中选优报告》及结构化 <code>aw-verdict</code> 裁决卡。在作业详情的「L3 多方案裁决」中，核对指标与适用工况，必要时手动改选方案，再点「✅ 采纳此方案 → 落验证沙盒」或「🚀 仅带胜出方案深化下一轮」。</p>
+<p><strong>改选候选方案</strong>　采纳胜出方案时，沙盒自动填入其裁决参数。改选其他方案时，参数变更表初始为空。需要对照时，点「带入胜出方案裁决参数作对照基线」，按所选方案修改数值、单位和理由，再保存沙盒。</p>
 <p>有淘汰方案时，点「🛡 沉淀淘汰方案为反例卡」，先将反例存为本项目的待核草稿（<code>draft</code>）。请到「知识库 → 本项目模块经验」核对淘汰原因、适用范围和引用版次。经工程师核实启用后，反例卡才参与后续同模块任务的自动召回。</p>
 <p><strong>示例</strong>　要降低 Buck 的 SW 节点尖峰，可让方案A调整栅极电阻，方案B采用分段驱动，方案C增加缓冲电路。在相同输入电压、负载和温度下，比较尖峰电压、开关损耗与死区裕量。</p>
 <h4>按子任务自动瘦身上下文与交接</h4>
 <ul>
 <li><strong>核对规格范围</strong>　为每个子任务填写不同的标题和明确的目标。L1 系统级任务随包带入已生效的硬边界规则（<code>rule</code>）与定量规格指标（<code>target</code>）。L2/L3 保留全局红线、项目固定卡和本模块相关规格全文，其余规格按短号索引供按需调阅。必带项不占自动检索名额。</li>
 <li><strong>预览工作包</strong>　在预算内，L1 的架构、电路与版图等设计岗各自动匹配最多 6 条经验，L2/L3 每岗最多 3 条。本人知识只带入本轮手动选择的卡和同项目接力时沿用的未换版卡。展开「高级工作包与只读目录设置」可调整标签和预算，授权只读查询本机工程目录及 Windows 映射网络工程盘（如 <code>Z:\</code>）中的网表。</li>
-<li><strong>核对架构依据</strong>　已有 L1 系统架构时，在 L2/L3 工作包中核对相关模块的定量接口契约与 <code>Verilog-A</code> 端口定义。可在项目架构页下载 <code>.va</code> 模型文件，注意区分「AI 复核完成（待仿真）」与「工程已验证架构」。</li>
-<li><strong>核对交接</strong>　上游交付超过 1200 字时，系统自动提炼核心结论与风险摘要，同时 <strong>100% 原样保留</strong> <code>Verilog-A</code> 行为模型代码框（<code>veriloga</code> 或 <code>verilog</code>）和 <code>aw-calc</code> 算式复算块，方便下游复用模型、核对算式。</li>
+<li><strong>核对架构依据</strong>　已有 L1 系统架构时，在 L2/L3 工作包中核对相关模块的定量接口契约与 <code>Verilog-A</code> 端口定义。在「项目架构」页首点「下载 Verilog-A 模型 (.va)」。下载只收录标为 <code>veriloga</code> 或 <code>verilog-a</code> 的完整代码块，跳过数字 RTL 的 <code>verilog</code> 代码块。注意区分「AI 复核完成（待仿真）」与「工程已验证架构」。</li>
+<li><strong>核对交接</strong>　上游交付超过 1200 字时，系统自动提炼核心结论与风险摘要。复用行为模型和 <code>aw-calc</code> 算式时，对照上游原文核实代码、单位与工况。</li>
 </ul>
 <h3>把已有交付存入项目架构</h3>
 <p>架构交付或系统级作业可展开有交付的最后一步，在正文底部操作栏选择。模块级经验卡和专项分析作业不提供「存入项目架构」按钮。</p>
@@ -478,7 +485,7 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <h3>从一句话到可复算结论</h3>
 <ol>
 <li>从「主控台」点「＋ 发起 AI 设计 / 复核」，或在「AI 作业」点「＋ 新建 AI 作业」。输入“请对比 Buck 前后仿的负载跳变，找出 VOUT 跌落差异并列出待补证据”。点「AI 整理细节方案」，修正目标、边界、岗位和验收条件。本例选「专项分析」。</li>
-<li>展开「本项目现行规格与硬边界标尺」核对验收限值，再从「本项目模块设计经验」选择参考方法。首次使用 M001 的测量方法时，先核对外发授权，再选「手动随包带入」。按需设置本轮技能，详见「全局模型技能库 · AI 员工可调用」。</li>
+<li>在「③ 工作包与授权」展开「高级工作包与只读目录设置」。点「本项目现行规格与硬边界标尺」核对验收限值，再从「本项目模块设计经验」选择参考方法。首次使用 M001 的测量方法时，先核对外发授权，再选「手动随包带入」。按需设置本轮技能，详见「全局模型技能库 · AI 员工可调用」。</li>
 <li>点「⚡ 直接派工」启动作业。若开放了存放前后仿数据的只读目录，在自动弹出的派工预览中核对范围后确认。想先逐岗检查预算时，点「预览工作包」再确认派发。</li>
 <li>在步骤轨迹和冻结的知识包中核对实际引用。运行中二次查库不会自动取得未选的本人知识。遇到选择题，从「待你裁决」或主控台「待你处理」查看各项风险，按单选或多选规则提交。缺条件时先补证。</li>
 <li>在有交付的步骤点「追问」或「退回修改」，伴随式面板可停靠在左侧、下方或右侧，便于对照原文填写意见。要复用单步成果，在已完成的步骤点「提炼小型知识卡」，保留工况与证据后送入待核区。</li>
@@ -501,21 +508,22 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <h3>独立后仿微调与联合回验</h3>
 <p>在「图纸与验证 → 本机跨模块沙盒」建立 <code>S-*</code>。可参考同事只读镜像，在独立工程副本做寄生提取或后仿验证，导入同工况波形与参数差异。未获原工程写入授权时只提出微调建议。保存沙盒不会覆盖负责人基线，也不会自动启动 EDA。</p>
 <p>在可写的个人项目中，工程师可从沙盒卡片将材料晋升为当前模块设计基线。先核对独立验证记录。</p>
+<p>从 AI 作业转入沙盒时，<code>aw-calc</code> 记录以 <code>[算式复算]</code> 开头，只检查算式与所报数值是否一致。核对独立的仿真或实测工况、判据和读数后，再更新相应验证状态。若缺少工程验证，请保留仿真或实测的待验项。</p>
 <ul>
-<li><strong>至少 1 条独立验证记录且全部通过（<code>passed</code>）</strong>　此时才可点「⚡ 一键晋升基线」。</li>
-<li><strong>0 条记录，或有未验证项（<code>unverified</code>）且无失败项</strong>　点「⚡ 确认并晋升基线（待补验）」。工程师须核对并勾选知悉未验证范围，可补充原因或补验计划，再点「确认带待补验晋升基线」。审阅记录会注明「材料已接收，验证待补」，并列明缺少记录或待补验项数。取消后沙盒稿保持原状。</li>
+<li><strong>至少 1 条工程验证记录，且全部记录通过（<code>passed</code>）</strong>　此时才可点「⚡ 一键晋升基线」。</li>
+<li><strong>无记录、仅有算式复算，或有未验证项（<code>unverified</code>）且无失败项</strong>　点「⚡ 确认并晋升基线（待补验）」。工程师须核对并勾选知悉未验证范围，可补充原因或补验计划，再点「确认带待补验晋升基线」。审阅记录会注明「材料已接收，验证待补」。取消后沙盒稿保持原状。</li>
 <li><strong>有失败项（<code>failed</code>）</strong>　不能晋升。先修正并重新验证。</li>
 </ul>
 <p>若要另行审阅或协同，按职责选择下一步。</p>
-<ul><li>本人负责的对象可点「以此沙盒稿起草工程候选版」（主基线升版后自动重算参数差异），并在审阅页用「↩ 退回并起草 AI 复验」接续优化。</li>
+<ul><li>本人负责的对象可点「以此沙盒稿起草工程候选版」。主基线升版后，会按新基线重算参数差异。核对手工修改的数值、单位、理由与新增行后再提交。可在审阅页用「↩ 退回并起草 AI 复验」接续优化。</li>
 <li>需要其他域配合时，点「发送沙盒示意稿与协同需求」，核对目标域和随单示意稿，可另选本方正式新版一并交接。随单示意稿须控制在 4 MiB 内。负责人接单、核验、采纳为候选并另行批准，绑定新版交接后由发起人对照回验。断线先看主机、协同端口、防火墙和时钟，再点「立即同步」。</li></ul>
 </section>
 <section id="ch08" aria-labelledby="h08">
 <h2 id="h08"><span>08</span>结项与常驻知识存档</h2>
 <h3>先区分两种导出</h3>
-<p>「导出交接包」生成 <code>aw.core.export.v1</code> 项目知识快照，含 <code>从这里继续.md</code>、<code>knowledge.json</code> 和复验说明，可能含未共享资料。按 <code>SHA256SUMS.txt</code> 校验包内文件，用 <code>index.json</code> 的 <code>runs[].deliveryTarget</code> 核对各轮产出归宿。</p>
+<p>点顶栏「导出交接包」生成 <code>aw.core.export.v1</code> 项目知识快照，含 <code>从这里继续.md</code>、<code>knowledge.json</code> 和复验说明，可能含未共享资料。按 <code>SHA256SUMS.txt</code> 校验包内文件，用 <code>index.json</code> 的 <code>runs[].deliveryTarget</code> 核对各轮产出归宿。</p>
 <p>若已有项目架构，用索引里的 <code>architectureRev</code>、<code>architectureCount</code> 和 <code>architectures</code> 摘要核对 <code>architectures.json</code> 中的各版正文、拓扑、风险和引用。阅读版见 <code>00_项目架构与典型应用拓扑.md</code>。无架构时不生成这两个文件。</p>
-<p><strong>结项归档并删除</strong> 会清理活跃项目、工作与图纸。交接包无法恢复完整项目，请先另存已批准材料、原始工程和完整备份。等模型任务结束，团队成员退出交回职责，主机确认无其他在席成员。从「目标与规格」底部专属入口「项目管理与结项归档…」预览，逐项核对摘要、分类和待核警告，获授权后才确认删除。本人跨项目知识和全局模型技能库保留。</p>
+<p><strong>结项归档并删除</strong> 会清理活跃项目、工作与图纸。交接包无法恢复完整项目，请先另存已批准材料、原始工程和完整备份。等模型任务结束，团队成员退出交回职责，主机确认无其他在席成员。从「目标与规格」顶部的「项目管理与结项归档…」预览，逐项核对摘要、分类和待核警告，获授权后才确认删除。本人跨项目知识和全局模型技能库保留。</p>
 <h3>六分类 · 四档验真 · 双落盘</h3>
 <div class="gridwrap"><table><thead><tr><th scope="col">六大工程分类</th><th scope="col">核查重点</th></tr></thead><tbody><tr><td>01 设计规范与边界约束 / 02 设计指标与交付规格</td><td>禁区、单位、工况与验收判据</td></tr><tr><td>03 架构与关键技术决定 / 04 经验归纳与反例教训</td><td>取舍理由与失效条件</td></tr><tr><td>05 实测与仿真验证证据 / 06 未决问题与待核备查</td><td>区分测量、计算、仿真和缺口</td></tr></tbody></table></div>
 <p>四档保持原状，分别为<strong>已核实现行、上游换版需重验、未核草稿·仅备查、已撤回留痕</strong>。双落盘包括 <code>%LOCALAPPDATA%\AW-PMIC-Workbench\core\knowledge_archive</code> 下的独立目录（六类 Markdown、<code>archive_manifest.json</code>、<code>SHA256SUMS.txt</code>），以及 <code>core\core.sqlite3</code> 只增存档账本。若已有架构，另存 <code>00_项目架构与典型应用拓扑.md</code>，各版架构随 <code>architectures</code> 写入结项清单。校验落盘成功才清理活跃记录。</p>

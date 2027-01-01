@@ -327,7 +327,7 @@ def apply(db, project, roster, gate, member, event, *, live=False):
 
 # PMIC-only, local-owner data. None of this state is a collaboration event.
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 import copy
 from datetime import datetime
 from functools import lru_cache
@@ -782,22 +782,38 @@ def _pdk_devices(devices):
             for item in _rows(devices, "器件选型表", 40)]
 
 
-def _import_device(item, previous):
-    # Legacy bundles omit these keys. Explicit values, including empty strings, take precedence.
-    if "dcChar" in item and "acChar" in item:
-        return item
-    alias = _device_text(item, "alias").casefold()
-    domain = _device_text(item, "voltageDomain").casefold()
-    by_alias = [d for d in previous if d["alias"].casefold() == alias]
-    matches = [d for d in by_alias if d["voltageDomain"].casefold() == domain]
-    if len(matches) == 1:
-        match = matches[0]
-    elif len(by_alias) == 1 and (not domain or not by_alias[0]["voltageDomain"]):
-        # An alias alone is sufficient only when one side lacks the voltage domain.
-        match = by_alias[0]
-    else:
-        return item
-    return {"dcChar": match["dcChar"], "acChar": match["acChar"], **item}
+def _import_devices(incoming, previous):
+    """Recover omitted legacy fields only from unambiguous one-to-one matches."""
+    def index(rows):
+        pairs, aliases = defaultdict(list), defaultdict(list)
+        for row in rows:
+            alias = _subject(_device_text(row, "alias"))
+            domain = _subject(_device_text(row, "voltageDomain"))
+            if alias:
+                pairs[alias, domain].append(row)
+                aliases[alias].append(row)
+        return pairs, aliases
+
+    devices = [dict(row) for row in _rows(incoming, "器件选型表", 40)]
+    new_pairs, new_aliases = index(devices)
+    old_pairs, old_aliases = index(previous)
+    for (alias, domain), rows in new_pairs.items():
+        if len(rows) != 1:
+            continue
+        matches = old_pairs[alias, domain]
+        if len(matches) == 1:
+            match = matches[0]
+        elif (len(new_aliases[alias]) == len(old_aliases[alias]) == 1
+              and (not domain or not _device_text(old_aliases[alias][0], "voltageDomain"))):
+            match = old_aliases[alias][0]
+        else:
+            continue
+        row = rows[0]
+        for field in ("dcChar", "acChar"):
+            if field not in row and match.get(field):
+                row[field] = match[field]
+                row.setdefault("sourceRef", match.get("sourceRef", ""))
+    return devices
 
 
 def _pdk_fields(row):
@@ -1107,8 +1123,7 @@ class PmicAssistantStore:
             if previous and previous["visibility"] == "local_only":
                 entry["visibility"] = "local_only"
             if pdk and previous and "devices" in entry:
-                entry["devices"] = [_import_device(d, prior_fields["devices"])
-                                    for d in _rows(entry["devices"], "器件选型表", 40)]
+                entry["devices"] = _import_devices(entry["devices"], prior_fields["devices"])
         merged = {**(previous or {}), **entry}
         archived = _flag(merged.get("archived", False), "归档标志")
         _need(previous or not archived, "未找到要归档的条目。")

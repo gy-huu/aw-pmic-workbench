@@ -102,6 +102,7 @@ _SCHEMA = (
       project TEXT NOT NULL, event_id TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
       attempted INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(project,event_id))""",
+    "CREATE INDEX IF NOT EXISTS collab_outbox_state ON collab_outbox(project, state)",
     # Private revision fields must never enter the serialized event or its replay log.
     """CREATE TABLE IF NOT EXISTS collab_outbox_local(
       project TEXT NOT NULL, event_id TEXT NOT NULL, local_source TEXT NOT NULL, revalidated INTEGER NOT NULL,
@@ -326,7 +327,8 @@ _MATH_PAREN_RATIO = re.compile(r"\([0-9A-Za-z_+\-*/.^=℃°Ωμµ\s]+\)$")
 
 def private_arch_text(value, extra_paths=()):
     """A measurement condition (@), unit ratio, math formula or Verilog-A comment is not a location."""
-    if core_export._private_material(value):
+    scan_value = re.sub(r"(?:…|\.{3,})\\[nrt]", "\n", value) if isinstance(value, str) else value
+    if core_export._private_material(scan_value):
         return True
     for match in _ARCH_PATH.finditer(value):
         token = match.group(0)

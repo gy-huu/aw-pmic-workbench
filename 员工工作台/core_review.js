@@ -115,9 +115,12 @@
     return Object.keys(before).length === Object.keys(after).length &&
       Object.keys(before).every((key) => before[key] === after[key]);
   }
-  function sameMaterial(snapshot, record) {
+  function sameRevision(snapshot, record) {
     return snapshot.id === record.id && snapshot.rev === record.rev && snapshot.sha === record.sha &&
-      snapshot.geometryHash === record.geometryHash && sameLocalSource(snapshot, record);
+      snapshot.geometryHash === record.geometryHash;
+  }
+  function sameMaterial(snapshot, record) {
+    return sameRevision(snapshot, record) && sameLocalSource(snapshot, record);
   }
   function sourceValue(raw, caption, limit) {
     const value = sourceText(raw);
@@ -494,21 +497,37 @@
     return { t, channels: valid ? channels : [], all, xUnit };
   }
 
-  function waveMetrics(channel, ac) {
+  // Match the CSV importer in column order. The loop summary belongs to this
+  // pair even while a different trace is selected for its own bandwidth.
+  function loopSource(series) {
+    let gain, phase;
+    for (const s of series) {
+      if (!s) continue;
+      if (/^db$/i.test(s.unit) || /db/i.test(s.name)) gain ??= s;
+      else if (/^(?:deg|rad|°|phase)$/i.test(s.unit) || /phase|相位/i.test(s.name)) phase ??= s;
+    }
+    return '环路(' + [text(gain?.name) || '增益通道未知', text(phase?.name)].filter(Boolean).join('/') + ')';
+  }
+  function waveMetrics(channel, ac, loop) {
     const unit = text(channel.unit);
     const quantity = unit.match(/^(?:[fpnumµμkKMGTP]|meg)?([VA])$/)?.[1];
     const ripple = quantity === 'V' ? 'ΔVpp' : quantity === 'A' ? 'ΔIpp' : '峰峰值';
-    return [
+    const metrics = (rows) => rows.filter(([, value]) => Number.isFinite(value)).map(([label, value, suffix]) =>
+      mark(label + ' ' + reading(number(value), suffix), 'blue'));
+    const trace = metrics([
       ['稳态均值', channel.steadyMean, unit],
       ['稳态纹波 ' + ripple, channel.steadyRipplePp, unit],
       ['建立时间', channel.settlingTime, 's'],
-      ['-3dB 带宽', channel.bandwidth3dBHz, 'Hz'],
+      [(loop ? text(channel.name) + ' ' : '') + '-3dB 带宽', channel.bandwidth3dBHz, 'Hz'],
+    ]);
+    const summary = metrics([
       ['DC 增益', ac?.dcGainDb, 'dB'],
       ['UGB', ac?.ugbHz, 'Hz'],
       ['PM', ac?.phaseMarginDeg, '°'],
       ['GM', ac?.gainMarginDb, 'dB'],
-    ].filter(([, value]) => Number.isFinite(value)).map(([label, value, suffix]) =>
-      mark(label + ' ' + reading(number(value), suffix), 'blue'));
+    ]);
+    if (loop && summary.length) trace.push(make('strong', '', loop));
+    return trace.concat(summary);
   }
 
   function watchPlot(graph, draw) {
@@ -612,6 +631,8 @@
     section.append(source);
     parent.append(section);
     const { t, channels, all, xUnit } = waveData(wave);
+    const pmic = document.body.dataset.edition === 'pmic';
+    const loop = pmic && wave.acSummary ? loopSource(all) : '';
     const timeAxis = xUnit === 's';
     if (!channels.length) {
       section.append(make('p', 'alert', (timeAxis ? '时间' : '横轴') + '或采样序列不完整，未绘制波形。请核对原始 CSV。'));
@@ -707,10 +728,10 @@
     }
     function choose() {
       channel = channels[Number(sel.value)];
-      shared = channels.slice(0, 6);
-      if (!shared.includes(channel)) shared[5] = channel;
+      shared = pmic ? channels.slice(0, 8) : channels.slice(0, 6);
+      if (!shared.includes(channel)) shared[shared.length - 1] = channel;
       values.replaceChildren();
-      metrics.replaceChildren(...waveMetrics(channel, wave.acSummary));
+      metrics.replaceChildren(...waveMetrics(channel, wave.acSummary, loop));
       metrics.hidden = !metrics.childElementCount;
       let peak = -1;
       for (const [title, kind, key] of [
@@ -980,6 +1001,7 @@
   // core_delta labels local fields as "object · parameter", or "owner/child · field".
   // Resolve only names present in the supplied materials, never by geometric proximity.
   function targetResolver(records) {
+    const pmic = document.body.dataset.edition === 'pmic';
     const objects = new Map(), channels = new Set();
     for (const { record } of records) {
       const g = record.geometry;
@@ -1012,7 +1034,8 @@
       if (row.kind === 'check' || /核验记录/.test(group)) return { group: '核验记录' };
       const key = name.split(' · ')[0].replace(/^(?:name|id)\((?:str|int)\) /, '');
       let mode = /版图|layout/i.test(group) ? 'layout' : /原理图|schematic/i.test(group) ? 'schematic' : '';
-      const signal = text(row.signal) || (channels.has(key) ? key : [...channels].find((s) => name.startsWith(s + ' ')));
+      const signal = text(row.signal) || (channels.has(key) ? key :
+        pmic ? '' : [...channels].find((s) => name.startsWith(s + ' ')));
       if (row.signal || /波形|wave/i.test(group) || (signal && !mode && row.objectId == null))
         return { mode: 'wave', signal: signal || (name.includes(' · ') ? key : '') };
       const parts = key.split('/');
@@ -1321,7 +1344,8 @@
       else if (b.classList.contains('ci-row')) focus({ index: Number(b.dataset.index) });
       else if (b === prev || b === next) focus({ index: (index + (b === prev ? -1 : 1) + rows.length) % rows.length });
     }
-    const api = Object.freeze({ focus, destroy, hasDraft: () => panels.some((p) => p.hasDraft()) });
+    const api = Object.freeze({ focus, destroy, hasDraft: () => panels.some((p) => p.hasDraft()),
+      refreshSource: () => panels.at(-1)?.render() });
     try {
       root.addEventListener('click', click);
       focus(initial);
@@ -1384,26 +1408,44 @@
     const stale = actions?.current === false || d.sourceCurrent === false;
     const checks = array(d.checks).filter(Boolean);
     const failed = d.verification === 'failed' || checks.some((c) => c.status === 'failed');
+    const needsEngineeringCheck = pmic && sandbox && !checks.some((c) => {
+      const name = text(c.name).trim();
+      return c.status === 'passed' && name && !name.startsWith('[算式复算]');
+    });
     const unknown =
       d.verification === 'unverified' ||
+      needsEngineeringCheck ||
       !checks.length ||
       checks.some((c) => c.status !== 'passed' && c.status !== 'failed');
     const valid = !!rev && Number.isSafeInteger(d.rev) && d.rev > 0 && /^[0-9a-f]{64}$/i.test(sha);
     const originalId = d.id;
     const reviewed = materialSnapshot(d);
     const unchanged = () => !outdated && sameMaterial(reviewed, d);
-    // A change invalidates this open copy until the user reopens the material.
+    // A change to the sealed material invalidates this open copy.
     // The listing can omit sourceCurrent, which is supplied by the detail API.
     function refreshMaterial(list) {
       if (disposed || outdated || finished || sketch || originalId === 'TEST') return;
       const latest = array(sandbox ? list.sandboxes : list.items).find((item) => item.id === originalId);
-      if (latest && unchanged() && latest.rev === d.rev && latest.sha === sha && latest.state === d.state &&
+      if (latest && sameRevision(reviewed, d) && latest.rev === d.rev && latest.sha === sha && latest.state === d.state &&
+          (!pmic || latest.geometryHash === undefined || latest.geometryHash === reviewed.geometryHash) &&
           latest.isCurrent === d.isCurrent &&
-          (latest.sourceCurrent === undefined || latest.sourceCurrent === d.sourceCurrent) &&
-          sameLocalSource(reviewed, latest, true)) {
-        // Detail responses may lack the digest. Pin it on the first matching listing.
-        reviewed.localSourceDigest ??= latest.localSourceDigest;
-        return;
+          (latest.sourceCurrent === undefined || latest.sourceCurrent === d.sourceCurrent)) {
+        if (sameLocalSource(reviewed, d) && sameLocalSource(reviewed, latest, true)) {
+          // Detail responses may lack the digest. Pin it on the first matching listing.
+          reviewed.localSourceDigest ??= latest.localSourceDigest;
+          return;
+        }
+        if (pmic) {
+          // Local annotations are mutable independently of the reviewed revision.
+          // Refresh the summaries, keeping notes and any open editor's original snapshot.
+          d.localSource = { ...latest.localSource };
+          d.localSourceDigest = latest.localSourceDigest;
+          if (sourcePanel) sourcePanel.render();
+          else if (hasSource(d)) mountSourcePanel();
+          inspector?.refreshSource();
+          refreshSource();
+          return;
+        }
       }
       outdated = true;
       consent.checked = ack.checked = shared.checked = false;
@@ -1499,10 +1541,13 @@
     }
     let promotionNotice;
     if (canPromote) {
-      const allChecksPassed = Array.isArray(d.checks) && d.checks.length >= 1 && d.checks.every((c) => c.status === 'passed');
+      const allChecksPassed = !needsEngineeringCheck && Array.isArray(d.checks) &&
+        d.checks.length >= 1 && d.checks.every((c) => c.status === 'passed');
       promotionNotice = allChecksPassed
         ? '沙盒稿仅保存在本机。当前独立验证记录已全部通过，可一键晋升为模块基线。'
-        : '沙盒稿仅保存在本机。当前尚无验证记录或含待补验项，晋升基线前须确认未验证范围，也可先起草工程候选版。';
+        : needsEngineeringCheck && !failed && checks.some((c) => text(c.name).trimStart().startsWith('[算式复算]'))
+          ? '算式复算仅检查算术一致性。请补充仿真或实测记录，或在晋升前确认待补验范围。'
+          : '沙盒稿仅保存在本机。当前尚无验证记录或含待补验项，晋升基线前须确认未验证范围，也可先起草工程候选版。';
       const promote = btn(allChecksPassed ? '⚡ 一键晋升为模块基线' : '⚡ 确认并晋升为模块基线（含待补验）', 'promoteBaseline');
       promoteBtn = promote;
       promote.onclick = () => {
@@ -1931,15 +1976,18 @@
         if (!disposed) refresh();
       }
     } : null;
-    const sourcePanel = hasSource(d) || canMark(d, updateSource)
-      ? localPanel(d, '本机原始文件位置', updateSource, refreshSource) : null;
-    if (sourcePanel) {
+    let sourcePanel = null;
+    function mountSourcePanel() {
+      sourcePanel = localPanel(d, '本机原始文件位置', updateSource, refreshSource);
       sourcePanel.section.classList.add('cr-card');
-      rail.append(sourcePanel.section);
+      facts.before(sourcePanel.section);
       if (offline || handler('download')) notice.append(localNotice);
-      refreshSource();
     }
     rail.append(facts);
+    if (hasSource(d) || canMark(d, updateSource)) {
+      mountSourcePanel();
+      refreshSource();
+    }
     function selected(obj, meta = {}) {
       if (!canNote) return;
       if (!obj && !meta.net) {

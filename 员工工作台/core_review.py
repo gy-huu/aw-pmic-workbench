@@ -101,6 +101,35 @@ def _retry_sharing(operation, *args, **kwargs):
 
 
 _NONCE = re.compile(rb"script-src 'nonce-([a-f0-9]{36})'")
+_LEGACY_VIEWER_BUNDLES = frozenset({
+    ("26f67f8d2048a839946196d2f1ac889e4cc86bc2c161e8c62b1012e917c4d1e5", "fadeb01d4e2e68a7131796760e9a67ec318dbaad9baada748bff9a13f2d9066a"),
+    ("28d1681588f602f8720c2f6b000b7c038ba1c00c0bb0a9f744f190e455bbef00", "0713d09fa377b08f24f9178a057da0618df3cd5feccb8a6a273764bb5e4d542b"),
+    ("28d1681588f602f8720c2f6b000b7c038ba1c00c0bb0a9f744f190e455bbef00", "1979b294f9ff94bfc664a55c222be15d8164d405ee02a6f2f291d46d53239d1a"),
+    ("28d1681588f602f8720c2f6b000b7c038ba1c00c0bb0a9f744f190e455bbef00", "b48bb87e199ef2e922ad8f44b0b5de250a999d5cf7fda4aeb28e9442428c0c25"),
+    ("3f052b5ef9203a923cb0513b04283795da0b75c7d3825ab92766ec7fa5b81539", "6a0207e6d2dbbd441b873842c2118085faef195494e278abd36d089857801ee1"),
+    ("3f052b5ef9203a923cb0513b04283795da0b75c7d3825ab92766ec7fa5b81539", "8e39fee24186e93506fd59d2e1df28e5c45d747b779d071bebaa721f9c39a577"),
+    ("5839197432d327c22ce20bac152f50a5e08310b31b16b8447fd3b52b95a9eaab", "f70d29ed3195649128f31847ee368d6b36e12d78f8600e0872a3ed4385c6503c"),
+    ("5e16fb50edf033b4bfb52b797bec8a7d95a366d72684dfb28bd807ade4229615", "18ba8310209a9b3127d88af35324d9d2c63ad9d8d1503bb56fbb6cea4ff15c02"),
+    ("69842b4374ae1ee2ad092e18e20da95444e6f233d43e14261901181cf2295f43", "b84edbea6d4e4104985274318ff751a2518e246259f620a1a488296aeb12d32a"),
+    ("6f0a329147a8de07eaf2febf247dba124a5d846cf85c3d066a12ca7a96462b46", "36fc63b6c4eff761988620f02aaf6b15ea38d7c8eda72cd4da573e77919625de"),
+    ("6f0a329147a8de07eaf2febf247dba124a5d846cf85c3d066a12ca7a96462b46", "f34e0689d8dd3c01b6202d52bfe95a33353d65e44205f1fc06c8f63fe0c8eb24"),
+    ("6f7d800a82448b9a31ff34fbf85c60f29cc372cf30b4ab8b6632d0b1e824810b", "aa0624d8c2a07c9441c2cb71c217db445c0f8774a08cca4a95a20f8ba6a6ec98"),
+    ("897a3a3af2bf24bd9cd9d96640ad06f20b54ca708e3139aeee698d1cce507d22", "5c4de4348cfb9f748ae19bfd31f9547f98c498558e1bd677274939b730eeb6d0"),
+    ("897a3a3af2bf24bd9cd9d96640ad06f20b54ca708e3139aeee698d1cce507d22", "b5b773a1882b5d5a4af0a81a91f8f418ee9d3093f4677f2fa9a39e8a2d80f622"),
+    ("8ad31a0ed73c4e250ae8618e81489104815b57955336d83b99fa76a3fb1d7306", "02f9f6882ae9b738dcb23edb2f0399a350ac5b1fa444508fc65c5b7b14d9958b"),
+    ("8ad31a0ed73c4e250ae8618e81489104815b57955336d83b99fa76a3fb1d7306", "67dad1eff19734fb9db6861afd60f8cc06c7766050971f801b09054f1b9a6660"),
+    ("8ad31a0ed73c4e250ae8618e81489104815b57955336d83b99fa76a3fb1d7306", "dc2bd1f992daeaf0178bd42dcf00d68af66d99cb22a703247d04f5ea59fee061"),
+    ("8ad31a0ed73c4e250ae8618e81489104815b57955336d83b99fa76a3fb1d7306", "f44719cd374a984bc6ee5dbc8d7f9ca3ff7a439e4c704f54eae694b1e96f91d3"),
+    ("946fcd609c862baeb49bf3f1787a0d6fe5d025fa7d860cabe7493402b416befb", "b7fc1e4ece437e0d017244eb4c0c5689ff4f4494ab08de4d3f89c6861092d422"),
+    ("946fcd609c862baeb49bf3f1787a0d6fe5d025fa7d860cabe7493402b416befb", "bb855ff7fc757d59e9908ac03ffac0c7df995ec3b20ba03a89d2c8f8359009c1"),
+    ("95b396f79bf3d8108e6421ea0649f9197d6d192216b4a8ea742c9c6756cf5c9e", "b84edbea6d4e4104985274318ff751a2518e246259f620a1a488296aeb12d32a"),
+    ("ce5892368dd3967e3c51e15bae9eaa07d3f352ab3e6349afde1e5989252b25e7", "1c8658b63375510c2c84ff2676dcefb4af2b783ced886789df03ae776b572e22"),
+    ("ce5892368dd3967e3c51e15bae9eaa07d3f352ab3e6349afde1e5989252b25e7", "465669795b37d57c1b982ee862217629c71d929ba951d81b6ea89004dec1ded7"),
+    ("ce5892368dd3967e3c51e15bae9eaa07d3f352ab3e6349afde1e5989252b25e7", "8eb87d291ce69d34006508eb9735fb053d39c1adc8009c41c1648419f8ef2f12"),
+    ("ce5892368dd3967e3c51e15bae9eaa07d3f352ab3e6349afde1e5989252b25e7", "a1923ec60113774ce67f7061f81dc706f9d35f83dac3f12c6cdd783977ca72c8"),
+    ("d768fec19ba98163e0ef95da0e990ec68f011877c37d5ee6247a9cf72605b05d", "de14b51bdb54d180c71e409cb52b9e20a96ac721f07f974c4b0101ae81f08424"),
+    ("e084259869b3853a88a9d002c894581666998046efe286c16e004e8dea36bb90", "c2eccbd3ed711a4c385e29918a035d9563b99dd48df3a492e01157940ffe5e47"),
+})
 
 
 def _archive_projections(variants):
@@ -117,6 +146,36 @@ def _archive_projections(variants):
                 yield dict(unassigned, domain="")
 
 
+def _check_html_payload(content, expected, problem):
+    """Accept a previously published offline page when its sealed JSON, CSP and viewer bundle match."""
+    head_prefix, sep, rest = expected.partition(b"<style>")
+    expected_css, mid_sep, after_style = rest.partition(b"</style>")
+    script_marker = b"</script>\n<script nonce=\""
+    mid_body, script_sep, after_open = after_style.partition(script_marker)
+    nonce_end = after_open.find(b"\">")
+    tail_idx = after_open.rfind(b"\nwindow.CoreReview.renderRecord(")
+    if not (sep and mid_sep and script_sep and nonce_end > 0 and tail_idx > nonce_end):
+        raise _ArchiveIssue(problem)
+    expected_js = after_open[nonce_end + 2 : tail_idx]
+    prefix = head_prefix + b"<style>"
+    middle = b"</style>" + mid_body + script_marker + after_open[: nonce_end + 2]
+    suffix = after_open[tail_idx:]
+    if not (content.startswith(prefix) and content.endswith(suffix)):
+        raise _ArchiveIssue(problem)
+    mid_pos = content.find(middle, len(prefix))
+    js_start = mid_pos + len(middle)
+    js_end = len(content) - len(suffix)
+    css_body = content[len(prefix) : mid_pos] if mid_pos >= 0 else b""
+    js_body = content[js_start:js_end] if mid_pos >= 0 and js_start <= js_end else b""
+    if mid_pos < 0 or js_start > js_end:
+        raise _ArchiveIssue(problem)
+    if not (
+        (css_body == expected_css and js_body == expected_js)
+        or (sha(css_body), sha(js_body)) in _LEGACY_VIEWER_BUNDLES
+    ):
+        raise _ArchiveIssue(problem)
+
+
 def _check_archive(path, expected):
     """Compare the entire regular file. Only the three generated nonce slots may vary."""
     try:
@@ -124,17 +183,18 @@ def _check_archive(path, expected):
     except FileNotFoundError:
         return False
     problem = f"{path.name} 已存在但与获审内容不符或路径异常。已保留原文件，未覆盖。"
+    html = path.name == "index.html"
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
-        or info.st_size != len(expected)
+        or (info.st_size != len(expected) and not (html and 0 < info.st_size <= len(expected) + 1048576))
         or getattr(info, "st_file_attributes", 0) & 0x400
     ):
         raise _ArchiveIssue(problem)
     with path.open("rb") as saved:
         if not os.path.samestat(info, os.fstat(saved.fileno())):
             raise _ArchiveIssue(problem)
-        if path.name == "index.html":
+        if html:
             # Use the nonce from the previously issued CSP to construct the expected
             # bytes, never remove arbitrary content from a potentially modified page.
             prior = _NONCE.search(saved.read(2048))
@@ -145,11 +205,17 @@ def _check_archive(path, expected):
                 b' nonce="' + issued[1] + b'"', b' nonce="' + prior[1] + b'"', 2
             )
             saved.seek(0)
-        for offset in range(0, len(expected), 131072):
-            if saved.read(131072) != expected[offset : offset + 131072]:
+        if info.st_size == len(expected):
+            for offset in range(0, len(expected), 131072):
+                if saved.read(131072) != expected[offset : offset + 131072]:
+                    raise _ArchiveIssue(problem)
+            if saved.read(1):
                 raise _ArchiveIssue(problem)
-        if saved.read(1):
-            raise _ArchiveIssue(problem)
+        else:
+            content = saved.read(info.st_size + 1)
+            if len(content) != info.st_size:
+                raise _ArchiveIssue(problem)
+            _check_html_payload(content, expected, problem)
     after = path.lstat()
     if not os.path.samestat(info, after) or after.st_nlink != 1 or info.st_mtime_ns != after.st_mtime_ns:
         raise _ArchiveIssue(problem)
@@ -269,6 +335,7 @@ def geometry_check(data):
         if wave["unit"] == "Hz":
             require(ts[0] > 0, "频率必须大于零。")
         if "acSummary" in wave:
+            require(wave["unit"] == "Hz", "AC 环路摘要仅适用于频率轴（Hz）。")
             summary = wave["acSummary"]
             require(
                 type(summary) is dict
@@ -628,14 +695,15 @@ class Reviews:
         else:
             require(isinstance(pid, str) and PROJECT.fullmatch(pid), "请选择本机项目。")
             require(has_project(pid), "项目不存在。")
-        items = self.gate.view(pid)
-        for item in items:
-            # Match the gate's full Unicode casefold, including cases beyond JS lowercasing.
-            item["subjectKey"] = _subject_key(item["subject"])
-        baselines = _approved_baselines(items)
-        sandboxes = [
-            self._enrich(item, baselines=baselines) for item in self.gate.list_sandboxes(pid)
-        ]
+        with self.gate.shared_sources(pid):
+            items = self.gate.view(pid)
+            for item in items:
+                # Match the gate's full Unicode casefold, including cases beyond JS lowercasing.
+                item["subjectKey"] = _subject_key(item["subject"])
+            baselines = _approved_baselines(items)
+            sandboxes = [
+                self._enrich(item, baselines=baselines) for item in self.gate.list_sandboxes(pid)
+            ]
         for item in [*items, *sandboxes]:
             source = item.get("localSource")
             item["localSourceDigest"] = sha(canonical(source))[:16] if source else ""
@@ -670,9 +738,8 @@ class Reviews:
         except core_retention.PlanChanged as exc:
             raise Conflict(str(exc)) from None
 
-    def _valid(self, pid, data, *, delivery=None):
+    def _valid(self, pid, data, *, delivery=None, runs_by_id=None):
         # Walk the pinned inputs once, including the jobs behind referenced drawings.
-        runs_by_id = None
         seen = set()
         while True:
             if data.get("origin") == "peer":
@@ -753,7 +820,7 @@ class Reviews:
             dict(
                 name="验证边界", status="unverified",
                 detail=("当前为理论推导与算式复核，待补充仿真或实测波形核对。"
-                        if getattr(self.core, "pmic_only", False) else "AI 文字结果不代表实际工程验证，需独立证据。"),
+                        if getattr(self.core, "pmic_only", False) is True else "AI 文字结果不代表实际工程验证，需独立证据。"),
             )
         )
         result = dict(
@@ -933,19 +1000,38 @@ class Reviews:
                     require(_retry_sharing(_check_archive, path, raw), "关键版本回读未通过。")
             return f"projects/{record['projectId']}/{record['id']}/index.html"
 
+    def _has_sealed_wave_receipt(self, pid, rid, digest):
+        try:
+            req = uuid.UUID(rid).hex if isinstance(rid, str) else digest[:32]
+        except ValueError:
+            return False
+        label = f"波形归纳 {req} {digest}"
+        with self.core.desk.lock, self._seal_lock:
+            return any(
+                u.get("key") == label and u.get("state") == "sealed"
+                for u in self.scratch.status(pid).get("units", ())
+            )
+
     def validation(self, pid, text, rid):
         self.project(pid)
         require(type(text) is str and 0 < len(text) <= 8 * 1024 * 1024, "请选择 8 MiB 以内的可读 CSV。")
         raw = text.encode("utf-8")
         require(len(raw) <= 8 * 1024 * 1024, "材料超过 8 MiB。")
+        pmic = getattr(self.core, "pmic_only", False) is True
+        digest = sha(raw)
         # Only the upload copy is our temporary cache. The user's original path is never provided.
-        wave = core_wave.summarize(text)
-        require(wave["digest"] == sha(raw), "原始 CSV 摘要不一致。")
+        try:
+            wave = core_wave.summarize(text, pmic_only=pmic)
+        except ValueError:
+            if not (pmic and self._has_sealed_wave_receipt(pid, rid, digest)):
+                raise
+            wave = core_wave.summarize(text, pmic_only=False)
+        require(wave["digest"] == digest, "原始 CSV 摘要不一致。")
         with self.core.desk.lock, self._seal_lock:
             self.project(pid, write=True)
-            return self._seal_wave(pid, rid, raw, wave)
+            return self._seal_wave(pid, rid, raw, wave, text=text if pmic else None)
 
-    def _seal_wave(self, pid, rid, raw, wave):
+    def _seal_wave(self, pid, rid, raw, wave, *, text=None):
         req = uuid.UUID(rid).hex if isinstance(rid, str) else wave["digest"][:32]
         prefix = "波形归纳 " + req + " "
         label = prefix + wave["digest"]
@@ -959,6 +1045,11 @@ class Reviews:
                 if prior["key"] != label or prior["state"] != "sealed":
                     raise Conflict("同一请求的内容有变或原检查尚未完成，请先核实。")
                 mark = sha(canonical(wave))
+                if not any(x["name"] == "waveform.json" and x["sha256"] == mark for x in prior["kept"]) and text:
+                    legacy = core_wave.summarize(text, pmic_only=False)
+                    legacy_mark = sha(canonical(legacy))
+                    if any(x["name"] == "waveform.json" and x["sha256"] == legacy_mark for x in prior["kept"]):
+                        wave, mark = legacy, legacy_mark
                 require(
                     any(x["name"] == "waveform.json" and x["sha256"] == mark for x in prior["kept"]),
                     "前次检查回执不匹配。",
@@ -1134,7 +1225,7 @@ class Reviews:
                         "审阅回执不匹配。",
                     )
                     # PMIC keeps the note on the drawing until an engineer explicitly extracts it.
-                    if not getattr(self.core, "pmic_only", False):
+                    if getattr(self.core, "pmic_only", False) is not True:
                         self.core.record_decision(pid, saved, d["decision"], feedback["note"])
                 except (ValueError, TypeError, KeyError, OSError):
                     result["noteWarning"] = "审阅意见已留在版本记录，未生成知识草稿。"

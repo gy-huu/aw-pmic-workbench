@@ -1132,25 +1132,42 @@ def _block_group(name):
     return "control" if "ea" in name else "analog"
 
 
-def _hierarchy_signals(top, parents, rows, blocks, expanded, check):
+def _hierarchy_flows(owners, issue, check):
+    """Reserve point-to-point nets and one link per shared net before fanout."""
+    limit = 96
+    pairs, shared, fanout = [], [], []
+    total = 0
+    for label, peers in owners.values():
+        check()
+        if len(peers) < 2:
+            continue
+        total += len(peers) - 1
+        # No direction data here. Use the first distinct block as the hub.
+        endpoints = iter(peers.values())
+        hub = next(endpoints)
+        bucket = pairs if len(peers) == 2 else shared
+        for other in endpoints:
+            if len(bucket) == limit:
+                break
+            bucket.append({"from": hub["id"], "to": other["id"],
+                           "label": label, "kind": hub["group"]})
+            bucket = fanout
+    if total > limit:
+        issue(f"模块连线共 {total} 条，已截断至 {limit} 条，请核对原网表中的完整连接。")
+    return (pairs + shared + fanout)[:limit]
+
+
+def _hierarchy_signals(top, parents, rows, blocks, expanded, issue, check):
     """Join nets by electrical scope, before limiting each display to 8 signals."""
-    owners, flows = {}, []
+    owners = {}
 
     def signal(master, scope, net, lang, draw):
         if _RAIL.fullmatch(net):
             return
-        if draw and master in blocks and len(flows) < 96:
+        if draw and master in blocks:
             key = (scope, name_key(net, lang))
             label, peers = owners.setdefault(key, (net, {}))
-            block = blocks[master]
-            if master not in peers:
-                # Order is deterministic, not a claim about pin directions.
-                for other in peers.values():
-                    flows.append({"from": other["id"], "to": block["id"],
-                                  "label": label, "kind": other["group"]})
-                    if len(flows) == 96:
-                        break
-                peers[master] = block
+            peers[master] = blocks[master]
             net = label
         signals = rows[master]["signals"]
         if len(signals) < 8 and net not in signals:
@@ -1187,14 +1204,14 @@ def _hierarchy_signals(top, parents, rows, blocks, expanded, check):
                 actuals = bindings[name].get(name_key(net, parent.dialect))
                 if actuals is not None:
                     for actual, lang in actuals:
-                        if len(rows[call.master]["signals"]) == 8 and (name not in expanded or len(flows) == 96):
+                        if len(rows[call.master]["signals"]) == 8 and name not in expanded:
                             break
                         check()
                         signal(call.master, None, actual, lang, name in expanded)
                 else:
                     scope = None if net.endswith("!") else name
                     signal(call.master, scope, net, call.dialect, name in expanded)
-    return flows
+    return _hierarchy_flows(owners, issue, check)
 
 
 def _hierarchy_projection(top, cells, max_blocks, issue, check):
@@ -1238,7 +1255,7 @@ def _hierarchy_projection(top, cells, max_blocks, issue, check):
         row = rows[name]
         blocks[name] = dict(id=f"m{i}", name=name, group=_block_group(name), signals=row["signals"],
                             summary=f"第 {row['depth']} 层，合计 {row['instanceCount']} 个实例。")
-    flows = _hierarchy_signals(top, parents, rows, blocks, expanded, check)
+    flows = _hierarchy_signals(top, parents, rows, blocks, expanded, issue, check)
     return list(rows.values()), list(blocks.values()), flows
 
 
