@@ -172,7 +172,7 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <div class="hero">
   <div><span class="tag">AW PMIC辅助工作台 V1.0 正式版</span>
   <h1>工程师使用指南</h1>
-  <p>本指南适用于 v1.0.5。从一份 Buck 规格开始，记录依据、导入图纸与波形，再回到原始工程复核。示例只演示操作，实际判据以本项目获核实的规格为准。</p></div>
+  <p>本指南适用于 v1.0.6。从一份 Buck 规格开始，记录依据、导入图纸与波形，再回到原始工程复核。示例只演示操作，实际判据以本项目获核实的规格为准。</p></div>
   <svg viewBox="0 0 260 158" role="img" aria-label="合成示例，VOUT 启动、跌落和恢复示意">
     <g stroke="#315267" fill="none"><path d="M10 34H250M10 58H250M10 82H250M10 106H250M10 130H250M10 34V130M50 34V130M90 34V130M130 34V130M170 34V130M210 34V130M250 34V130"/></g>
     <path d="M10 130L42 103L76 57L94 52L110 54L146 54L148 64L155 57L180 54L215 54L217 47L224 52L250 54" fill="none" stroke="#72efd1" stroke-width="3" stroke-linejoin="round"/>
@@ -323,9 +323,9 @@ footer{display:flex;justify-content:space-between;gap:10px}
 <h3>项目架构的四阶段闭环</h3>
 <ol>
 <li><strong>🧭 多架构路线比选</strong>　在主控台或「项目架构」发起比选。用相同的输入、输出和负载阶跃条件，对比瞬态与带宽优先、低静态功耗优先、外围精简与鲁棒性优先三条路线。在「L1 架构路线比选裁决」中核对量化矩阵及淘汰依据，选定主路线，点「🏛 按选定路线展开全芯片架构拆分」。已有架构时可点「🧭 架构路线重评」。</li>
-<li><strong>🏛 L1 系统拆解（Top-Down）</strong>　主路线已定时，也可直接点「发起全芯片系统架构规划」。由 <code>architect</code> 确定闭环和工作模态，<code>rd_budget</code> 分解四本全局总账（静态电流 Iq、精度、带宽与延迟、功率损耗），<code>rd_interface</code> 划分模块和端口。核对可在 Spectre 运行的 <code>Verilog-A</code> 行为模型及每个片内模块的《个体模块设计任务书》。L1 不计算小信号管 <code>W/L</code>。</li>
-<li><strong>🧩 L2/L3 个体模块按序攻关</strong>　按 <code>phase</code> 从 P1 基准、偏置与功率级，推进到 P2 控制与调制环路，再到 P3 保护、监测与时序逻辑。点框图模块，核对定量配额 <code>targets</code> 和上下游电平、阻抗及扇出边界 <code>interface</code>，带入 L2 子支路设计。参照目标 PDK 的 DC/AC 特征，用 <code>gm/Id</code> 或适用的 <code>μCox</code> 平方律推导工作点和尺寸，再用 L3 比选局部优化方案。</li>
-<li><strong>🔄 已完成模块反哺校准顶层架构（Bottom-Up）</strong>　至少有一个已完成模块可用于校准时，在主控台点「🔄 模块实算反哺架构」，或在架构页点「🔄 汇总已完成模块反哺校准」。核对原架构 V 版、作业、经验卡及图纸或沙盒的证据，再派工。若同一模块已有批准图纸和作业摘要，请对照 <code>图纸 D-… · r… · 作业 R-…</code> 下的原配额与实算摘要。逐项对比原配额和同工况实算值，重调平四本总账，更新模型参数与接口，交付新版架构。未完成模块保留原假设并列为待核。</li>
+<li><strong>🏛 L1 系统拆解（Top-Down）</strong>　主路线已定时，点「发起全芯片系统架构规划」。<code>system_4mod</code> 将四大物理域分成两梯队，同梯队并行。第一梯队由 <code>architect</code> 确定功率与驱动级的传递函数 <code>Gvd(s)</code>、驱动延迟和安全工作区（SOA），<code>rd_budget</code> 确定基准偏置与片内供电能力，分配四本全局总账（静态电流 Iq、精度、带宽与延迟、功率损耗）。第二梯队按这些参数分工，<code>architect</code> 设计控制级与环路调制，交付 Spectre <code>Verilog-A</code> 闭环模型，<code>rd_interface</code> 设计保护监测与时序状态机，汇总《个体模块设计任务书》。当前任务含「多轨」「电源树」「PMBus」等关键词时，第二梯队自动增派第 5 路，负责多轨序列仲裁与数字接口。总架构师 <code>tech_challenge</code> 核对跨域调配后的净总账并签核。若前沿消隐与关断总延迟达到或超过同工况 SOA 极限脉宽，需反向级联重算。先核对上游驱动延迟，打回修订后再复算下游时序。L1 不计算小信号管 <code>W/L</code>。</li>
+<li><strong>🧩 L2/L3 个体模块按序攻关</strong>　按 <code>phase</code> 从 P1 基准、偏置与功率级，推进到 P2 控制与调制环路，再到 P3 保护、监测与时序逻辑。点框图模块，核对定量配额 <code>targets</code> 和上下游电平、阻抗及扇出边界 <code>interface</code>。L2 第一梯队先算两条基础支路，第二梯队用上游参数设计耦合支路，并由专员并行核查。参照目标 PDK 的 DC/AC 特征，用 <code>gm/Id</code> 或适用的 <code>μCox</code> 平方律推导工作点和尺寸。遇到瓶颈，在已交付的支路点「🏆 下钻 L3 多方案竞标」，或在裁决台关联的卡点旁点「🏆 下钻 L3 竞标破局」。核对预填的节点契约、支路结论和三条路线，再派工。</li>
+<li><strong>🔄 已完成模块反哺校准顶层架构（Bottom-Up）</strong>　至少有一个已完成模块可用于校准时，在主控台点「🔄 模块实算反哺架构」，或在架构页点「🔄 汇总已完成模块反哺校准」。核对原架构 V 版、作业、经验卡及图纸或沙盒的证据，再派工。若同一模块已有批准图纸和作业摘要，请对照 <code>图纸 D-… · r… · 作业 R-…</code> 下的原配额与实算摘要。第一梯队由 <code>architect</code> 回代行为模型，<code>rd_budget</code> 按同工况实算值与原配额的差额重调平四本总账。第二梯队由 <code>rd_interface</code> 更新受影响模块的配额与接口，交付新版架构。未完成模块保留原假设并列为待核。</li>
 </ol>
 <p><strong>对账示例（假设值）</strong>　若基准模块的静态电流配额为 3.5 μA，同工况实算为 4.1 μA，则超出 0.6 μA。先核对整芯片剩余裕量，再决定调整该支路或重分配配额。请分别标明手算推导、电路仿真与流片实测的数据来源与对应工况。</p>
 <h3>核对架构图和版本</h3>
@@ -456,14 +456,15 @@ python3 &quot;$TOOLS/virtuoso_to_aw.py&quot; --in-json raw.json --out review.jso
 <p><strong>比较器示例（假设值）</strong>　若下游保护逻辑接入 2～4 个输入，每个输入为 5.0 fF，连线寄生为 10 fF，M1 估算负载为 20～30 fF。若输出须在 2.0 ns 内变化 1.0 V，最大负载下所需的平均充放电电流至少为 <code>30 fF × 1.0 V ÷ 2.0 ns = 15 μA</code>。结合上游驱动摆幅和 PDK 数据分别核算上拉、下拉管的工作区与尺寸，挂账记录负载假设。M3 按实际扇出复核翻转延迟，M4 用 PEX 寄生复验。若输出极性与保护逻辑相反，应打回对应步骤，要求更正极性并重核保护时序。</p>
 <p><strong>回查证据</strong>　展开原始派工计划可查验收条件与协作流程。步骤默认收起，仅提问中或失败的步骤默认展开。先看步骤摘要和算式徽章，展开后读交付正文，再按需查看原始指令、检索轨迹和冻结知识包。<code>aw-cards</code> 以候选卡预览展示，点「查看原文」可核对完整内容。</p>
 <h3>三层任务拆解与多方案比选</h3>
-<p>总控按子任务分工。架构选型时，三位架构师分别评估候选路线。系统拆解时，架构、预算与接口三岗协作。进入模块后，电路（<code>design</code>）或版图（<code>layout</code>）岗位可并行承担多个子任务。</p>
+<p>在 L1 系统拆解或 L2 模块设计中，逐行选择「执行梯队」。流水线按「第一梯队 · 底座先行」→「第二梯队 · 耦合精算」→「独立复核」显示。第二梯队等待第一梯队全部交付。所有行都选第 2 梯队时，整组按单梯队执行。L1 架构选型和 L3 竞标始终单梯队并行。</p>
 <h4>三层正向拆解与竞标机制</h4>
 <div class="gridwrap"><table><thead><tr><th scope="col">任务层级</th><th scope="col">第 1 步先锁定什么</th><th scope="col">如何并行与复核</th></tr></thead><tbody>
 <tr><td><strong>L1 架构选型</strong>（<code>subblock_opt</code>）</td><td>统一规格、目标 PDK 和测试条件，产出归宿为专项分析（<code>analysis</code>）。</td><td>3 个 <code>architect</code> 子任务并行比选，工程师选定主路线后转入系统拆解。</td></tr>
-<tr><td><strong>L1 系统级任务</strong>（<code>system</code>）</td><td>以定量行为级边界契约表和 <code>Verilog-A</code> 模型锁定各模块的端口电平、增益与带宽、延迟、静态电流和翻转阈值。</td><td>3 个子任务分别负责架构、预算和接口。独立审查岗对照四本总账复核各模块的配额与接口，产出归宿为项目架构（<code>architecture</code>）。</td></tr>
-<tr><td><strong>L2 模块级任务</strong>（<code>module</code>）</td><td>先锁定内部节点，明确模块内部信号流、直流工作点与阻抗分配契约。</td><td>拆成 2～6 个内部小模块或子支路并行设计。独立审查岗复算 <code>aw-calc</code>，核对各支路接回后能否满足节点契约。</td></tr>
-<tr><td><strong>L3 小模块优化</strong>（<code>subblock_opt</code>）</td><td>先记录现有方案的性能基线和瓶颈，统一硬边界、测试工况与评价指标。</td><td>3～6 个通用电路或版图 Agent 并行竞标，分别评估方案A、方案B、方案C 等不同优化路线。独立审查岗定量比选，交由工程师拍板。</td></tr>
+<tr><td><strong>L1 系统级任务</strong>（<code>system</code>）</td><td>先确定功率级与供电边界，再用 <code>Verilog-A</code> 模型核对环路及保护时序。</td><td>4 个物理域分两梯队执行，多轨任务增加数字序列域。复核时核算跨域调整前后的总量和剩余裕量，交付项目架构（<code>architecture</code>）。</td></tr>
+<tr><td><strong>L2 模块级任务</strong>（<code>module</code>）</td><td>先锁定内部节点，明确模块内部信号流、直流工作点与阻抗分配契约。</td><td><code>module_3sub</code> 预设 4 项。电路由 3 个 <code>design</code> 支路与 1 个专员协作。版图先由 2 个 <code>layout</code> 支路规划匹配和屏蔽，再由 <code>rd_floorplan</code> 查热源与隔离、<code>rd_interconnect</code> 查过孔与压降。</td></tr>
+<tr><td><strong>L3 小模块优化</strong>（<code>subblock_opt</code>）</td><td>先记录现有方案的性能基线和瓶颈，统一硬边界、测试工况与评价指标。</td><td>可并行比选 3～6 个方案。下钻预填 3 个方案，版图类支路用 <code>layout</code>，其余用 <code>design</code>。核对源架构版次和模块标识，再按专项分析（<code>analysis</code>）派工。</td></tr>
 </tbody></table></div>
+<p><strong>L2 电路专员分工</strong>　基准偏置与通用模拟（含 LDO、误差放大器）由 <code>rd_floorplan</code> 核查匹配与热梯度。功率驱动由 <code>rd_interconnect</code> 核查寄生与压降。调制采样由 <code>rd_budget</code> 核查延迟与抖动。保护时序与数字接口由 <code>rd_interface</code> 核查跨域握手和复位边界。独立复核时复算 <code>aw-calc</code>，检查各支路接回后能否满足节点契约。</p>
 <p><strong>L3 多方案裁决</strong>　独立审查岗（砚衡 <code>tech_challenge</code>）复算各方案的 <code>aw-calc</code> 算式，淘汰违反硬边界的方案，输出《多方案定量横向比选与优中选优报告》及结构化 <code>aw-verdict</code> 裁决卡。在作业详情的「L3 多方案裁决」中，核对指标与适用工况，必要时手动改选方案，再点「✅ 采纳此方案 → 落验证沙盒」或「🚀 仅带胜出方案深化下一轮」。</p>
 <p><strong>改选候选方案</strong>　采纳胜出方案时，沙盒自动填入其裁决参数。改选其他方案时，参数变更表初始为空。需要对照时，点「带入胜出方案裁决参数作对照基线」，按所选方案修改数值、单位和理由，再保存沙盒。</p>
 <p>有淘汰方案时，点「🛡 沉淀淘汰方案为反例卡」，先将反例存为本项目的待核草稿（<code>draft</code>）。请到「知识库 → 本项目模块经验」核对淘汰原因、适用范围和引用版次。经工程师核实启用后，反例卡才参与后续同模块任务的自动召回。</p>

@@ -105,9 +105,50 @@
     return Object.hasOwn(maturityStages, stage) ? stage : 'm1';
   }
   const roleIds = ['architect', 'design', 'layout', 'rd_budget', 'rd_interface', 'rd_floorplan', 'rd_interconnect'];
+  const PMIC_MULTI_RAIL_RE = /多轨|多通道|多路(?:输出|电源|Buck|LDO|DC-DC)|电源树|上下电序列|时序仲裁|(?<![A-Za-z0-9_])(?:PMBus|I2C|SPI|DVS|AVS|VID)(?![A-Za-z0-9_])|(?:[2-9]|\d{2,})\s*路\s*(?:Buck|LDO|Boost|DC-DC|电源|输出|通道)/i;
+  // Consume a negated phrase in full so its inner 反哺校准 cannot trigger a second match.
+  const PMIC_NEGATION = /(?:不|没|未|勿|免|非|无需|毋须|切勿|不得)(?:需要|要|用|必|再|做|搞|进行|开展|执行|包含|含|涉及|考虑|看|查){0,2}\s*/.source;
+  const PMIC_RECONCILIATION_RE = new RegExp(`(${PMIC_NEGATION})?(?:模块实算反哺(?:校准)?|反哺校准|回填调平|原配额.*?实算|实算.*?原配额)`, 'g');
+  const PMIC_LAYOUT_RE = new RegExp(`(${PMIC_NEGATION})?(?:版图|布线|布局|走线|护环|过孔|(?<![A-Za-z0-9_])(?:layout|DRC|LVS|PEX)(?![A-Za-z0-9_]))`, 'gi');
+  const hasLayoutIntent = (s) => [...String(s || '').matchAll(PMIC_LAYOUT_RE)].some((m) => !m[1]);
+  // Earlier queues also mark the feasibility/research lead as "work". It precedes both waves.
+  const isRdWork = (s) => s?.phase === 'work' && !['research', 'feasibility'].includes(s.worker);
+  const secondWave = (s) => Number(s.wave || s.coreWave || 1) === 2;
+  function workWaves(steps) {
+    const first = [], second = [];
+    for (const s of steps) {
+      if (isRdWork(s)) (secondWave(s) ? second : first).push(s);
+    }
+    return first.length && second.length ? [first, second] : null;
+  }
+  function waveBadge(s, waves) {
+    if (!waves || !isRdWork(s)) return '';
+    const wave = secondWave(s) ? 2 : 1;
+    return `<span class="pmic-wave-badge" data-wave="${wave}">第${wave}梯队</span>`;
+  }
+  const latestResult = (step) => step?.history?.findLast((x) => x.kind === 'result');
+  const resultVersion = (step) => latestResult(step)?.version || 0;
+  function isDrillableBranch(r, s) {
+    if (!pmic || r?.flow !== 'design' || r.taskTier !== 'module' || !isRdWork(s) ||
+        !['done', 'review'].includes(s.state)) return false;
+    if (!latestResult(s)?.text?.trim()) return false;
+    const steps = r.steps || [];
+    const upstream = Array.isArray(s.deps) && s.deps.length
+      ? s.deps.map((id) => steps.find((step) => step.id === id))
+      : [steps[0], ...(secondWave(s) ? steps.filter((step) => isRdWork(step) && !secondWave(step)) : [])];
+    return upstream.every((step) => ['done', 'review', 'approved'].includes(step?.state) &&
+      (!s.coreInputs || resultVersion(step) === s.coreInputs[step.id]));
+  }
+  const reconciliationRows = [
+    ['architect', '顶层闭环与 Verilog-A 行为参数回代校准', '按已完成模块实算指标回代校准顶层闭环极零点、传播延迟与 Verilog-A 行为级模型参数，保留未变动模块架构。'],
+    ['rd_budget', '四本系统总账实算差值对账与重调平', '逐项对比原架构配额与已完成模块实算 Iq、失调误差、带宽延迟及损耗差值，重调平全芯片四本总账。'],
+    ['rd_interface', '跨模块真实阻抗、扇出电容与时序握手核销', '依据第一梯队校准的行为模型和重调平的四本总账，按实算阻抗、扇出电容与阈值迟滞刷新关联模块的 aw-topology targets/interface 与挂账清单。', 2],
+  ];
+  const multiRailRow = ['rd_interface', '多轨序列仲裁与数字接口架构', '依据第一梯队各轨电源裕量、启动电流和 SOA，设计上下电依赖、故障仲裁与数字接口。量化时序容差、并发浪涌和异常默认值，给出【跨域参数/配额调优建议】。', 2];
+  const analogLayoutCheck = ['rd_floorplan', '功率调整与敏感差分对布局对称及寄生耦合核查', '依据首轮支路摆幅、功耗和高阻节点，核对热梯度、差分对称与寄生耦合，量化精度和相位裕度代价。', 2];
   const tierLabels = {
-    system: 'L1 系统拆解 · 行为级模型锁框 → 四本总账与模块任务书',
-    module: 'L2 模块级 · 内部信号锁框 → 子支路并行',
+    system: 'L1 系统拆解 · 物理域协同 → 四本总账与模块任务书',
+    module: 'L2 模块级 · 支路设计与专员核查',
     subblock_opt: 'L3 小模块优化 · 多方案并行竞标 → 优中选优',
   };
   const tierPresets = [
@@ -116,15 +157,17 @@
       ['architect', '路线B：超低静态功耗与轻载效率优先架构', '评估低功耗睡眠/自适应调制路线，量化静态电流 Iq 总账、轻载效率收益与模式切换纹波风险。'],
       ['architect', '路线C：高鲁棒精简外围与面积折中架构', '评估外围 BOM 最简、补偿与保护最稳健的折中架构，量化芯片面积、损耗大账与量产容差裕量。'],
     ]],
-    ['system_4mod', '🏛 L1 系统拆解：行为级锁框 + 四本总账拆模块', 'system', 'feasibility', [
-      ['architect', '顶层拓扑、闭环传递与工作模态架构', '选定主拓扑与控制调制机理，锁定闭环极零点分布、模式切换逻辑与顶层状态机，不越级算小信号管 W/L。'],
-      ['rd_budget', '全局四本总账分解（Iq / 精度 / 带宽延迟 / 损耗）', '按工况与 PDK 耐压/功率器件能力定量分解静态电流、基准失调 RSS、环路带宽延迟与功率损耗四本总账。'],
-      ['rd_interface', '片内模块切分、端口契约与研发批次（P1~P3）', '切分片内模块并给出每模块定量配额 targets、上下游电平阻抗与扇出边界 interface、保护握手时序及 P1～P3 研发批次。'],
+    ['system_4mod', '🏛 L1 系统拆解 · 两梯队四大物理域 + 总工签核', 'system', 'feasibility', [
+      ['architect', '功率与驱动级架构', '对比功率拓扑，按工况与 PDK 核定功率管 Ron·A / Qg / Cgg 选型包络、电流采样增益 Ri、栅极驱动与死区传播延迟 tdrv、开关损耗与热电 SOA。给出各工作点被控功率级 Gvd(s)、开关节点约束与参数来源，附 aw-calc。'],
+      ['rd_budget', '基准偏置与片内供电架构', '核定 BGR 基准 VREF 容差与温漂、VDD_INT 带载上限与瞬态裕量、偏置树。为四本全局总账建立弹性配额池，列明 Iq、3σ 精度 RSS 的相关性假设、带宽与延迟、功率损耗与热阻的工况和余量，附 aw-calc。'],
+      ['architect', '控制级与环路调制架构', '用第一梯队交付的 Gvd(s)/Cgg/Ri/tdrv/VDD_INT/VREF 设计调制与补偿环路、轻重载切换，核算全工况相位裕度与瞬态恢复。交付 Spectre Verilog-A 闭环行为模型，按需提出【跨域参数/配额调优建议】。', 2],
+      ['rd_interface', '保护监测与时序状态机架构', '按第一梯队 SOA 窗口、tdrv 与 VREF 容差设计 UVLO/OVP/OCP/OTP 迟滞及软启动状态机，核对前沿消隐（LEB）+ 关断总延迟 < SOA 极限脉宽。汇总 P1～P3《个体模块设计任务书》（phase/targets/interface），按需提出【跨域参数/配额调优建议】。', 2],
     ]],
-    ['module_3sub', '🧩 L2 模块级：拆 3 个子支路并行', 'module', 'feasibility', [
-      ['design', '子支路1：输入采样与核心放大/比较通路', '按输入共模和源阻抗设计采样与放大或比较级，核算增益、失调、噪声与传输延迟。'],
-      ['design', '子支路2：输出驱动缓冲与摆幅钳位级', '按扇出与负载边界设计缓冲和钳位级，核算输出摆幅、带载摆率与过载恢复。'],
-      ['design', '子支路3：偏置电流镜与零极点补偿支路', '按静态电流配额设计偏置镜与补偿网络，核算极零点、带宽及最坏相位裕度。'],
+    ['module_3sub', '🧩 L2 模块级 · 两梯队支路设计 + 专员核查', 'module', 'feasibility', [
+      ['design', '输入采样与核心放大/比较通路', '按输入共模和源阻抗设计采样与放大或比较级，核算增益、失调、噪声与传输延迟。'],
+      ['design', '输出驱动缓冲与摆幅钳位级', '按扇出与负载边界设计缓冲和钳位级，核算输出摆幅、带载摆率与过载恢复。'],
+      ['design', '偏置电流镜与零极点补偿支路', '按前级增益和输出负载统筹偏置与补偿，核算极零点、带宽和最坏相位裕度，比较改动结构与重分配电流的收益。', 2],
+      analogLayoutCheck,
     ]],
     ['opt_3circuit', '🏆 L3 小模块电路：3 方案竞标 → 优中选优', 'subblock_opt', 'feasibility', [
       ['design', '方案A：拓扑支路微调与动态增强', '评估增加辅助动态加速/校零支路方案，量化性能提升幅度与额外功耗/稳定性代价。'],
@@ -140,7 +183,7 @@
   const tierPresetAcceptance = {
     arch_route_eval: '在同一输入输出与负载瞬态工况下输出候选架构定量对比矩阵、四本系统大账初算、首选与备选路线及淘汰依据。',
     system_4mod: '交付六章系统架构、四本全局总账配额表、可运行 Spectre Verilog-A 行为级闭环模型及带 phase/targets/interface 的片内模块任务书拓扑。',
-    module_3sub: '对照任务书和 PDK DC/AC 特征，用 gm/Id 或 μCox 推导器件参数，核对配额与上下游接口。注明工况、依据和待验证项，提炼模块设计经验。',
+    module_3sub: '对照任务书和 PDK DC/AC 特征，模拟/功率支路按 gm/Id 或 μCox 推导工作点与初值，数字逻辑支路核对状态转移与同步复位时序，版图支路核对匹配与回路寄生压降。核对配额与上下游接口，注明工况、依据和待验证项，提炼模块设计经验。',
   };
   const names = pmic
     ? { home: '主控台', specs: '目标与规格', arch: '项目架构', review: '图纸与验证', flow: 'AI 作业', memory: '知识库', team: '团队协同' }
@@ -168,7 +211,7 @@
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamRetarget', 'teamTakeoverReq', 'teamTakeoverDecide',
     ...(pmic ? ['directDispatch', 'relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
       'dismissRun', 'refreshRetryStep', 'openCompactChecklists', 'advanceMaturityRun', 'releaseRunDecision', 'returnRunFixes',
-      'newArchEvalFlow', 'adoptWinnerToSystemArch', 'reconcileArchFromModules',
+      'newArchEvalFlow', 'adoptWinnerToSystemArch', 'reconcileArchFromModules', 'drillSubblockOpt',
       'adoptVerdictSandbox', 'continueWinnerRun', 'captureVerdictCounterexamples', 'promoteSandboxBaseline', 'switchSandboxToProposal',
       'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
   ]);
@@ -863,7 +906,7 @@
         form.querySelectorAll('.dock-pill').forEach((pill) => pill.addEventListener('mousedown', (e) => {
           if (readerRange($('flowReader'))) e.preventDefault();
         }));
-        $('flowReader').querySelector('[data-step="' + CSS.escape(runStep) + '"]')?.classList.add('is-acting');
+        $('flowReader').querySelector('.task-block[data-step="' + CSS.escape(runStep) + '"]')?.classList.add('is-acting');
       }
       feedbackTools(form, opts.quoteTarget);
       sheetSource = document.activeElement?.closest('[data-card], [data-demand], [data-proposal]');
@@ -904,7 +947,7 @@
     dialog.scrollTop = 0;
     main.scrollTop = companion.scroll;
     main.querySelector('.is-acting')?.classList.remove('is-acting');
-    const step = stepId && main.querySelector('[data-step="' + CSS.escape(stepId) + '"]');
+    const step = stepId && main.querySelector((pmic ? '.task-block' : '') + '[data-step="' + CSS.escape(stepId) + '"]');
     if (step) {
       step.open = true;
       step.classList.add('is-acting');
@@ -2408,7 +2451,7 @@
     const form = pmic && $('flowReader')?.dataset.runid === r.id ? $('flowReader') :
       $('panel').open && $('panelForm')?.dataset.runid === r.id ? $('panelForm') : await openRun(r.id);
     if (!form) return;
-    for (const row of form.querySelectorAll('[data-step]')) {
+    for (const row of form.querySelectorAll(pmic ? '.task-block[data-step]' : '[data-step]')) {
       row.open = row.dataset.step === key;
       if (row.open) {
         row.querySelector('summary').focus({ preventScroll: true });
@@ -2465,7 +2508,13 @@
   }
   function graph(steps, standby = false, options = {}) {
     const groups = [];
+    const waves = pmic && workWaves(steps);
     for (const t of steps) {
+      if (waves && isRdWork(t)) {
+        if (t === waves[0][0]) groups.push({ stage: '第一梯队 · 底座先行', rows: waves[0] },
+          { stage: '第二梯队 · 耦合精算', rows: waves[1] });
+        continue;
+      }
       const c = role(t.worker).center;
       const stage =
         t.worker === 'tech_challenge'
@@ -5384,6 +5433,8 @@
         basis.sourceArchRev = r.coreArchRev;
         if (r.coreBlockId) basis.sourceBlockId = r.coreBlockId;
       }
+      const drill = r.sourceDrill || r.coreSourceDrill;
+      if (drill) basis.sourceDrill = { ...drill };
       for (const id of personalIncludeRevs.keys()) if (!include.includes(id)) personalIncludeRevs.delete(id);
       basis.personalIncludeRevs = personalIncludeRevs;
     }
@@ -5434,10 +5485,11 @@
       /架构|系统级|系统规划|顶层|框图|模块划分|system/i.test(r.nextStep) ? 'system' : 'module';
     const basis = reusableRunBasis(r);
     delete basis.sourceBlockId;
+    const nextSources = relaySources(r, tier);
     return startFlow({ ...defaultTask('design'), ...pmicContextualSubtasks(tier, r.nextStep),
       maturityStage: r.decisionDesk?.recommendedNextStage || maturityOf(r) || 'm1',
       deliveryTarget: inferDeliveryTarget({ flow: 'design', taskTier: tier }),
-      basis: r.steps[0]?.coreBasis || '', ...basis, ...relaySources(r, tier),
+      basis: r.steps[0]?.coreBasis || '', ...basis, ...nextSources,
       task: `接续上一轮「${milestoneTitle(r)}」的下一步建议：\n${r.nextStep}` });
   }
   function renderWork(previousDiagram) {
@@ -6088,13 +6140,8 @@
       ({ rows: evidence, omittedTotal } = buildEvidence(reservedIntro.length));
       intro = makeIntro(`（省略定量读数 ${Math.min(9999, omittedTotal)} 项）`);
     }
-    const subtasks = [
-      ['architect', '顶层闭环与 Verilog-A 行为参数回代校准', '按已完成模块实算指标回代校准顶层闭环极零点、传播延迟与 Verilog-A 行为级模型参数，保留未变动模块架构。'],
-      ['rd_budget', '四本系统总账实算差值对账与重调平', '逐项对比原架构配额与已完成模块实算 Iq、失调误差、带宽延迟及损耗差值，重调平全芯片四本总账。'],
-      ['rd_interface', '跨模块真实阻抗、扇出电容与时序握手核销', '按模块实算输入输出阻抗、扇出电容与阈值迟滞更新 aw-topology 各模块 targets/interface 契约与挂账清单。'],
-    ].map(([worker, title, goal]) => ({ worker, title, goal }));
-    return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', taskTier: 'system', sourceArchRev: Number(a.rev),
-      researcher: 'feasibility', subtasks, include, task: [intro, ...evidence].join('\n'),
+    return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', sourceArchRev: Number(a.rev),
+      ...pmicContextualSubtasks('system', intro), include, task: [intro, ...evidence].join('\n'),
       accept: `以${source}为基线交付新版架构，逐项列出原配额、实算值、证据来源、差值和裕量。重调平四本系统总账，更新 Verilog-A 模型与 aw-topology 模块任务书，列明剩余挂账和复验条件。` });
   }
   async function startArchTask(action, a, block, section) {
@@ -6133,46 +6180,79 @@
   function pmicModuleName(contextText) {
     if (contextText?.moduleName) return contextText.moduleName.trim();
     const text = String(contextText || '').replace(/^接续上一轮「.*」的下一步建议：\n/, '');
-    return (text.match(/开展「([^」]+)」/) || text.match(/「([^」]+)」/) ||
+    const name = (text.match(/开展\s*「([^」\n]+)」\s*(?:子模块设计|M[1-4]\b[^，。\n]*深化迭代)/) || text.match(/「([^」\n]+)」/) ||
       text.match(/(?:模块名称|模块名|模块|moduleName)\s*[:：=]\s*([^\n，。；,;]+)/i) ||
       text.match(/根据材料 (.+?) V\d+ · r\d+/))?.[1].trim() || '';
+    return name.replace(/\s*[·\-—]\s*子模块设计$/, '');
   }
   function pmicContextualSubtasks(tier, contextText = '', domain = 'circuit') {
     const preset = (key) => tierPresets.find(([id]) => id === key)[4];
     const archEval = domain === 'arch_eval';
     if (archEval) tier = 'subblock_opt';
-    const modName = pmicModuleName(contextText);
+    const context = typeof contextText === 'string' ? contextText : contextText?.moduleName || '';
+    const primaryText = tier === 'module' ? context.split(/\n\s*(?:职责与信号边界\s*[:：]|【关联项目目标)/, 1)[0] : context;
+    const modName = pmicModuleName(typeof contextText === 'string' ? primaryText : contextText);
     const label = modName && !archEval && tier !== 'system' ? `「${short(modName, 42, 42)}」` : '';
-    const context = modName + ' ' + (typeof contextText === 'string' ? contextText : '');
-    const layout = domain === 'layout' || /版图|布线|布局|走线|护环|过孔|layout|\b(?:DRC|LVS|PEX)\b/i.test(context);
+    const layout = domain === 'layout' || hasLayoutIntent(primaryText);
     let rows;
     if (archEval) rows = preset('arch_route_eval');
-    else if (tier === 'system') rows = preset('system_4mod');
-    else if (tier !== 'module') rows = preset(layout ? 'opt_3layout' : 'opt_3circuit');
+    else if (tier === 'system') {
+      rows = preset('system_4mod');
+      if ([...context.matchAll(PMIC_RECONCILIATION_RE)].some((match) => !match[1])) rows = reconciliationRows;
+      else if (PMIC_MULTI_RAIL_RE.test(context)) rows = [...rows, multiRailRow];
+    } else if (tier !== 'module') rows = preset(layout ? 'opt_3layout' : 'opt_3circuit');
     else if (layout) rows = [
-      ['layout', '子支路1：器件布局与匹配', '按器件分组核对对称、匹配、朝向和占用面积。'],
-      ['layout', '子支路2：关键网络与供电布线', '按信号边界核算走线寄生、压降、电流密度与过孔裕量。'],
-      ['layout', '子支路3：隔离与物理验证', '检查护环和敏感节点耦合，列出 DRC、LVS 和寄生回验条件。'],
+      ['layout', '匹配共质心与 Dummy 保护环规划', '核对匹配单元的共质心、朝向、Dummy 与保护环边界，量化梯度误差及面积代价。'],
+      ['layout', '敏感网络屏蔽与单点地布线', '对照节点阻抗和回流路径，评估屏蔽、单点地与走线对称的寄生及噪声代价。'],
+      ['rd_floorplan', '功率热源等温线与衬底隔离核查', '对照器件分组与回流规划，核查功率热源等温线、衬底耦合及保护环连续性，给出隔离间距依据。', 2],
+      ['rd_interconnect', '大电流金属堆叠过孔阵列与 IR-Drop 寄生核查', '按布局和回流路径核算金属堆叠、过孔阵列的电迁移裕量、压降及寄生，列出 DRC、LVS 与 PEX 回验点。', 2],
     ];
-    else if (/带隙|基准|偏置|bandgap|bgr|vref|bias|ibias/i.test(context)) rows = [
-      ['design', '子支路1：核心基准核与温漂曲率支路', '推导基准电压与温度系数的抵消条件，量化曲率、失配和修调后的精度裕量。'],
-      ['design', '子支路2：启动与电源抑制隔离支路', '校核慢上电和低温启动，量化启动时间、退出漏电与各频段 PSRR。'],
-      ['design', '子支路3：多路偏置电流镜像分配支路', '分配各路偏置电流，核算镜像比、输出顺从范围、失配及 Iq 合计。'],
-    ];
-    else if (/功率|开关管|栅极驱动|驱动级|死区|自举|电荷泵|power|driver|fet|ldmos|charge\s*pump/i.test(context)) rows = [
-      ['design', '子支路1：主功率管导通与开关损耗支路', '依据耐压与导通电阻、栅电荷曲线核算器件尺寸、导通与开关损耗及热裕量。'],
-      ['design', '子支路2：高低侧电平移位与防直通死区支路', '核算跨电源域电平、传播偏差和死区上下限，检查直通及体二极管续流损耗。'],
-      ['design', '子支路3：栅极峰值拉灌驱动与寄生振铃抑制支路', '按栅电荷与寄生回路推导峰值拉灌电流和边沿时间，核对过冲与振铃裕量。'],
-    ];
-    else if (/保护|时序|软启动|状态机|uvlo|ocp|ovp|otp|por|pg\b|sequencing|hiccup/i.test(context)) rows = [
-      ['design', '子支路1：采样检测前端与迟滞比较支路', '核算采样比、失调和迟滞窗口，给出最坏触发与释放点。'],
-      ['design', '子支路2：抗毛刺消隐滤波与参考阈值支路', '按噪声与瞬态边界分配阈值误差，核算消隐时间、滤波延迟和漏检风险。'],
-      ['design', '子支路3：故障仲裁锁存/打嗝与上下电握手支路', '明确故障优先级、锁存释放和打嗝重试条件，核算上下电握手及恢复时序。'],
-    ];
-    else rows = preset('module_3sub');
-    const subtasks = rows.map(([worker, title, goal]) => !label ? { worker, title, goal } :
-      { worker, title: title.replace('：', '：' + label), goal: label + goal });
+    // Prefer a named module over incidental signal names in its imported interface.
+    else rows = pmicCircuitRows(modName) || pmicCircuitRows(primaryText) || preset('module_3sub');
+    const subtasks = rows.map(([worker, title, goal, wave]) => ({
+      worker, title: tier === 'module' ? label + title : title.replace('：', '：' + label),
+      goal: label + goal, ...(wave === 2 ? { wave } : {}),
+    }));
     return { taskTier: tier, researcher: 'feasibility', subtasks };
+  }
+  function pmicCircuitRows(context) {
+    if (/基准|带隙|偏置|电流源|(?<![A-Za-z0-9_])(?:BGR|VREF|PTAT|Bandgap|Bias)(?![A-Za-z0-9_])/i.test(context)) return [
+      ['design', '核心基准核与温漂补偿支路', '比较温漂补偿策略，推导温度系数抵消条件，量化曲率、失配和修调后的精度裕量。'],
+      ['design', '启动与电源抑制（PSRR）支路', '校核慢上电和低温启动，量化启动时间、退出漏电与各频段 PSRR。'],
+      ['design', '多路偏置镜像与输出缓冲支路', '按基准精度和启动裕量分配偏置电流，核算镜像失配、输出顺从范围、负载响应及 Iq 合计。', 2],
+      ['rd_floorplan', '匹配对称规划与热梯度隔离核查', '按基准核与启动支路的敏感度核算匹配误差、热漂移和衬底干扰，比较隔离与面积的折中。', 2],
+    ];
+    if (/驱动|功率|开关管|死区|自举|电荷泵|(?<![A-Za-z0-9_])(?:Charge\s*Pump|HS|LS|SW|Boot|Power|Driver|FET|LDMOS)(?![A-Za-z0-9_])/i.test(context)) return [
+      ['design', '主功率管分段与死区控制支路', '按耐压、导通电阻和栅电荷比较分段与死区策略，核算直通、续流损耗与热裕量。'],
+      ['design', '电平移位与自举供电支路', '核算跨域电平、传播偏差、自举电荷收支与极限占空比下的供电裕量。'],
+      ['design', '峰值拉灌驱动与dV/dt抗扰支路', '按实算栅电荷、死区与自举裕量推导拉灌电流和边沿时间，比较开关损耗、误导通与振铃风险。', 2],
+      ['rd_interconnect', '大电流功率回路寄生与SW/PGND压降核查', '依据功率管分段和供电窗口，核算 SW/PGND 回路寄生、尖峰压降及金属与过孔电流密度。', 2],
+    ];
+    if (/调制|斜坡|锯齿波|振荡器|电流采样|零电流|(?<![A-Za-z0-9_])(?:PWM|PFM|COT|OSC|CSA|Sense|ZCD)(?![A-Za-z0-9_])/i.test(context)) return [
+      ['design', '斜坡与电流采样核心支路', '推导斜率、采样增益与噪声边界，核算采样带宽及次谐波风险。'],
+      ['design', '调制比较与脉冲逻辑支路', '比较调制与脉冲生成策略，核算比较器过驱、传播延迟和可分辨最小脉宽。'],
+      ['design', '模式切换与占空比边界支路', '结合斜坡、实算延迟与脉宽，量化轻重载切换纹波、占空比极限和瞬态恢复。', 2],
+      ['rd_budget', '传播延迟、失调抖动与翻转阈值预算核查', '按采样斜率和比较延迟折算输入失调、噪声与时钟抖动，核对翻转阈值裕量并给出配额调整建议。', 2],
+    ];
+    if (/寄存器|状态机|译码|序列仲裁|数字逻辑|串行协议|数字接口|跨时钟域|(?<![A-Za-z0-9_])(?:I2C|SPI|PMBus|FSM|DVS|VID)(?![A-Za-z0-9_])/i.test(context)) return [
+      ['design', '状态机与控制主路径支路', '列出状态、转移和仲裁条件，核算控制延迟与异常恢复时间。'],
+      ['design', '寄存器映射与译码支路', '核对字段权限、复位值、原子更新和译码冲突，明确写入生效边界。'],
+      ['design', '跨时钟域同步与复位毛刺防护支路', '根据控制路径与译码时序推导同步和复位释放窗口，核算毛刺、丢脉冲与亚稳风险。', 2],
+      ['rd_interface', '数模控制接口电平、同步时序与异常默认值核查', '按状态转移和寄存器定义核对数模电平、更新握手与异常默认态，量化时序余量。', 2],
+    ];
+    if (/比较器|保护|过流|过温|过压|欠压|迟滞|软启动|时序|(?<![A-Za-z0-9_])(?:UVLO|OVP|OCP|OTP|POR|PG|Sequencing|Hiccup)(?![A-Za-z0-9_])/i.test(context)) return [
+      ['design', '迟滞比较与阈值基准输入级', '核算采样比、输入失调和迟滞窗口，给出最坏触发与释放点。'],
+      ['design', '消隐滤波与抗毛刺延时支路', '按噪声与瞬态边界核算消隐时间、滤波延迟和漏检风险。'],
+      ['design', '故障仲裁锁存与恢复输出级', '结合阈值和消隐实参，比较故障优先级、锁存与重试策略，量化关断与带载恢复时序。', 2],
+      ['rd_interface', '跨压域故障握手、毛刺抗扰与时序边界核查', '按触发与延时窗口核对跨域握手、掉电默认态、误触发及故障漏报，评估关断时间与 SOA 的差额。', 2],
+    ];
+    if (/误差放大|运放|环路|补偿|(?<![A-Za-z0-9_])(?:EA|OTA|LDO)(?![A-Za-z0-9_])/i.test(context)) return [
+      ['design', '输入采样与高增益核心级', '依据输入共模与源阻抗比较增益、失调、噪声及跨导效率，给出各工况工作点。'],
+      ['design', '摆幅钳位与静态偏置级', '核算摆幅、压差、静态电流与限幅恢复，比较偏置配额和动态裕量。'],
+      ['design', '零极点补偿与输出驱动级', '按实算增益、摆幅和偏置比较补偿与驱动策略，核对负载边界下的相位裕度与瞬态恢复。', 2],
+      analogLayoutCheck,
+    ];
+    return null;
   }
   function isArchRouteEval(d) {
     if (d.taskTier !== 'subblock_opt') return false;
@@ -8098,13 +8178,23 @@
     return selections;
   }
   // Keep source pins separate from editable prose and any model-generated plan fields.
-  function taskSources({ sourceArchRev, sourceBlockId, sourceVerdict }, tier = '') {
+  function taskSources({ sourceArchRev, sourceBlockId, sourceVerdict, sourceDrill }, tier = '') {
     if (!pmic) return {};
     return {
       ...(sourceArchRev != null ? { sourceArchRev } : {}),
       ...(sourceBlockId != null && tier !== 'system' ? { sourceBlockId } : {}),
       ...(sourceVerdict ? { sourceVerdict } : {}),
+      ...(sourceDrill !== undefined ? { sourceDrill } : {}),
     };
+  }
+  // Keep the engineer's exact choices for undo, including a transient all-second-wave edit.
+  function captureSubtaskSnapshot(f) {
+    return [...f.querySelectorAll('[data-subtask-row]')].map((row) => ({
+      worker: row.querySelector('[data-subtask-worker]').value,
+      title: row.querySelector('[data-subtask-title]').value.trim(),
+      goal: row.querySelector('[data-subtask-goal]').value.trim(),
+      ...(row.querySelector('[data-subtask-wave]')?.value === '2' ? { wave: 2 } : {}),
+    }));
   }
   function getSpec({ draft = false } = {}) {
     const f = $('flowForm');
@@ -8117,12 +8207,11 @@
     const personal = pmic ? policies.filter((el) => !el.disabled && el.value === 'include' && el.dataset.personalRev) : [];
     const keepHidden = pmic && draft;
     const withMaterials = keepHidden || flow !== 'distill';
-    const subtaskRows = pmic && (keepHidden || flow === 'design') ? [...f.querySelectorAll('[data-subtask-row]')] : [];
-    const subtasks = subtaskRows.map((row) => ({
-      worker: row.querySelector('[data-subtask-worker]').value,
-      title: row.querySelector('[data-subtask-title]').value.trim(),
-      goal: row.querySelector('[data-subtask-goal]').value.trim(),
-    }));
+    const subtasks = pmic && (keepHidden || flow === 'design') ? captureSubtaskSnapshot(f) : [];
+    if (subtasks.length && (flow !== 'design' || f.elements.taskTier?.value === 'subblock_opt' ||
+        !subtasks.some((s) => s.wave !== 2))) {
+      for (const s of subtasks) delete s.wave;
+    }
     return {
       flow,
       ...(pmic && withMaterials ? { maturityStage: f.elements.maturityStage?.value || 'm1' } : {}),
@@ -8310,11 +8399,17 @@
   function renderRdAssignment(d) {
     if (!pmic || !d.subtasks?.length)
       return `<div class="cols">${roleIds.map((id) => flowChoice('workers', id, d.workers.includes(id), role(id).name + ' · ' + role(id).role)).join('')}</div>`;
+    const wavePicker = (item) => ['system', 'module'].includes(d.taskTier)
+      ? `<select data-subtask-wave aria-label="执行梯队">
+          ${option(1, '第 1 梯队 · 底座先行', Number(item.wave || 1))}
+          ${option(2, '第 2 梯队 · 吃第1梯队实参', Number(item.wave || 1))}
+        </select>` : '';
     return `<input type="hidden" name="taskTier" value="${h(d.taskTier || 'subblock_opt')}">
       <div class="row" data-task-tier-label>${tag(taskTierLabel(d), 'info')}</div>
       <div id="pmicSubtaskList" class="stack compact">${d.subtasks.map((item, i) => `
         <div class="lineage"><div class="row" data-subtask-row="${i}">
           <select aria-label="并行执行岗 ${i + 1} 执行座次" data-subtask-worker style="flex:1 1 14em">${roleIds.map((id) => option(id, role(id).name + ' · ' + role(id).role, item.worker)).join('')}</select>
+          ${wavePicker(item)}
           <input type="text" aria-label="并行执行岗 ${i + 1} 子任务或方案名" data-subtask-title maxlength="80" value="${h(item.title)}" placeholder="模块 / 子支路 / 竞标方案名称" required style="flex:2 1 18em">
           <button type="button" class="mini ghost" data-do="removeSubtask" data-key="${i}" ${d.subtasks.length <= 1 ? 'disabled' : ''}>移除</button>
           <input type="text" aria-label="并行执行岗 ${i + 1} 具体聚焦目标" data-subtask-goal maxlength="600" value="${h(item.goal)}" placeholder="本执行岗具体执行范围与定量核算目标" required>
@@ -8329,12 +8424,13 @@
     f.querySelector('#pmicTierPresets').innerHTML = tierPresetButtons(nextDraft, activeKey, hasUndo);
   }
   function snapshotRdAssignment(f) {
-    const { taskTier, subtasks, researcher, accept } = getSpec({ draft: true });
-    if (subtasks?.length) f._prevRdAssignment = { taskTier, subtasks, researcher, accept, activePreset: f._activeTierPreset };
+    const { taskTier, researcher, accept, sourceBlockId } = getSpec({ draft: true });
+    const subtasks = captureSubtaskSnapshot(f);
+    if (subtasks.length) f._prevRdAssignment = { taskTier, subtasks, researcher, accept, sourceBlockId, activePreset: f._activeTierPreset };
   }
   function editRdAssignment(f, action, key) {
     if (!pmic || !boundToProject(f)) return;
-    const { taskTier, subtasks: list } = getSpec();
+    const taskTier = f.elements.taskTier?.value, list = captureSubtaskSnapshot(f);
     const saveBeforeOverwrite = (message) => {
       if (!f._subtasksEdited || !list?.length) return true;
       if (!confirm(message)) return false;
@@ -8348,6 +8444,7 @@
           f.elements.accept.value === (tierPresetAcceptance[f._activeTierPreset] || ''))
         f.elements.accept.value = previous.accept;
       f.elements.researcher.value = previous.researcher;
+      if (taskDraft && previous.sourceBlockId) taskDraft.sourceBlockId = previous.sourceBlockId;
       f._subtasksEdited = true;
       replaceRdAssignment(f, { ...previous, workers: previous.subtasks.map((s) => s.worker) }, previous.activePreset);
       updateDeliveryTarget(f);
@@ -8451,7 +8548,7 @@
  ${pmic ? '<div class="row flow-step-title"><h2>② 分工与产出</h2><small id="sequenceInfo"></small></div>' + deliveryTargetPicker(d)
     : drawingPicker(d) + '</section><section class="panel"><div class="panel-head"><h2>分工与顺序</h2><small id="sequenceInfo"></small></div>'}
  <div class="stack compact"><label id="researchRow" class="form-group"><span>${pmic ? '预研岗 · 核对设计依据' : '技术中心 · 先形成依据'}</span><select name="researcher">${['research', 'feasibility'].map((id) => option(id, role(id).name + ' · ' + role(id).role + '　' + short(role(id).brief, 43), d.researcher)).join('')}</select></label>
- <div id="rdRow"><h3>${pmic ? '设计执行池 · 1 个分派专员框定 + 1–6 个并行执行岗（共享同套设计经验库）' : '研发中心 · 同一版研究结果并行，选 1–3 岗'}</h3>
+ <div id="rdRow"><h3>${pmic ? '设计执行池 · 先导岗确定边界，1–6 个执行岗按梯队协作' : '研发中心 · 同一版研究结果并行，选 1–3 岗'}</h3>
  ${pmic ? `<div class="row buttonbar" id="pmicTierPresets" role="group" aria-label="三层拆解与多方案优中选优">${tierPresetButtons(d, planDraft.activeTierPreset, !!planDraft.prevRdAssignment)}</div>
  <div id="rdAssignmentBody">${renderRdAssignment(d)}</div>` : renderRdAssignment(d)}</div>
  <div id="graphPreview"></div></div></section>
@@ -8512,8 +8609,8 @@
       return toast(pmic ? '请等工作包预览或派工结束后再整理方案。' : '请等工作包预览结束后再整理方案。');
     const epoch = projectEpoch, button = $('draftPlanBtn'), ideaBox = $('roughIdea'), tweakBox = $('planTweak');
     const { flow, task, accept, researcher, workers, taskTier, subtasks, basis, include, includeRevs, exclude,
-      sourceArchRev, sourceBlockId, sourceVerdict } = getSpec();
-    const sources = pmic ? { sourceArchRev, sourceBlockId, sourceVerdict } : {};
+      sourceArchRev, sourceBlockId, sourceVerdict, sourceDrill } = getSpec();
+    const sources = pmic ? { sourceArchRev, sourceBlockId, sourceVerdict, sourceDrill } : {};
     const hasCurrent = task.trim() || subtasks?.length || (pmic && (accept.trim() || flow === 'distill'));
     const planInclude = pmic ? include.slice(0, 64) : include;
     const idea = ideaBox.value.trim() || short(task.trim(), 4000, 4000, ''), tweak = tweakBox.value.trim();
@@ -8626,7 +8723,7 @@
       f._prevRdAssignment = planDraft.prevRdAssignment;
       const markFlowEdit = (e) => {
         delete planDraft.directDispatchTicket;
-        if (e.target.matches('[data-subtask-title], [data-subtask-goal], [data-subtask-worker]')) f._subtasksEdited = true;
+        if (e.target.matches('[data-subtask-title], [data-subtask-goal], [data-subtask-worker], [data-subtask-wave]')) f._subtasksEdited = true;
       };
       f.addEventListener('input', markFlowEdit);
       f.addEventListener('change', markFlowEdit);
@@ -8684,11 +8781,15 @@
       const rows = packageWorkers(d);
       if (pmic) updatePackageSummary(d);
       $('graphPreview').innerHTML = graph(
-        rows.map((worker, i) => pmic && d.subtasks?.[i - 1] ? { worker, subtask: d.subtasks[i - 1].title } : { worker }),
+        rows.map((worker, i) => pmic && d.subtasks?.[i - 1]
+          ? { worker, phase: 'work', subtask: d.subtasks[i - 1].title, wave: d.subtasks[i - 1].wave } : { worker }),
         true,
         { deliveryTarget: d.deliveryTarget, flow: d.flow },
       );
-      $('sequenceInfo').textContent = rows.length + (analysis ? ' 岗 · 省去自动建卡汇总' : ' 岗 · 每岗每轮至多 6 步');
+      const allSecond = pmic && design && d.subtasks?.length &&
+        [...f.querySelectorAll('[data-subtask-wave]')].filter((el) => el.value === '2').length === d.subtasks.length;
+      $('sequenceInfo').textContent = rows.length + (analysis ? ' 岗 · 省去自动建卡汇总' : ' 岗 · 每岗每轮至多 6 步') +
+        (allSecond ? ' · 未设第 1 梯队，本轮按单梯队并行' : '');
       for (const box of f.querySelectorAll('[name=workers]'))
         box.disabled = !box.checked && d.workers.length >= (pmic ? 6 : 3);
       if (dis) {
@@ -8850,7 +8951,7 @@
               JSON.stringify({ ...getSpec(), projectId: project() }) !== JSON.stringify(spec))
             return toast('预览期间已修改输入，请按新内容重新预览。');
           if ($('panel').open) return;
-          if (!direct || data.blockers?.length || !data.enabled || !data.steps?.length || spec.systemRoots?.length)
+          if (!direct || data.blockers?.length || !data.enabled || !data.steps?.length || spec.systemRoots?.length || data.confirmRequired)
             return confirmPreview(data, spec);
           // A lost dispatch receipt can be retried only for this exact preview.
           const key = JSON.stringify({ project: project(), spec, digest: data.digest });
@@ -8893,12 +8994,13 @@
   function confirmPreview(data, spec) {
     const systemRoots = data.systemRoots || [], blockers = data.blockers || [];
     const warnings = data.warnings || [], steps = data.steps || [];
+    const waves = pmic && workWaves(steps);
     const badges = (names, label, css) => names?.length ?
       `<div class="hgroup skill-badges">${names.map((name) => tag(label + ' · ' + name, css)).join('')}</div>` : '';
     const sections = steps
       .map((s, i) => {
         const w = role(s.worker);
-        return `<details ${i === 0 ? 'open' : ''} class="task-block" data-preview-worker="${h(s.worker)}"><summary>${i + 1}. ${h(w.name + ' · ' + w.role)}${pmic && s.subtask ? ' · ' + h(s.subtask) : ''}　${s.used} / ${s.budget} 字　·　带入 ${s.selected.length} 条　·　略过 ${s.omitted.length} 条
+        return `<details ${i === 0 ? 'open' : ''} class="task-block" data-preview-worker="${h(s.worker)}"><summary>${i + 1}. ${waves ? waveBadge(s, waves) : ''}${h(w.name + ' · ' + w.role)}${pmic && s.subtask ? ' · ' + h(s.subtask) : ''}　${s.used} / ${s.budget} 字　·　带入 ${s.selected.length} 条　·　略过 ${s.omitted.length} 条
    <span class="model-label" data-channel="${h(s.resolvedModel.provider)}">${h(s.modelLabel)}</span></summary>
    ${pmic ? badges(s.preloadedSkills, '已预载', 'ok') + badges(s.availableSkills, '可调用', 'info') : ''}
    <div class="meter"><i style="width:${Math.min(100, (s.used * 100) / s.budget)}%"></i></div>${clamp(s.goal, 'preview:' + data.digest + ':' + i, 4, 'p')}
@@ -9051,8 +9153,10 @@
     if (pmic && r.flow === 'design') {
       const designSteps = r.steps.slice(1, r.steps.length - (r.deliveryTarget === 'analysis' ? 1 : 2));
       if (designSteps.length && designSteps.every((t) => t.coreSubtask)) {
-        input.taskTier = r.taskTier || 'subblock_opt';
-        input.subtasks = designSteps.map((t) => ({ worker: t.worker, title: t.coreSubtask, goal: t.goal }));
+        input.taskTier = r.taskTier || (r.deliveryTarget === 'architecture' ? 'system' :
+          designSteps.some(secondWave) ? 'module' : 'subblock_opt');
+        input.subtasks = designSteps.map((t) => ({ worker: t.worker, title: t.coreSubtask, goal: t.goal,
+          ...(input.taskTier !== 'subblock_opt' && secondWave(t) ? { wave: 2 } : {}) }));
       }
     }
     if (pmic) input.deliveryTarget = r.deliveryTarget || inferDeliveryTarget(input, '');
@@ -9078,7 +9182,13 @@
     if (/交付字段为空或过长/.test(text)) return '模型交付内容为空或超出长度上限，可重试本步。';
     return text;
   }
-  function stepHtml(s, r, publishable) {
+  function drillButton(r, stepId, blocker) {
+    const attrs = `data-run="${h(r.id)}" data-step="${h(stepId)}"`;
+    return blocker
+      ? btn('drillSubblockOpt', '🏆 下钻 L3 竞标破局', '', 'ghost mini', `${attrs} data-blocker="${h(blocker.summary || '')}"`)
+      : btn('drillSubblockOpt', '🏆 下钻 L3 多方案竞标', '', 'ghost', attrs);
+  }
+  function stepHtml(s, r, publishable, waves) {
     const w = role(s.worker),
       result = s.history.filter((x) => x.kind === 'result').at(-1),
       checks = result?.checks || [];
@@ -9117,7 +9227,7 @@
       tag(`算式 ${passed}/${total} 一致`, 'ok')) : '';
     const stepTitle = h(s.id) + '　' + h(w.name + ' · ' + w.role + (pmic && s.coreSubtask ? ' · ' + s.coreSubtask : ''));
     const version = result ? '· V' + h(result.version) : '';
-    const summary = pmic ? `<span class="pmic-step-heading"><span>${stepTitle} ${version}</span>
+    const summary = pmic ? `<span class="pmic-step-heading"><span>${waveBadge(s, waves)}${stepTitle} ${version}</span>
       <span>${calc}${status(s.state)}</span></span>${s.brief ? `<small class="pmic-step-brief">${h(s.brief)}</small>` : ''}` :
       `${stepTitle}　${h(labels[s.state])} ${version}`;
     const meta = `${s.resolvedModel ? `<div class="step-model"><span class="model-label" data-channel="${h(s.resolvedModel.provider)}">${h(pmic ? pmicModelText(modelLabel(s.resolvedModel)) : modelLabel(s.resolvedModel))}</span>
@@ -9144,7 +9254,7 @@
  ${rescue ? note('本轮基于旧版依据（目标 R' + r.goalRev +
     (r.reasons?.length ? ' · ' + r.reasons.join('；') : '') + '），可带入下一轮按最新依据复查，或先存入项目架构再局部刷新。', true) : ''}
  <div class="buttonbar">${acts.map(([op, label]) => btn('operate', label, s.id + '|' + op, 'mini', 'data-rev="' + h(s.rev) + '"')).join('')}
- ${markdown ? btn('toggleStepRaw', raw ? '切换排版视图' : '查看原文', s.id, 'mini ghost') : ''}
+ ${isDrillableBranch(r, s) ? drillButton(r, s.id) : ''}${markdown ? btn('toggleStepRaw', raw ? '切换排版视图' : '查看原文', s.id, 'mini ghost') : ''}
  ${refreshRetry ? refreshRetryButton(s, r, '↻ 按最新依据重试本步') +
     (rescue ? '' : btn('resume', '带入下一轮（重设参数）', r.id, 'mini secondary')) : ''}${canRetry ? btn('resume', '带入下一轮（应用最新模型设置）', r.id, 'mini secondary') : ''}
  ${result ? btn('jobPage', '下载本步网页', s.id, 'mini ghost', evidence) : ''}
@@ -9294,10 +9404,10 @@
     const sourceVerdict = { runId: r.id, signature: verdict.signature };
     if (action === 'adoptWinnerToSystemArch') {
       if (!verdict.candidates.every((s) => s.worker === 'architect')) return tell('架构路线已变化，请刷新后重新核对。');
-      return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', ...pmicContextualSubtasks('system'),
+      const task = short(`按已拍板胜出架构路线「${title}」展开全芯片系统架构锁框、四本总账分解与片内个体模块任务书拆分（P1～P3）。\n选定架构路线基线：\n${excerpt}`, 3999, 3999);
+      return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', ...pmicContextualSubtasks('system', task),
         activeTierPreset: 'system_4mod', maturityStage: 'm1', sourceVerdict,
-        task: short(`按已拍板胜出架构路线「${title}」展开全芯片系统架构锁框、四本总账分解与片内个体模块任务书拆分（P1～P3）。\n选定架构路线基线：\n${excerpt}`, 3999, 3999),
-        accept: tierPresetAcceptance.system_4mod,
+        task, accept: tierPresetAcceptance.system_4mod,
         basis: r.steps[0]?.coreBasis || '', ...reusableRunBasis(r) });
     }
     if (action === 'continueWinnerRun') {
@@ -9384,6 +9494,55 @@
     }
     return buttons.join('');
   }
+  function drillSubblockOpt(runId, stepId, blockerHint = '') {
+    if (!pmic) return;
+    const r = runForAction(runId);
+    const step = r?.steps?.find((s) => s.id === stepId);
+    if (!isDrillableBranch(r, step)) return tell('L2 支路或其上游交付尚未就绪，请刷新后重新选择。');
+    if (r.localOnly || state.runs?.find((x) => x.id === r.id)?.localOnly)
+      return tell('本轮包含限本机的依据，请选用允许随包带入的版次。');
+    const mod = pmicModuleName(r.task);
+    const branch = step.coreSubtask || role(step.worker).role;
+    const isLayout = ['layout', 'rd_floorplan', 'rd_interconnect'].includes(step.worker);
+    const routes = isLayout ? [
+      ['对称匹配与低寄生走线', '比较匹配分组与走线路径，核算梯度失配、差分寄生偏差和回路压降。'],
+      ['热与衬底噪声强化隔离', '按功率热源和开关回流路径评估隔离、屏蔽与间距，量化温差、耦合及面积增量。'],
+      ['紧凑面积与过孔冗余折中', '比较金属利用与过孔冗余，核算面积、电流密度、单孔失效后的压降和热裕量。'],
+    ] : [
+      ['高带宽与低延迟性能破局', '重审关键路径和负载分配，量化带宽、传播延迟与恢复时间改善及稳定性代价。'],
+      ['低静态功耗与高裕量鲁棒折中', '比较偏置和跨域配额调优策略，核算 Iq、失调与最坏 PVT 下的裕量。'],
+      ['精简结构与自校准消减寄生', '比较路径精简或自校准对寄生与误差的改善，量化面积、启动和校准残差。'],
+    ];
+    const subtasks = routes.map(([route, goal], i) => ({
+      worker: isLayout ? 'layout' : 'design',
+      title: short(`方案${'ABC'[i]}：${route} · ${branch}`, 79, 79),
+      goal: short(`围绕${branch}，${goal}`, 599, 599),
+    }));
+    const excerpt = (s) => short(latestResult(s)?.text?.trim() || s.brief ||
+      (s.goal ? '交付待补充。原任务目标：' + s.goal : '待补充'), 1400, 1400);
+    const sourceDrill = { runId: r.id, stepId: step.id, stepRev: resultVersion(step), frameRev: resultVersion(r.steps[0]) };
+    const task = [
+      `[L2 支路下钻竞标 · 作业 ${r.id} · 步骤 ${step.id} V${sourceDrill.stepRev} · 先导 V${sourceDrill.frameRev} · ${branch}]`,
+      mod && `模块名称：${short(mod, 100, 100)}`,
+      blockerHint && `卡点聚焦：${short(blockerHint, 500, 500)}`,
+      `先导步节点契约摘录：\n${excerpt(r.steps[0])}`,
+      `支路当前结论摘录：\n${excerpt(step)}`,
+      '在相同端口、负载和工况下对比三条路线，注明参数出处和假设。若需调整跨域配额，请列出受影响的支路及复算条件。',
+    ].filter(Boolean).join('\n');
+    const metrics = isLayout ? '匹配误差、寄生、压降、电迁移裕量与面积' : '带宽、延迟、Iq、精度、稳定裕量与面积';
+    const { include, personalIncludeRevs } = reusableRunBasis(r);
+    const rev = r.coreArchRev ?? r.sourceArchRev, block = r.coreBlockId ?? r.sourceBlockId;
+    const source = {};
+    if (Number.isSafeInteger(rev) && rev > 0) {
+      source.sourceArchRev = rev;
+      if (typeof block === 'string' && block && [...block].length <= 48 && block === block.trim().replace(/\s+/g, ' ') &&
+          !/[\x00-\x1f\x7f\ud800-\udfff\u202a-\u202e\u2066-\u2069]/u.test(block)) source.sourceBlockId = block;
+    }
+    return startFlow({ ...defaultTask('design'), taskTier: 'subblock_opt', deliveryTarget: 'analysis',
+      maturityStage: r.maturityStage || 'm1', researcher: 'feasibility', reviewer: 'tech_challenge', summarizer: 'knowledge',
+      ...source, sourceDrill, include, personalIncludeRevs, subtasks, workers: subtasks.map((s) => s.worker), task: short(task, 3999, 3999),
+      accept: `按同一 PVT 和负载矩阵横向比较${metrics}。逐项列出基线、目标、三方案计算值与单位、最坏工况余量和代价，给出首选、备选、淘汰依据及复验点。` });
+  }
   function decisionPanel(r, desk, buttons) {
     const direction = ['release', 'return'].includes(desk.stance);
     const title = direction ? (desk.stance === 'release' ? '🟢' : '🟠') + ' AI 建议方向：' + desk.stanceLabel :
@@ -9403,7 +9562,9 @@
             <div class="hgroup">${desk.draftCardTitles.map((t) => tag(t, 'info')).join('')}</div>` : ''}</section>
         <section><h3>⏳ 还需要完成什么</h3>
           ${desk.blockers.map((b) => `<p>${tag((b.severity === 'major' ? '真断点' : '轻微/可挂账') +
-            (b.stepId ? ' · ' + b.stepId : ''), b.severity === 'major' ? 'issue' : 'info')} ${h(b.summary)}</p>`).join('')}
+            (b.stepId ? ' · ' + b.stepId : ''), b.severity === 'major' ? 'issue' : 'info')} ${h(b.summary)}${b.stepId &&
+              isDrillableBranch(r, r.steps.find((s) => s.id === b.stepId))
+              ? drillButton(r, b.stepId, b) : ''}</p>`).join('')}
           ${desk.deferred.length ? `<p>挂账至后续阶段（本轮按宽容度不拦截）：</p>${list(desk.deferred)}` : ''}
           ${!desk.blockers.length && !desk.deferred.length ? `<p>${h(desk.needsDecision ? '请核对本轮交付后裁决。' :
             desk.stance === 'running' ? '等待其余步骤交付。' : '暂无列明的挂账项。')}</p>` : ''}</section>
@@ -9486,6 +9647,7 @@
         actions += btn('dismissRun', '✕ 关闭此待办', r.id, 'mini ghost');
     }
     const title = pmic ? milestoneTitle(r) : flows[r.flow];
+    const waves = pmic && workWaves(r.steps);
     const diagram = pmic ? graph(r.steps, false, {
       deliveryTarget: r.deliveryTarget, flow: r.flow, sinkDone: ['done', 'approved'].includes(r.state),
     }) : graph(r.steps);
@@ -9503,7 +9665,7 @@
  <div class="row"><span class="muted tight">${r.done}/${r.steps.length} 步已交付 · ${pmic && r.deliveryTarget === 'analysis' ?
     '交付分析报告，不自动建卡' : pmic && r.deliveryTarget === 'architecture' ? '汇总稿归入项目架构' : '知识稿进入待核区'}</span>
  ${actions}</div>
- <div${pmic ? ' data-run-steps' : ''}>${r.steps.map((s) => stepHtml(s, r, publishable)).join('')}</div>${buttons ? `<footer class="pmic-decision-footer">${buttons}</footer>` : ''}`;
+ <div${pmic ? ' data-run-steps' : ''}>${r.steps.map((s) => stepHtml(s, r, publishable, waves)).join('')}</div>${buttons ? `<footer class="pmic-decision-footer">${buttons}</footer>` : ''}`;
   }
   // Patch siblings only. Even a temporary move into a template blurs a focused editor.
   function patchAround(kept, replacement) {
@@ -9623,7 +9785,7 @@
         if (open.has(x.dataset.step)) x.open = open.get(x.dataset.step);
       });
       const activeSubStepId = companion?.stepId;
-      if (activeSubStepId) pane.querySelector('[data-step="' + CSS.escape(activeSubStepId) + '"]')?.classList.add('is-acting');
+      if (activeSubStepId) pane.querySelector('.task-block[data-step="' + CSS.escape(activeSubStepId) + '"]')?.classList.add('is-acting');
       if (editing) {
         const box = pane.querySelector('[data-choice="' + CSS.escape(editing) + '"]');
         const input = box?.querySelector(priorSelection ? 'textarea' :
@@ -10952,6 +11114,7 @@
       taskDraft = { ...getSpec({ draft: true }), demandId: taskDraft?.demandId };
       if (pmic) {
         const f = $('flowForm');
+        if (taskDraft.subtasks) taskDraft.subtasks = captureSubtaskSnapshot(f);
         planDraft.activeTierPreset = f._activeTierPreset;
         planDraft.subtasksEdited = f._subtasksEdited;
         planDraft.prevRdAssignment = f._prevRdAssignment;
@@ -11906,6 +12069,9 @@
       case 'selectFlowRun':
         if (pmic) return openRun(key);
         break;
+      case 'drillSubblockOpt':
+        if (pmic) return drillSubblockOpt(b.dataset.run, b.dataset.step, b.dataset.blocker);
+        break;
       case 'adoptVerdictSandbox':
       case 'adoptWinnerToSystemArch':
       case 'continueWinnerRun':
@@ -11931,7 +12097,7 @@
       case 'newArchFlow':
         if (!pmic) break;
         return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', ...pmicContextualSubtasks('system'),
-          activeTierPreset: 'system_4mod' });
+          activeTierPreset: 'system_4mod', accept: tierPresetAcceptance.system_4mod });
       case 'downloadArchVeriloga': {
         if (!pmic) break;
         const root = $('archPage'), a = root?.architecture;

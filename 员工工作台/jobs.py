@@ -156,9 +156,13 @@ def arithmetic(msg):
                      expression="",formatError=True,message="格式不符，需一个完整 aw-calc 数组且不超过 32 行。")]
 
 
-def preserve_failed_checks(t, rows):
-    """Retiring a failed calculation requires a matching corrected row, not its omission."""
-    old = (current(t) or {}).get("checks", [])
+def preserve_failed_checks(t, rows, *, slim_prior=False, input_versions=None):
+    """Only a PMIC rebuild with changed inputs retires the previous calculation set."""
+    old_entry = current(t) or {}
+    if (slim_prior and t.get("coreRun") and t.get("mode") == "normal"
+            and input_versions is not None and old_entry.get("source_versions") != input_versions):
+        return rows
+    old = old_entry.get("checks", [])
     outstanding = [r for r in old if r["status"] != "pass"]
     if not outstanding:
         return rows
@@ -186,6 +190,20 @@ def preserve_failed_checks(t, rows):
                                "message":"前版待核行未在本版提供。请按原名称与单位补充算式并复核。"})
     need(len(rows)+len(unresolved)<=64, "待复算行数过多，请按原指标分组修订。")
     return rows + unresolved
+
+
+def _clear_core_review(check):
+    """Invalidate the live verdict while keeping the result and feedback history."""
+    check["pendingFixes"] = {}
+    for field in ("reviewedVersions", "summaryPaused", "summaryAuthorization", "releaseAuthorized",
+                  "open_findings", "needs_decision"):
+        check.pop(field, None)
+
+
+def _clear_core_downstream(card):
+    card.pop("mathPending", None)
+    if card.get("phase") in ("check", "summary", "manual"):
+        _clear_core_review(card)
 
 
 def reviewed_body(t):
@@ -670,6 +688,7 @@ class Desk:
         report_mode="standard",
         evidence=None,
         core=None,
+        defer_index=False,
     ):
         tid = "W-%03d" % self._next
         self._next += 1
@@ -736,7 +755,8 @@ class Desk:
             t["coreSeal"] = core_jobs.seal(t)
         self.touch(t, True)
         self.rows[tid] = t
-        self._index(t)
+        if not defer_index:
+            self._index(t)
         by = "总控 · " + team.ROLES[parent["worker"]]["name"] if parent else "本机负责人"
         self.log(t, "assign", goal, by, at=stamp)
         return t
@@ -848,6 +868,7 @@ class Desk:
 
     def _create_core(self, spec, phases):
         ids = ["W-%03d" % (self._next + i) for i in range(len(phases))]
+        waves = core_jobs.step_waves(spec["flow"], spec["steps"], spec.get("taskTier", ""))
         root = None
         target = dict(coreTarget=spec.get("deliveryTarget")) if spec.get("deliveryTarget") else {}
         tier = dict(coreTaskTier=spec["taskTier"]) if spec.get("taskTier") else {}
@@ -859,10 +880,14 @@ class Desk:
             if part.get("subtask"):
                 title += f" · {part['subtask']}"
             frozen = {k: part[k] for k in ("coreSkills", "corePreloads", "coreRefDigests") if part.get(k)}
+            if "sourceDrill" in spec:
+                frozen["coreSourceDrill"] = dict(spec["sourceDrill"])
+            if waves[i] == 2:
+                frozen["coreWave"] = 2
             card = self.create(
                 part["worker"], title, part["goal"],
                 spec["accept"], spec["project"], parent=root, phase=phase,
-                deps=core_jobs.dependencies(ids, i, phases),
+                deps=core_jobs.dependencies(ids, i, phases, waves), defer_index=True,
                 core=dict(coreRun=spec["runId"], coreProject=spec["projectId"],
                           coreFlow=spec["flow"], coreStep=i+1, coreRefs=part["refs"],coreBasis=spec.get("basis"),
                           coreDemand=spec.get("demandId"),
@@ -878,6 +903,10 @@ class Desk:
             need(card["id"] == ids[i], "核心工作卡顺序异常")
             if root is None:
                 root = card
+        # Preserve the preview order even if a wave-2 card names a later
+        # wave-1 card. Index only once all referenced rows exist.
+        for tid in ids:
+            self._index(self.rows[tid])
         return ids
 
     def core_runs(self, project_id):
@@ -1332,7 +1361,9 @@ class Desk:
                         sub.pop("coreCorrection", None)
                         sub.pop("releaseAuthorized", None)
                         sub.pop("releasedWithRisks", None)
-                        if sub["phase"] == "check":
+                        if sub.get("coreRun"):
+                            _clear_core_downstream(sub)
+                        elif sub["phase"] == "check":
                             sub["summaryPaused"] = False
                             sub.pop("summaryAuthorization", None)
                         self.log(
@@ -1478,7 +1509,11 @@ class Desk:
             and t["phase"] in ("work", "manual", "summary", "check")
             and t["mode"] != "ask"
         ):
-            checks = preserve_failed_checks(t,arithmetic(parsed[0]))
+            slim_prior = getattr(self, "slim_prior", False)
+            checks = preserve_failed_checks(
+                t, arithmetic(parsed[0]), slim_prior=slim_prior,
+                input_versions=self._versions(t) if slim_prior and t.get("coreRun") else None,
+            )
         return parsed[0], parsed[1], checks
 
     def finish(self, t, r, stamp=None, *, interpreted=None):
@@ -1599,9 +1634,18 @@ class Desk:
         t["mode"] = "normal"
 
     def _correct_core(self, review, group, corrections, *, by="独立复核"):
-        # If research changes, all dependent designs become invalid even if the
-        # reviewer named only the research task. Rebuild them from fresh inputs.
-        changed = set()
+        # All designs depend directly on the frame, and wave 2 on all of wave 1.
+        # Seed every named fix so this holds even for interleaved preview order.
+        changed = set(corrections)
+        if review.get("phase") in ("check", "summary", "manual"):
+            self.touch(review)
+            _clear_core_review(review)
+        # The review's work group excludes the final delivery that copied its findings.
+        for key in self._children.get(review["id"], ()):
+            delivery = self.rows[key]
+            if delivery["phase"] in ("summary", "manual") and delivery["state"] == "waiting":
+                self.touch(delivery)
+                _clear_core_downstream(delivery)
         for key, card in group.items():
             upstream = bool(changed.intersection(card["deps"]))
             if key not in corrections and not upstream:
@@ -1611,9 +1655,12 @@ class Desk:
             self._cancel_question(card)
             self._invalidate_references({key})
             card["mode"] = "normal" if upstream else "return"
-            if upstream and key in corrections:
-                card["coreCorrection"] = corrections[key]
-            note = corrections.get(key, "所依赖的研究稿需修订，请按新版依据重新执行。")
+            if upstream:
+                _clear_core_downstream(card)
+                if key in corrections:
+                    card["coreCorrection"] = corrections[key]
+            note = corrections.get(key, "前置参数已调整，请按新版依据重新执行。" if card.get("coreWave") == 2
+                                   else "所依赖的研究稿需修订，请按新版依据重新执行。")
             self.log(card, "feedback", note, by, "waiting" if upstream else "queued",
                      from_id=review["id"])
 
@@ -1752,8 +1799,11 @@ class Desk:
                         for m in self.members(t)
                         if m["phase"] == "work" and m["id"] != t["id"] and m["deps"] == t["deps"]
                     ] if t.get("coreRun") and t["phase"] == "work" else []
+                    group = self._core_groups.get(t.get("coreRun"))
                     prompt, sch = team.assignment(
-                        t, self.prior(t), source_text, peers=peers, slim_prior=bool(getattr(self, "slim_prior", False))
+                        t, self.prior(t), source_text, peers=peers, slim_prior=bool(getattr(self, "slim_prior", False)),
+                        two_wave=any(int(self.rows[m].get("coreWave") or 0) == 2 for m in group)
+                        if group else int(t.get("coreWave") or 0) == 2,
                     )
                     task = t.copy()
                 if task.get("coreRun"):

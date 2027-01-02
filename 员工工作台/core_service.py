@@ -167,6 +167,24 @@ _PMIC_ARCH_STAGE_PLANNING = {
         accept="列出各 PVT 角落的四本总账偏差与余量，核对模块接口和行为模型参数，标明最差工况和待验证项。",
     ),
 }
+_PMIC_MODULE_PLANNING = {
+    "layout": dict(
+        task="M1 初版破局。明确器件匹配、主电流路径和热边界，给出线宽、过孔与回路寄生初算。",
+        accept=(
+            "1. 标明匹配分组、对称轴及主电流回流路径，核对线宽、过孔阵列和电流密度裕量。\n"
+            "2. 按峰值电流与边沿估算回路寄生电阻、电感和 IR-Drop，列出压降与过冲裕量。\n"
+            "3. 核对热源、等温线、敏感节点和衬底隔离，给出失配风险及版图复验位置。"
+        ),
+    ),
+    "digital": dict(
+        task="M1 初版破局。列明寄存器映射与状态机转移表，核算同步时序及异常复位行为。",
+        accept=(
+            "1. 逐项核对状态转移条件、仲裁优先级、响应周期及寄存器读写生效时点。\n"
+            "2. 量化建立保持时序裕量与最小脉宽，核对毛刺过滤与跨时钟域同步。\n"
+            "3. 明确非法码、掉电与异常复位默认值，给出安全态及复位释放的验证激励。"
+        ),
+    ),
+}
 _CORE_PLAN_ACCEPT = (
     "1. 逐项列出目标值、单位、计算或测量值与偏差。缺少阈值或证据的项目标为待核。\n"
     "2. 核对供电、工艺、温度和负载的极端工况，区分启动与稳态，注明最差点。\n"
@@ -227,6 +245,7 @@ PMIC_PLAN_SCHEMA = team.obj(**dict(
         worker=team.string(enum=PLAN_WORKERS),
         title=team.string(minLength=1, maxLength=80),
         goal=team.string(minLength=1, maxLength=600),
+        wave=dict(type="integer", enum=[1, 2]),
     )), maxItems=6),
 ))
 _AUDIT_TAGS = dict(team.array(team.string(minLength=1, maxLength=40)), maxItems=24)
@@ -309,10 +328,13 @@ def _block_charter(block):
 _ARCH_TASK_REV = re.compile(r"(?:项目)?架构\s*V\s*([0-9]+)", re.I)
 _ARCH_PRIVATE = "项目架构或模块任务书含本机或服务器私有路径等受限资料，请先脱敏再外发。"
 _VERDICT_CHANGED = "源多方案裁决状态或交付版本已变化，请返回原作业重新核对后再派工。"
-_SOURCE_FIELDS = {"sourceArchRev", "sourceBlockId", "sourceVerdict"}
+_SOURCE_FIELDS = {"sourceArchRev", "sourceBlockId", "sourceVerdict", "sourceDrill"}
 _ARCH_SECTION = "\n【上游系统架构与行为级模块契约（只读边界）】\n"
 _ARCH_PIN = "架构来源 JSON "
 _RUN_EVIDENCE = re.compile(r"(?:\[|·\s*)作业?\s*(R-[0-9a-f]{32})(?=\s|\]|·)")
+_DRILL_EVIDENCE = re.compile(
+    _RUN_EVIDENCE.pattern + r"[ \t]*·[ \t]*步骤[ \t]+(W-\d+)[ \t]+V(\d+)(?:[ \t]*·[ \t]*先导[ \t]+V(\d+))?"
+)
 _MATERIAL_EVIDENCE = re.compile(r"\[(?:图纸?|沙盒?)\s*([DS]-[0-9a-f]{32})\b")
 _TRUNCATED_RECONCILE_METRIC = re.compile(
     r"(?:省略定量读数\s*[1-9][0-9]*\s*项"
@@ -331,7 +353,11 @@ def _task_sources(request):
         if not isinstance(data, dict):
             continue
         for key in _SOURCE_FIELDS.intersection(data):
-            need(key not in result or result[key] == data[key], "任务草稿的来源不一致，请重新核对。")
+            if key == "sourceDrill":
+                # Check both copies before equality: Python considers True and 1 equal.
+                core_jobs.validate_drill(data[key])
+            need(key not in result or result[key] == data[key],
+                 "bad_sources" if key == "sourceDrill" else "任务草稿的来源不一致，请重新核对。")
             result[key] = data[key]
     if "sourceArchRev" in result:
         core_store._revision(result["sourceArchRev"])
@@ -1964,9 +1990,14 @@ def _plan_workers(items, *, pmic_only):
 
 
 def _default_goal(worker, pmic_only, task_tier):
-    if pmic_only and task_tier == "system" and worker == "design":
-        # 兼容旧系统分工中的电路岗。空目标不得注入支路定尺寸要求。
-        return team.PMIC_ROLE_GOALS["architect"]
+    if pmic_only and task_tier == "system":
+        if worker == "knowledge":
+            return "整编系统架构总账、跨域接口契约与片内模块任务书，梳理未决系统风险。"
+        if worker == "research":
+            return "锚定系统应用工况包络、拓扑边界与弹性总账配额基准。"
+        # 兼容自定义系统分工中的电路和版图岗。空目标不得注入支路定尺寸要求。
+        if worker in ("design", "layout", "rd_floorplan", "rd_interconnect"):
+            return team.PMIC_ROLE_GOALS["architect"]
     return (team.PMIC_ROLE_GOALS if pmic_only else GOALS)[worker]
 
 
@@ -1976,10 +2007,12 @@ def _normalize_subtasks(items, *, strict=False, pmic_only=False, task_tier=""):
         need(type(items) is list and 1 <= len(items) <= 6, "请提供 1 至 6 个并行子任务。")
     elif type(items) is not list:
         return []
-    subtasks, seen = [], set()
+    subtasks, raw_waves, seen = [], [], set()
     for item in items:
+        if type(item) is dict and "wave" in item:
+            need(type(item["wave"]) is int and item["wave"] in (1, 2), "bad_subtasks")
         try:
-            need(type(item) is dict and item.keys() <= {"worker", "title", "goal"}, "子任务格式无效。")
+            need(type(item) is dict and item.keys() <= {"worker", "title", "goal", "wave"}, "子任务格式无效。")
             worker = item.get("worker")
             need(worker in PLAN_WORKERS, "子任务研发岗位无效。")
             title = plain(item.get("title"), 80)
@@ -1994,8 +2027,13 @@ def _normalize_subtasks(items, *, strict=False, pmic_only=False, task_tier=""):
             continue
         seen.add((worker, title))
         subtasks.append(dict(worker=worker, title=title, goal=goal))
+        raw_waves.append(item.get("wave", 1))
         if len(subtasks) == 6:
             break
+    waves = core_jobs.normalize_waves(["work"] * len(subtasks), raw_waves, task_tier=task_tier)
+    for subtask, wave in zip(subtasks, waves, strict=True):
+        if wave == 2:
+            subtask["wave"] = 2
     return subtasks
 
 
@@ -2027,14 +2065,32 @@ def _plan_current(value, cards, *, pmic_only=False):
     return draft
 
 
+def _wave_spec(spec):
+    """Normalize only wave so the preview, frozen seal and replay bind the same submitted fields."""
+    items = spec.get("subtasks")
+    if type(items) is not list or not any(type(s) is dict and "wave" in s for s in items):
+        return spec
+    need(1 <= len(items) <= 6 and all(type(s) is dict for s in items), "bad_subtasks")
+    waves = core_jobs.normalize_waves(["work"] * len(items), [s.get("wave", 1) for s in items],
+                                      flow=spec.get("flow", "design"), task_tier=spec.get("taskTier", ""))
+    return dict(spec, subtasks=[{k: v for k, v in s.items() if k != "wave" or wave == 2}
+                                for s, wave in zip(items, waves, strict=True)])
+
+
 # 仅识别旧草稿中完整的 M1 自动段，避免重新规划时把旧的选值要求当成工程师手写条件。
 _LEGACY_M1_ACCEPT = (
     "1. 选定主拓扑，写清支路连接与节点工作点，交付可仿真的核心器件初值表，推算值保留 2～4 位有效数字。\n"
     "2. 用 4～12 条关键算式核对一阶主指标与静态电流主账，注明单位和标称工况。\n"
     "3. 未定次级负载与寄生先给典型初值，列入【挂账假设】并注明核销阶段。"
 )
+_LEGACY_MODULE_ACCEPT = (
+    "对照任务书和 PDK DC/AC 特征，用 gm/Id 或 μCox 推导器件参数，核对配额与上下游接口。注明工况、依据和待验证项，提炼模块设计经验。"
+)
+_MODULE_BRANCH_CRITERIA = (
+    "模拟/功率支路按 gm/Id 或 μCox 推导工作点与初值，数字逻辑支路核对状态转移与同步复位时序，版图支路核对匹配与回路寄生压降。"
+)
 _ARCH_PRESET_ACCEPT = (
-    "对照任务书和 PDK DC/AC 特征，用 gm/Id 或 μCox 推导器件参数，核对配额与上下游接口。注明工况、依据和待验证项，提炼模块设计经验。",
+    f"对照任务书和 PDK DC/AC 特征，{_MODULE_BRANCH_CRITERIA}核对配额与上下游接口，注明工况、依据和待验证项，提炼模块设计经验。",
     "在同一输入输出与负载瞬态工况下输出候选架构定量对比矩阵、四本系统大账初算、首选与备选路线及淘汰依据。",
     "交付六章系统架构、四本全局总账配额表、可运行 Spectre Verilog-A 行为级闭环模型及带 phase/targets/interface 的片内模块任务书拓扑。",
 )
@@ -2043,7 +2099,8 @@ _ARCH_PRESET_ACCEPT = (
 def _manual_acceptance(previous):
     """切换阶段时只移除完整的自动验收段，保留工程师手写或改过的条件。"""
     text = "\n" + previous.replace("\r\n", "\n").replace("\r", "\n") + "\n"
-    for block in (_CORE_PLAN_ACCEPT, _DISTILL_PLAN_ACCEPT, _LEGACY_M1_ACCEPT, *_ARCH_PRESET_ACCEPT,
+    for block in (_CORE_PLAN_ACCEPT, _DISTILL_PLAN_ACCEPT, _LEGACY_M1_ACCEPT, _LEGACY_MODULE_ACCEPT, *_ARCH_PRESET_ACCEPT,
+                  *(s["accept"] for s in _PMIC_MODULE_PLANNING.values()),
                   *(s["accept"] for s in _PMIC_STAGE_PLANNING.values()),
                   *(s["accept"] for s in _PMIC_ARCH_STAGE_PLANNING.values())):
         text = text.replace("\n" + block + "\n", "\n")
@@ -2051,7 +2108,11 @@ def _manual_acceptance(previous):
 
 
 _ARCH_ROUTE_QUERY = r"架构选型|架构比选|路线比选|候选(?:系统)?架构|多架构路线|多路线比选|架构路线.{0,16}比选"
-_SYSTEM_QUERY = r"全芯片|系统|顶层|多轨|电源树|架构|行为级|verilog-?a|模块划分|反哺校准|回填调平"
+_SYSTEM_QUERY = r"全芯片|系统|顶层|多轨|电源树|架构|行为级|verilog-?a|模块划分"
+_PMIC_MULTI_RAIL_RE = re.compile(
+    r"多轨|多通道|多路(?:输出|电源|Buck|LDO|DC-DC)|电源树|上下电序列|时序仲裁|"
+    r"(?<![A-Za-z0-9_])(?:PMBus|I2C|SPI|DVS|AVS|VID)(?![A-Za-z0-9_])|"
+    r"(?:[2-9]|\d{2,})\s*路\s*(?:Buck|LDO|Boost|DC-DC|电源|输出|通道)", re.I)
 _MODULE_DESIGN = re.compile(r"开展\s*「([^」\n]+)」\s*(?:子模块设计|M[1-4]\b[^，。\n]*深化迭代)")
 _MODULE_SUFFIX = re.compile(r"\s*[·\-—]\s*子模块设计$")
 _CHANGE_PREFIX = r"(?<!不)(?<!不要)(?<!无需)(?<!不得)(?<!禁止)(?<!切勿)(?<!勿)(?<!别)(?<!莫)"
@@ -2113,7 +2174,7 @@ def _infer_pmic_tier(idea, current=None, tweak=""):
         return "module", False
     if re.search(_ARCH_ROUTE_QUERY, query, re.I):
         return "subblock_opt", True
-    if re.search(_SYSTEM_QUERY, query, re.I):
+    if re.search(_SYSTEM_QUERY, query, re.I) or _is_reconciliation_query(query):
         return "system", False
     if re.search(r"模块拆解|拆解模块|内部支路|子模块|子支路|开展「", query):
         return "module", False
@@ -2131,7 +2192,7 @@ def _plan_prompt(project, cards, notes, excerpt, idea, current, tweak, *, pmic_o
             break
         rows.append(row)
     planner = "总控分派专员" if pmic_only else "任务规划师"
-    worker_hint = "2 至 6 个并行岗位" if pmic_only else "1 至 3 个不同研发岗"
+    worker_hint = "2 至 6 个执行岗位" if pmic_only else "1 至 3 个不同研发岗"
     technical_hint = "仅调研或初步论证，不含多岗架构比选" if pmic_only else "仅调研或比较路线"
     guidance = "禁止执行、派工、批准或宣称已验证。缺少阈值时标为待确认。"
     acceptance = "accept 分条列明量化判据、极端工况和反例，最多 1400 字。"
@@ -2142,7 +2203,10 @@ def _plan_prompt(project, cards, notes, excerpt, idea, current, tweak, *, pmic_o
         if maturity_stage:
             tier, routes = _infer_pmic_tier(idea, current, tweak)
             if tier:
-                guidance += f"本轮设计保持 taskTier={tier}，保留同层级的子任务分工与来源架构版次。"
+                if tier == "system" and _system_switch(tweak):
+                    guidance += "本轮设计保持 taskTier=system 与来源架构版次，按明确指定的修订要求重新拆分系统岗位。"
+                else:
+                    guidance += f"本轮设计保持 taskTier={tier}，保留同层级的子任务分工与来源架构版次。"
                 if routes:
                     guidance += "本轮为 L1 架构路线比选，使用三个 architect。"
             stage = _PMIC_STAGE_PLANNING[maturity_stage]
@@ -2150,6 +2214,16 @@ def _plan_prompt(project, cards, notes, excerpt, idea, current, tweak, *, pmic_o
             if tier == "system" or routes:
                 stage = _PMIC_ARCH_STAGE_PLANNING.get(maturity_stage, stage)
                 guide = "L1 架构任务按以下原则设计。" + team._PMIC_SYSTEM_ARCH_THINKING
+            elif tier in ("module", "subblock_opt"):
+                _, family = _module_profile("\n".join(filter(None, (tweak, idea, current.get("task", "")))))
+                if family == "layout":
+                    if maturity_stage == "m1":
+                        stage = _PMIC_MODULE_PLANNING["layout"]
+                    guide = "版图与物理核查任务按以下原则设计。" + team._PMIC_LAYOUT_THINKING
+                elif family == "digital":
+                    if maturity_stage == "m1":
+                        stage = _PMIC_MODULE_PLANNING["digital"]
+                    guide = "数字与混合信号控制任务按以下原则设计。" + team._PMIC_DIGITAL_THINKING
             guidance += (
                 "以下阶段要求只用于 design 和 technical，distill 仅整理指定意见。"
                 f"{guide}按本轮阶段更新任务与验收，保留工程师明确指定的约束。\n"
@@ -2158,19 +2232,25 @@ def _plan_prompt(project, cards, notes, excerpt, idea, current, tweak, *, pmic_o
             if maturity_stage == "m1":
                 guidance += "\n严禁在 M1 验收条件中要求穷举全温全角 PVT 或反例证明。"
         decomposition = (
-            "flow 为 design 时，按任务范围选择 taskTier，先由 researcher 锁定边界，再拆成 2 至 6 个并行 subtasks。"
-            "每项填写 worker、唯一标题 title 和可定量复核的目标 goal。workers 按 subtasks 的顺序逐项列出 worker，保留重复岗位。\n"
-            "system 用于全芯片、多轨系统或已完成模块反哺校准顶层架构。第 1 步建立定量行为级边界契约表和可运行的 Spectre Verilog-A 行为级模型骨架，"
-            "锁定端口、增益带宽、延迟、静态电流与阈值。优先按三职能并行拆分，architect 负责顶层拓扑与闭环状态机，"
-            "rd_budget 负责四本系统总账分解（Iq、精度失调 RSS、环路带宽延迟、损耗效率与热面积），"
-            "rd_interface 负责片内模块切分、端口契约与 P1～P3 攻关批次，也可按子系统拆分。"
-            "在 L1 锁定模块定量任务书（phase、targets、interface），不越级下沉算小信号管 W/L。"
-            "反哺时对照模块实算值重调平四本总账，回代接口电容、延迟和行为模型参数。\n"
+            "flow 为 design 时，按任务范围选择 taskTier，先由 researcher 明确应用工况包络、端口和弹性配额池，再拆成 2 至 6 个 subtasks。"
+            "每项填写 worker、唯一标题 title、可定量复核的目标 goal 和整数 wave。同梯队并行，wave=2 须用全部 wave=1 交付的参数推导。"
+            "workers 按 subtasks 的顺序逐项列出 worker，保留重复岗位。\n"
+            "system 用于全芯片和多轨系统。L1 Top-Down 默认两梯队 4 物理域。wave=1 由 architect 负责功率与驱动级架构"
+            "（Gvd(s)、Ron·A/Qg/Cgg、Ri、tdrv、安全工作区），rd_budget 负责基准偏置与片内供电架构（VREF、VDD_INT），"
+            "核算四本系统总账（Iq、精度失调 RSS、环路带宽延迟、损耗效率与热面积）。"
+            "wave=2 由 architect 负责控制级与环路调制架构，根据功率级实参建立可运行的 Spectre Verilog-A 行为级模型，"
+            "rd_interface 负责保护监测与时序状态机架构，核对消隐与关断延迟是否落在安全工作区，形成 P1～P3 模块定量任务书（phase、targets、interface）。"
+            "多轨、多通道、多路输出、电源树、上下电序列、时序仲裁或 PMBus/I2C/SPI/DVS/AVS/VID 等数字接口增加第 5 域，"
+            "由 wave=2 rd_interface 负责多轨序列仲裁与数字接口架构。L1 不越级下沉算小信号管 W/L。\n"
+            "L1 Bottom-Up 模块实算反哺校准保留三岗，按 architect、rd_budget、rd_interface 顺序填 waves=[1,1,2]，"
+            "用模块实算值重调平四本总账，回代接口电容、延迟和行为模型参数。\n"
             "立项初期架构选型或多架构路线定量比选用 flow=design、taskTier=subblock_opt，"
             "由三个 architect 并行比较路线A/B/C，统一工况与四本总账判据。两类 L1 任务优先用 researcher=feasibility。\n"
-            "module 与 subblock_opt 的单模块实现按任务书分工，电路统一用 design，版图统一用 layout，同岗共享完整设计经验库。\n"
-            "module 用于单模块。第 1 步锁定内部信号流、偏置和阻抗契约，按内部小模块或子支路并行设计。\n"
-            "subblock_opt 用于小模块、局部电路、版图或波形优化。第 1 步建立瓶颈基线与统一评测标尺，"
+            "L2 module 默认两梯队 4 支路，waves=[1,1,2,2]。先导锚定主干节点电压、电流与阻抗区间。"
+            "3 个核心支路的电路统一用 design，第 4 岗按电路族选专员。基准和 LDO 选 rd_floorplan，功率驱动选 rd_interconnect，"
+            "调制与采样选 rd_budget，保护时序和数字接口选 rd_interface。版图任务前两岗的版图统一用 layout，后两岗用 rd_floorplan、rd_interconnect。\n"
+            f"{_MODULE_BRANCH_CRITERIA}\n"
+            "L1 路线比选与 L3 小模块竞标（subblock_opt）全部 wave=1。局部电路、版图或波形优化先建立瓶颈基线与统一评测标尺，"
             "由同岗分别探索不同候选优化方案（方案A、方案B、方案C 等），交独立审查定量横向比选、优中选优。\n"
             'technical 和 distill 均填 taskTier=""、subtasks=[]。\n'
         )
@@ -2196,9 +2276,40 @@ def _plan_prompt(project, cards, notes, excerpt, idea, current, tweak, *, pmic_o
     )
 
 
+_INTENT_NEGATION = (
+    r"(?:不|没|未|勿|免|非|无需|毋须|切勿|不得)"
+    r"(?:需要|要|用|必|再|做|搞|进行|开展|执行|包含|含|涉及|考虑|看|查){0,2}\s*"
+)
+_RECONCILIATION_QUERY = re.compile(
+    rf"({_INTENT_NEGATION})?"
+    r"(?:模块实算反哺(?:校准)?|反哺校准|回填调平|原配额.*?实算|实算.*?原配额)"
+)
+
+
+def _is_reconciliation_query(text):
+    # 连同否定前缀消费整个短语，避免“无需模块实算反哺校准”中的后半段再次命中。
+    return any(not match[1] for match in _RECONCILIATION_QUERY.finditer(text))
+
+
 def _reconciliation_rows(text):
-    rows = tuple(line.strip() for line in text.splitlines() if line.lstrip().startswith("• "))
-    return rows if len(rows) >= 2 or "Bottom-Up 模块实算反哺校准" in text else ()
+    if not _is_reconciliation_query(text):
+        return ()
+    return tuple(line.strip() for line in text.splitlines() if line.lstrip().startswith("• "))
+
+
+def _system_switch(tweak):
+    """Only an explicit change of recipe may replace an edited L1 grouping."""
+    request = _pmic_tier_query(tweak)
+    change = re.search(rf"{_SWITCH}\s*", request)
+    target = request[change.end():] if change else request
+    target = re.sub(r"^(?:(?:L1|系统|全芯片|正向|Top-Down|Bottom-Up)\s*)+", "", target, flags=re.I)
+    if not change and not re.fullmatch(r"反哺(?:校准)?|回填调平|模块实算反哺(?:校准)?|多轨(?:系统)?|多通道|多路输出", target):
+        return ""
+    if re.match(r"反哺|回填调平|模块实算反哺", target):
+        return "reconcile"
+    if _PMIC_MULTI_RAIL_RE.match(target):
+        return "multi"
+    return ""
 
 
 def _plan_result(data, cards, basis, source, engine, warning="", *, include=(), pmic_only=False, manual_accept=""):
@@ -2227,10 +2338,11 @@ def _plan_result(data, cards, basis, source, engine, warning="", *, include=(), 
         plan["accept"] = criteria
     if pmic_only and flow == "design":
         tier = data.get("taskTier", "")
+        if tier not in TASK_TIERS:
+            tier = "subblock_opt"
         subtasks = _normalize_subtasks(data.get("subtasks", []), pmic_only=True, task_tier=tier)
         if subtasks:
-            plan.update(subtasks=subtasks, workers=[s["worker"] for s in subtasks],
-                        taskTier=tier if tier in TASK_TIERS else "subblock_opt")
+            plan.update(subtasks=subtasks, workers=[s["worker"] for s in subtasks], taskTier=tier)
     if flow == "distill" and basis:
         warning += "整理意见不读取图纸，请在预览前移除工程参考材料。"
     return dict(
@@ -2454,19 +2566,153 @@ def _template_basis(rows, *, pmic_only=False):
     return lines
 
 
-def _tier_framing(tier, *, pmic_only, maturity_stage, routes=False):
+def _tier_framing(tier, *, pmic_only, maturity_stage, routes=False, two_wave=False):
     if pmic_only and routes:
         return team.PMIC_ROUTE_FRAME, "统一输入输出、负载与激励，明确各架构路线的四本总账限额、闭环指标和淘汰判据。"
     title, goal = _TIER_FRAMING[tier]
+    if pmic_only and two_wave and tier == "system":
+        goal = "锚定外部应用工况包络、顶层端口与弹性工作配额池，给出 Spectre Verilog-A 行为级模型骨架和总账边界。"
+    if pmic_only and two_wave and tier == "module":
+        goal = "按负载和偏置路径给出主干节点电压、电流与阻抗区间，明确硬边界和可跨支路置换的弹性工作配额池。"
     if pmic_only and tier == "subblock_opt" and maturity_stage in ("", "m1"):
         goal = "厘清瓶颈与硬约束，在统一标称工况、负载和激励下比较候选方案。"
     return title, goal
 
 
+_MODULE_FAMILIES = {
+    family: re.compile(rf"{chinese}|(?<![A-Za-z0-9_])(?:{english})(?![A-Za-z0-9_])", re.I)
+    for family, chinese, english in (
+        ("layout", "版图|布线|布局|走线|护环|过孔", "layout|DRC|LVS|PEX"),
+        ("reference", "基准|带隙|偏置|电流源", "BGR|VREF|PTAT|Bandgap|Bias"),
+        ("power", "驱动|功率|开关管|死区|自举|电荷泵", r"Charge\s*Pump|HS|LS|SW|Boot|Power|Driver|FET|LDMOS"),
+        ("pwm", "调制|斜坡|锯齿波|振荡器|电流采样|零电流", "PWM|PFM|COT|OSC|CSA|Sense|ZCD"),
+        ("digital", "寄存器|状态机|译码|序列仲裁|数字逻辑|串行协议|数字接口|跨时钟域", "I2C|SPI|PMBus|FSM|DVS|VID"),
+        ("protection", "比较器|保护|过流|过温|过压|欠压|迟滞|软启动|时序", "UVLO|OVP|OCP|OTP|POR|PG|Sequencing|Hiccup"),
+        ("amplifier", "误差放大|运放|环路|补偿", "EA|OTA|LDO"),
+    )
+}
+
+
+_LAYOUT_INTENT_RE = re.compile(
+    rf"({_INTENT_NEGATION})"
+    r"(?:版图|布线|布局|走线|护环|过孔|寄生|匹配|金属|(?<![A-Za-z0-9_])(?:layout|DRC|LVS|PEX)(?![A-Za-z0-9_]))"
+    r"|(版图|布线|布局|走线|护环|过孔|(?<![A-Za-z0-9_])(?:layout|DRC|LVS|PEX)(?![A-Za-z0-9_]))",
+    re.I,
+)
+_LAYOUT_OPT_INTENT_RE = re.compile(
+    rf"({_INTENT_NEGATION})"
+    r"(?:版图|布线|布局|走线|护环|过孔|寄生|匹配|金属|(?<![A-Za-z0-9_])(?:layout|DRC|LVS|PEX)(?![A-Za-z0-9_]))"
+    r"|(版图|布线|布局|走线|护环|过孔|寄生|匹配|金属|(?<![A-Za-z0-9_])(?:layout|DRC|LVS|PEX)(?![A-Za-z0-9_]))",
+    re.I,
+)
+
+
+def _has_layout_intent(text, *, include_opt_terms=False):
+    pattern = _LAYOUT_OPT_INTENT_RE if include_opt_terms else _LAYOUT_INTENT_RE
+    return any(bool(m[2]) and not m[1] for m in pattern.finditer(text or ""))
+
+
+def _module_profile(query):
+    """An explicit layout task wins. For circuits the module name takes priority over related signals."""
+    query = _pmic_task_heading(query)
+    match = (_MODULE_DESIGN.search(query) or re.search(r"「([^」\n]+)」", query)
+             or re.search(r"(?:模块名称|模块名|模块|moduleName)\s*[:：=]\s*([^\n，。；,;]+)", query, re.I)
+             or re.search(r"根据材料 (.+?) V\d+ · r\d+", query))
+    name = _MODULE_SUFFIX.sub("", match[1].strip()) if match else ""
+    if _has_layout_intent(query):
+        return name, "layout"
+    for topic in (name, query):
+        for family, pattern in _MODULE_FAMILIES.items():
+            if family == "layout" and topic is query:
+                continue
+            if pattern.search(topic):
+                return name, family
+    return name, "analog"
+
+
+def _module_subtasks(query, layout=False):
+    name, family = _module_profile(query)
+    label = f"「{name[:42]}」" if name else ""
+    if layout or family == "layout":
+        parts = [
+            ("layout", "器件布局与匹配", "标明器件分组、对称轴和电流方向，核算阵列面积、热源位置与梯度误差。"),
+            ("layout", "关键网络与供电布线", "沿主电流和回流路径核算走线寄生、IR-Drop、电流密度与过孔裕量。"),
+            ("rd_floorplan", "匹配对称规划与热梯度隔离核查", "用阵列位置和热源分布核查共质心、等温线、护环及敏感节点隔离。"),
+            ("rd_interconnect", "关键互连与供电回路寄生核查", "按实际回流路径复算电感和压降，核对开尔文引出、过孔分流及耦合噪声。"),
+        ]
+    elif family == "reference":
+        parts = [
+            ("design", "核心基准核与温漂曲率支路", "推导基准电压与温度系数的抵消条件，量化曲率、失配和修调后的精度裕量。"),
+            ("design", "启动与电源抑制隔离支路", "校核慢上电和低温启动，量化启动时间、退出漏电与各频段 PSRR。"),
+            ("design", "多路偏置电流镜像分配支路", "用基准工作点和启动电流核算镜像比、输出顺从范围、失配及 Iq 合计。"),
+            ("rd_floorplan", "匹配对称规划与热梯度隔离核查", "由电流密度比和温漂灵敏度核查共质心、等温线和应力隔离，量化残余失配。"),
+        ]
+    elif family == "power":
+        parts = [
+            ("design", "主功率管导通与开关损耗支路", "依据耐压、导通电阻和栅电荷曲线核算导通与开关损耗，给出 SOA 窗口。"),
+            ("design", "高低侧电平移位与防直通死区支路", "核算自举供电、电平和传播偏差，给出死区上下限与体二极管续流损耗。"),
+            ("design", "栅极峰值拉灌驱动与寄生振铃抑制支路", "用栅电荷与死区推导拉灌电流和边沿时间，核对过冲、直通和振铃裕量。"),
+            ("rd_interconnect", "大电流功率回路寄生与SW/PGND压降核查", "用电流边沿与回路寄生复算地弹、压降和过冲，核对开尔文回流与电流密度。"),
+        ]
+    elif family == "pwm":
+        parts = [
+            ("design", "斜坡与电流采样核心", "根据采样增益和开关周期推导斜坡幅值、斜率补偿与采样带宽。"),
+            ("design", "调制比较与脉冲逻辑", "核算翻转阈值、过驱动延迟、最小脉宽与复位次序。"),
+            ("design", "模式切换与占空比边界", "用斜率和比较延迟求极限占空比、跳脉冲边界和模式切换迟滞。"),
+            ("rd_budget", "传播延迟、失调抖动与翻转阈值预算核查", "把失调和噪声按输入斜率折算为时间抖动，叠加传播延迟核查脉宽裕量。"),
+        ]
+    elif family == "protection":
+        parts = [
+            ("design", "采样检测前端与迟滞比较支路", "核算采样比、失调和迟滞窗口，给出最坏触发与释放点。"),
+            ("design", "抗毛刺消隐滤波与参考阈值支路", "按噪声和瞬态幅值核算消隐时间、滤波延迟和漏检风险。"),
+            ("design", "故障仲裁锁存与上下电握手支路", "用触发窗口和消隐延迟安排故障优先级、锁存释放与重试，核对带载恢复时序。"),
+            ("rd_interface", "跨压域故障握手、毛刺抗扰与时序边界核查", "沿检测至关断路径累计延迟，对照 SOA 核查窄毛刺、欠压及掉电默认态。"),
+        ]
+    elif family == "digital":
+        parts = [
+            ("design", "状态机与控制主路径", "列明转移条件、优先级和安全态，核算响应周期与超时上限。"),
+            ("design", "寄存器映射与译码", "列明地址、位宽、复位值及写入生效时点，核对互斥命令和非法码。"),
+            ("design", "跨时钟域同步与复位毛刺防护", "按控制周期与写入时点设计同步握手，核对脉宽、亚稳态与复位释放次序。"),
+            ("rd_interface", "数模控制接口电平、同步时序与异常默认值核查", "按译码和状态转移表核对电平、建立保持时间、掉电隔离与异常默认值。"),
+        ]
+    else:
+        if family == "amplifier":
+            parts = [
+                ("design", "输入采样与核心放大/比较通路", "按输入共模和源阻抗核算采样误差、增益、失调和噪声。"),
+                ("design", "输出驱动缓冲与摆幅钳位级", "按扇出与负载核算输出摆幅、调整管压差、带载摆率和过载恢复。"),
+                ("design", "偏置电流镜与零极点补偿支路", "用上下游 gm、ro 和节点负载定位极零点，核算交越频率与相位裕度。"),
+            ]
+        else:
+            parts = [
+                ("design", "核心主信号与工作点通路", "沿主信号路径标注关键节点，核对直流工作点、信号摆幅与输入输出阻抗。"),
+                ("design", "驱动缓冲与限流钳位支路", "对照负载范围核算驱动电流、缓冲延迟、钳位阈值与限流恢复边界。"),
+                ("design", "偏置分配与频率补偿/隔离支路", "按工作点分配偏置电流，核查高阻节点寄生、补偿零极点与支路间隔离裕量。"),
+            ]
+        parts.append(("rd_floorplan", "功率调整与敏感差分对布局对称及寄生耦合核查",
+                      "用节点阻抗、摆幅与热源位置估算寄生耦合和差分失配，核查反馈取样路径。"))
+    return [dict(worker=worker, title=f"子支路{i}：{label}{title}", goal=label + goal,
+                 **({"wave": 2} if i > 2 else {}))
+            for i, (worker, title, goal) in enumerate(parts, 1)]
+
+
 def _template_subtasks(query, *, maturity_stage="", current=None, tweak=""):
     tier, routes = _infer_pmic_tier(query, current, tweak)
-    if current and current.get("subtasks") and _draft_tier(current) == (tier, routes):
+    switch = _system_switch(tweak) if tier == "system" else ""
+    if not switch and current and current.get("subtasks") and _draft_tier(current) == (tier, routes):
         return tier, current["subtasks"]
+    if tier == "system" and not switch:
+        context = "\n".join((tweak, query, (current or {}).get("task", "")))
+        if _is_reconciliation_query(context):
+            switch = "reconcile"
+    if switch == "reconcile":
+        return "system", [
+            dict(worker="architect", title="顶层拓扑、闭环传递与工作模态架构",
+                 goal="将已完成模块实算值回代 Verilog-A 行为模型，核算闭环传递、稳定性与状态机时序。"),
+            dict(worker="rd_budget", title="全局四本总账分解（Iq / 精度 / 带宽延迟 / 损耗）",
+                 goal="分解 Iq、精度失调 RSS、环路带宽与传播延迟、损耗效率与热面积四本总账，按模块实算值与原配额差值调平余量。"),
+            dict(worker="rd_interface", title="片内模块切分、端口契约与研发批次（P1~P3）", wave=2,
+                 goal="按回代结果与总账余量核对电平、阻抗、扇出电容和延迟，更新任务书 phase、targets、interface。"),
+        ]
     if routes:
         return "subblock_opt", [
             dict(worker="architect", title="路线A：瞬态响应与带宽优先架构",
@@ -2477,26 +2723,24 @@ def _template_subtasks(query, *, maturity_stage="", current=None, tweak=""):
                  goal="量化外围容差、稳定性、热与 SOA 裕量，比较外围数量、芯片面积与损耗的取舍。"),
         ]
     if tier == "system":
-        return "system", [
-            dict(worker="architect", title="顶层拓扑、闭环传递与工作模态架构",
-                 goal="选择控制与功率拓扑，核算闭环传递、稳定性与状态机时序，将已完成模块实算值回代 Verilog-A 行为模型。"),
-            dict(worker="rd_budget", title="全局四本总账分解（Iq / 精度 / 带宽延迟 / 损耗）",
-                 goal="分解 Iq、精度失调 RSS、环路带宽与传播延迟、损耗效率与热面积四本总账，按模块实算值与原配额差值调平余量。"),
-            dict(worker="rd_interface", title="片内模块切分、端口契约与研发批次（P1~P3）",
-                 goal="逐模块分配定量指标与功耗配额，核对电平、阻抗、扇出电容和延迟，填写任务书 phase、targets、interface。"),
+        parts = [
+            dict(worker="architect", title="功率与驱动级架构",
+                 goal="按工况推导功率级 Gvd(s) 极零点、Ron·A/Qg/Cgg、采样增益 Ri、驱动延迟 tdrv 和 SOA 窗口。"),
+            dict(worker="rd_budget", title="基准偏置与片内供电架构",
+                 goal="推导 VREF 容差和 VDD_INT 带载上限，核算 Iq、精度失调 RSS、带宽延迟、损耗与热四本总账及余量。"),
+            dict(worker="architect", title="控制级与环路调制架构", wave=2,
+                 goal="用 Gvd(s)、Cgg、Ri、tdrv 和 VDD_INT 实参设计调制与补偿，核算相位裕度并回代 Spectre Verilog-A，量化跨域参数/配额调优建议。"),
+            dict(worker="rd_interface", title="保护监测与时序状态机架构", wave=2,
+                 goal="用 SOA、tdrv 和 VREF 推导 UVLO/OVP/OCP/OTP 与状态机，验证 LEB 消隐加关断延迟小于 SOA 允许时间，填写 P1～P3 任务书 phase、targets、interface。"),
         ]
+        if switch == "multi" or _PMIC_MULTI_RAIL_RE.search(f"{tweak}\n{query}"):
+            parts.append(dict(worker="rd_interface", title="多轨序列仲裁与数字接口架构", wave=2,
+                              goal="用供电带载上限和各轨启动电流安排上电、掉电与故障仲裁，核对数字接口时序、默认值及跨轨反灌风险。"))
+        return tier, parts
     query = _pmic_tier_query(tweak) + "\n" + _pmic_tier_query(query)
-    layout = re.search(r"版图|layout|寄生|过孔|匹配|金属|PEX|DRC|LVS", query, re.I)
     if tier == "module":
-        worker = "layout" if layout else "design"
-        return "module", [
-            dict(worker=worker, title="子支路1：核心主信号与工作点通路",
-                 goal="沿主信号路径标注关键节点，核对直流工作点、信号摆幅与输入输出阻抗。"),
-            dict(worker=worker, title="子支路2：驱动缓冲与限流钳位支路",
-                 goal="对照负载范围核算驱动电流、缓冲延迟、钳位阈值与限流恢复边界。"),
-            dict(worker=worker, title="子支路3：偏置分配与频率补偿/隔离支路",
-                 goal="分配偏置电流，核查高阻节点寄生、补偿零极点与支路间耦合隔离裕量。"),
-        ]
+        return tier, _module_subtasks(query)
+    layout = _has_layout_intent(query, include_opt_terms=True)
     preset = "layout" if layout else "waveform" if re.search(r"波形|waveform", query, re.I) else "circuit"
     schemes = core_demand.optimization_subtasks(preset)
     if preset == "circuit" and maturity_stage in ("", "m1"):
@@ -2563,8 +2807,12 @@ def _check_pmic_plan_scope(plan, intent, flow, current, tweak, *, requested_flow
         returned = _MODULE_DESIGN.search(_pmic_task_heading(plan["task"]))
         need(returned and _MODULE_SUFFIX.sub("", returned[1].strip()) == _MODULE_SUFFIX.sub("", module[1].strip()),
              "规划模型改变了主设计模块。")
-    if current.get("subtasks") and _draft_tier(current) == (tier, routes):
-        before, after = ([(s["worker"], s["title"]) for s in d["subtasks"]] for d in (current, plan))
+    if tier == "system" and _system_switch(tweak):
+        _, expected = _template_subtasks(intent, current=current, tweak=tweak)
+        need([(s["worker"], s.get("wave", 1)) for s in plan["subtasks"]] ==
+             [(s["worker"], s.get("wave", 1)) for s in expected], "规划模型未按要求切换系统分工。")
+    elif current.get("subtasks") and _draft_tier(current) == (tier, routes):
+        before, after = ([(s["worker"], s["title"], s.get("wave", 1)) for s in d["subtasks"]] for d in (current, plan))
         need(before == after, "规划模型改变了已有子任务分工。")
     elif routes:
         need(len(plan["workers"]) == 3, "架构路线比选须包含三条路线。")
@@ -2593,6 +2841,16 @@ def _template_plan(project, cards, notes, rows, intent, flow, current, tweak, *,
         if topic == "system" or route_study:
             researcher = current.get("researcher", "feasibility")
             stage = _PMIC_ARCH_STAGE_PLANNING.get(maturity_stage or "m1", stage)
+        elif tier == "module" and workers:
+            if all(worker in team._PMIC_LAYOUT_ROLES for worker in workers):
+                specialty = _PMIC_MODULE_PLANNING["layout"]
+            elif _module_profile(_pmic_tier_query(tweak) + "\n" + _pmic_tier_query(intent))[1] == "digital":
+                specialty = _PMIC_MODULE_PLANNING["digital"]
+            else:
+                specialty = None
+            if specialty:
+                stage = (specialty if maturity_stage in ("", "m1") else
+                         dict(stage, accept=specialty["accept"] + "\n" + stage["accept"]))
     else:
         matches = [role for role, (pattern, _) in specialties.items() if re.search(pattern, query, re.I)]
         workers = _plan_workers([*matches, *current.get("workers", []), "design"], pmic_only=False)
@@ -2611,8 +2869,10 @@ def _template_plan(project, cards, notes, rows, intent, flow, current, tweak, *,
         focus = ["列出候选路线，在同一假设与工况下对比关键指标、代价及失效边界。"]
         delivery = "交付路线对照表、证据出处、未决假设及区分方案的最小验证步骤。"
     elif pmic_only:
-        framing, goal = _tier_framing(tier, pmic_only=True, maturity_stage=maturity_stage, routes=routes)
-        rationale = f"先完成{framing}，再并行开展 {len(subtasks)} 项设计并独立复核。"
+        two_wave = any(s.get("wave") == 2 for s in subtasks)
+        framing, goal = _tier_framing(tier, pmic_only=True, maturity_stage=maturity_stage, routes=routes, two_wave=two_wave)
+        execution = "分两梯队开展" if two_wave else "并行开展"
+        rationale = f"先完成{framing}，再{execution} {len(subtasks)} 项设计并独立复核。"
         # 已编辑的六个子任务可能超过任务正文上限。长目标保留在各自的子任务中。
         details = [s["title"] + "。" + s["goal"] for s in subtasks]
         if sum(map(len, details)) > 1200:
@@ -3484,8 +3744,10 @@ class CoreService:
                 sources.append(card)
         return False
 
-    def _cited_runs(self, pid, text, *, check_materials=False):
+    def _cited_runs(self, pid, text, *, drill=None, check_materials=False):
         cited = list(dict.fromkeys(_RUN_EVIDENCE.findall(text or "")))
+        if drill and drill["runId"] not in cited:
+            cited.append(drill["runId"])
         bad_material = False
         if materials := list(dict.fromkeys(_MATERIAL_EVIDENCE.findall(text or ""))):
             known = {
@@ -3507,20 +3769,45 @@ class CoreService:
                         cited.append(run_id)
         return (cited, bad_material) if check_materials else cited
 
-    def _run_arch_revs(self, pid, run_id):
-        """Gather the frozen parent and all cited versions, including copied run evidence."""
-        parents = set()
-        for key in self.desk._core_groups.get(run_id, ()):
-            step = self.desk.rows[key]
-            if step["coreProject"] != pid:
+    def _run_citation_closure(self, pid, run_id):
+        """Traverse coreSourceDrill and copied run/material citations with cycle protection."""
+        visited, parents, refs = [], set(), []
+        invalid = False
+        queue = [run_id] if run_id else []
+        seen = set(queue)
+        required = set()
+        while queue:
+            current = queue.pop(0)
+            ids = self.desk._core_groups.get(current)
+            if not ids:
+                if current in required:
+                    invalid = True
                 continue
-            text = _arch_task_text(step)
-            parents.update(_arch_revisions(text, _frozen_arch_source(step)))
-            for source in self._cited_runs(pid, text):
-                ids = self.desk._core_groups.get(source)
-                if ids and (first := self.desk.rows[ids[0]])["coreProject"] == pid:
-                    parents.update(_arch_revisions(_arch_task_text(first), _frozen_arch_source(first)))
-        return parents
+            steps = [self.desk.rows[key] for key in ids if key in self.desk.rows]
+            if not steps or any(step.get("coreProject") != pid for step in steps):
+                invalid = True
+                continue
+            visited.append(current)
+            for step in steps:
+                refs.extend(core_jobs.refs(step))
+                refs.extend(core_jobs.question_refs(step))
+                text = _arch_task_text(step)
+                parents.update(_arch_revisions(text, _frozen_arch_source(step)))
+                drill = step.get("coreSourceDrill")
+                if drill:
+                    required.add(drill["runId"])
+                cited, bad_mat = self._cited_runs(pid, text, drill=drill, check_materials=True)
+                if bad_mat:
+                    invalid = True
+                for nxt in cited:
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        queue.append(nxt)
+        return visited, parents, refs, invalid
+
+    def _run_arch_revs(self, pid, run_id):
+        """Gather the frozen parent and all transitively cited versions."""
+        return self._run_citation_closure(pid, run_id)[1]
 
     def _restricted_arch_revs(self, view, versions, codes):
         """A card can have one direct revision per version. Its older pins live on the parents."""
@@ -3528,11 +3815,23 @@ class CoreService:
             return set()
         pid = view["project"]["id"]
         heads = {c["id"]: c for c in view["cards"]}
-        pins = {(r["id"], r["rev"]) for v in versions for r in v["refs"]
+        closures = {
+            rid: self._run_citation_closure(pid, rid)
+            for rid in {v["runId"] for v in versions if v.get("runId")}
+        }
+        all_refs = [r for v in versions for r in v["refs"]]
+        for _, _, run_refs, _ in closures.values():
+            all_refs.extend(run_refs)
+        pins = {(r["id"], r["rev"]) for r in all_refs
                 if r["id"] in heads and heads[r["id"]]["rev"] != r["rev"]}
         history = self.store.batch_card_revisions(pid, pins, heads=heads) if pins else {}
-        restricted = {v["rev"] for v in versions
-                      if self._private_references(pid, v["refs"], codes, heads=heads, history=history)}
+        restricted = set()
+        for v in versions:
+            _, _, run_refs, invalid = closures.get(v.get("runId"), ((), (), (), False))
+            if (invalid
+                    or self._private_references(pid, v["refs"], codes, heads=heads, history=history)
+                    or self._private_references(pid, run_refs, codes, heads=heads, history=history)):
+                restricted.add(v["rev"])
         if not restricted:
             return restricted
         # Manual edits store their exact base in the private source key. Keep user reasons,
@@ -3543,18 +3842,14 @@ class CoreService:
                 (pid, _MANUAL_ARCH_BASE + "[0-9]*|*"))}
         # Versions are append-only. Parents are always older, so one forward pass covers
         # arbitrary depth and cannot create cycles from references to future revisions.
-        by_run = {}
         for version in sorted(versions, key=lambda v: v["rev"]):
             rev, run_id = version["rev"], version["runId"]
             if rev in restricted:
                 continue
             if bases.get(rev) in restricted:
                 restricted.add(rev)
-            elif run_id:
-                if run_id not in by_run:
-                    by_run[run_id] = self._run_arch_revs(pid, run_id)
-                if any(parent < rev and parent in restricted for parent in by_run[run_id]):
-                    restricted.add(rev)
+            elif run_id and any(parent < rev and parent in restricted for parent in closures[run_id][1]):
+                restricted.add(rev)
         return restricted
 
     def _architecture_receipt_visibility(self, pid, receipt):
@@ -4004,7 +4299,8 @@ class CoreService:
             paths = self._project_arch_paths(meta["coreProject"])
             blockers = []
             self._module_architecture(view, task.get("coreFlow"), "", local_codes, _arch_task_text(task),
-                                      blockers=blockers, pin=_frozen_arch_source(task), extra_paths=paths)
+                                      blockers=blockers, pin=_frozen_arch_source(task), extra_paths=paths,
+                                      drill=task.get("coreSourceDrill"))
             if blockers:
                 return blockers[0]
             if _private_arch_material(task.get("coreContext"), paths):
@@ -4165,6 +4461,18 @@ class CoreService:
                 return self._milestone_text(_SENTENCE_END.split(line, 1)[0], 119, raw)
         return ""
 
+    def _report_result(self, task):
+        """Requeued reviews keep their old result in history, outside the current report."""
+        result = current_result(task) or {}
+        if result and task.get("phase") in ("check", "summary"):
+            if task["state"] not in ("done", "review", "approved"):
+                return {}
+            versions = self.desk._versions(task)
+            if (task.get("reviewedVersions", result.get("reviewedVersions")) not in (None, versions)
+                    or result.get("source_versions") not in (None, versions)):
+                return {}
+        return result
+
     def _report_summary(self, task, result, report_cache):
         text = result.get("text", "")
         key = task["id"], result.get("version"), digest(text)
@@ -4180,7 +4488,7 @@ class CoreService:
         brief = next_step = ""
         for row in reversed(run["steps"]):
             task = self.desk.rows[row["id"]]
-            result = current_result(task) or {}
+            result = self._report_result(task)
             text = result.get("text")
             if isinstance(text, str) and text.strip():
                 _, brief = self._report_summary(task, result, report_cache)
@@ -4271,7 +4579,10 @@ class CoreService:
                     entry["details"].append(detail)
 
         for m in members:
-            if m["phase"] in ("check", "summary"):
+            res = current_result(m)
+            reviewed = m.get("reviewedVersions", (res or {}).get("reviewedVersions"))
+            versions_current = reviewed is None or reviewed == self.desk._versions(m)
+            if m["phase"] in ("check", "summary") and versions_current:
                 for key, reason in (m.get("pendingFixes") or {}).items():
                     if key in by_id and isinstance(reason, str):
                         add(by_id[key], reason)
@@ -4281,7 +4592,10 @@ class CoreService:
                     add(m, _calculation_detail(row), row)
                 if not failed:
                     add(m, "算式尚未通过复算，请核对原始输入。")
-            if m["phase"] in ("summary", "manual") and (decision := _task_needs_decision(m)):
+            if (m["phase"] in ("summary", "manual") and m["state"] in ("done", "review")
+                    and versions_current
+                    and (not res or res.get("source_versions") in (None, self.desk._versions(m)))
+                    and (decision := _task_needs_decision(m))):
                 if not (m.get("open_findings") and decision == "仍有未决缺陷，请先修订并独立复核。"):
                     add(m, decision, force_major=True)
         out = []
@@ -4324,7 +4638,7 @@ class CoreService:
         reports = []
         explicit = review = ""
         for row, m in zip(run["steps"], members):
-            result = current_result(m) or {}
+            result = self._report_result(m)
             delivered += bool(result)
             checks = result.get("checks") or []
             text = result.get("text", "")
@@ -4344,7 +4658,7 @@ class CoreService:
         completed = [f"已交付 {delivered}/{len(members)} 步", arithmetic]
         if titles:
             completed.append(f"已备好 {len(titles)} 张候选经验卡")
-        elif run["deliveryTarget"] == "architecture" and current_result(final):
+        elif run["deliveryTarget"] == "architecture" and self._report_result(final):
             completed.append("已生成项目架构稿")
         blockers = self._decision_blockers(members, review)
         busy = self._decision_busy(members)
@@ -4500,6 +4814,19 @@ class CoreService:
                 if c["state"] != "retired" and c.get("library", "project") == "project"
                 and c.get("projectId", pid) == pid
             )
+        restricted_runs = set()
+        if self.pmic_only and groups:
+            full_heads = {c["id"]: c for c in view["cards"]}
+            closures = {key: self._run_citation_closure(pid, key) for key in groups}
+            all_refs = [r for _, _, run_refs, _ in closures.values() for r in run_refs]
+            pins = {(r["id"], r["rev"]) for r in all_refs
+                    if r["id"] in full_heads and full_heads[r["id"]]["rev"] != r["rev"]}
+            history = self.store.batch_card_revisions(pid, pins, heads=full_heads) if pins else {}
+            for key, (_, parent_revs, run_refs, invalid) in closures.items():
+                if (invalid
+                        or any(rev in restricted_revs for rev in parent_revs)
+                        or self._private_references(pid, run_refs, local_codes, heads=full_heads, history=history)):
+                    restricted_runs.add(key)
         out = []
         for key, rows in groups.items():
             rows.sort(key=lambda r: r["coreStep"])
@@ -4513,9 +4840,7 @@ class CoreService:
             )
             reasons = []
             source = _frozen_arch_source(first) if self.pmic_only else {}
-            restricted = self.pmic_only and (
-                any(rev in restricted_revs for rev in _arch_revisions(_arch_task_text(first), source))
-                or any(ref["id"] in local_ids for row in rows for ref in core_jobs.refs(row)))
+            restricted = key in restricted_runs if self.pmic_only else False
             if restricted:
                 reasons.append("作业或来源架构引用仅限本机或不可用的依据，禁止外发。")
             for row in rows:
@@ -4564,6 +4889,8 @@ class CoreService:
             )
             if self.pmic_only:
                 out[-1].update(source)
+                if first.get("coreSourceDrill"):
+                    out[-1]["sourceDrill"] = dict(first["coreSourceDrill"])
                 if restricted:
                     out[-1]["localOnly"] = True
                 members = [self.desk.rows[r["id"]] for r in rows]
@@ -4618,7 +4945,7 @@ class CoreService:
                     (s["coreTarget"] for s in steps if s.get("coreTarget")), "")
                 brief = ""
                 for step in sorted(reversed(steps), key=updated, reverse=True):
-                    result = current_result(step) or {}
+                    result = self._report_result(step)
                     text = result.get("text")
                     if isinstance(text, str) and text.strip():
                         _, brief = self._report_summary(step, result, report_cache)
@@ -6401,6 +6728,7 @@ class CoreService:
             if self.pmic_only:
                 self._module_architecture(latest, flow, "", self._project_pdk_guard(pid)[1], arch_input,
                                           blockers=problems, pin=_arch_pin(sources),
+                                          drill=sources.get("sourceDrill"),
                                           extra_paths=self._project_arch_paths(pid))
                 if not self._verdict_matches(pid, sources.get("sourceVerdict")):
                     problems.append(_VERDICT_CHANGED)
@@ -6508,8 +6836,14 @@ class CoreService:
         subtasks = []
         if d.get("subtasks"):
             need(flow == "design", "仅设计流程可设置子任务")
-            tier = task_tier or ("system" if self.pmic_only and target == "architecture" else "")
-            subtasks = _normalize_subtasks(d["subtasks"], strict=True, pmic_only=self.pmic_only, task_tier=tier)
+            if self.pmic_only and not task_tier and target == "architecture":
+                task_tier = "system"
+            if not self.pmic_only and type(d["subtasks"]) is list:
+                need(not any(type(s) is dict and "wave" in s for s in d["subtasks"]), "子任务格式无效。")
+            subtasks = _normalize_subtasks(d["subtasks"], strict=True, pmic_only=self.pmic_only, task_tier=task_tier)
+            if self.pmic_only and not task_tier:
+                # 全标为第二梯队的草稿在归一后仍是单梯队，先导不算第一梯队。
+                task_tier = "module" if any(s.get("wave") == 2 for s in subtasks) else "subblock_opt"
             workers = [s["worker"] for s in subtasks]
         else:
             workers = d.get("workers", ["design", "layout"] if flow == "design" else [])
@@ -6526,7 +6860,32 @@ class CoreService:
             stages = core_jobs.order(flow, roles, target, subtasks=[s["title"] for s in subtasks])
         else:
             stages = core_jobs.order(flow, roles, target)
-        return pid, task, accept, flow, roles, stages, task_tier, subtasks
+        routes = self.pmic_only and _architecture_routes(task_tier, [s["worker"] for s in subtasks])
+        goal_tier = task_tier or ("system" if flow == "design" and target == "architecture" else "")
+        steps = []
+        for i, (worker, phase) in enumerate(zip(roles, stages, strict=True)):
+            goal = DISTILL if flow == "distill" else _default_goal(worker, self.pmic_only, goal_tier)
+            step = dict(worker=worker, phase="summary" if phase == "manual" else phase, goal=goal)
+            if i == 0 and task_tier:
+                step["subtask"], step["goal"] = _tier_framing(
+                    task_tier, pmic_only=self.pmic_only, maturity_stage=stage, routes=routes,
+                    two_wave=any(s.get("wave") == 2 for s in subtasks))
+            elif 1 <= i <= len(subtasks):
+                item = subtasks[i - 1]
+                step.update(subtask=item["title"], goal=item["goal"])
+                if item.get("wave") == 2:
+                    step["wave"] = 2
+            elif worker == "tech_challenge" and task_tier == "subblock_opt":
+                if routes:
+                    step["subtask"] = team.PMIC_ROUTE_REVIEW
+                step["goal"] = "独立复算各候选方案 aw-calc 与物理边界，淘汰越界方案，输出《多方案定量横向比选与优中选优报告》供工程师拍板。"
+            elif routes and worker == "knowledge" and target == "cards":
+                # 汇总岗没有并行 peers，随冻结工作包保留本次架构路线比选的身份。
+                step["subtask"] = team.PMIC_ROUTE_REVIEW
+            steps.append(step)
+        if self.pmic_only:
+            steps = core_jobs.validate_steps(flow, steps, roles, task_tier=task_tier)
+        return pid, task, accept, flow, roles, stages, task_tier, steps
 
     def _grants(self, d):
         if "systemRoots" not in d:
@@ -6688,7 +7047,7 @@ class CoreService:
             return ""
 
     def _module_architecture(self, view, flow, task_tier, local_codes, task_text="", *,
-                             blockers=None, pin=None, extra_paths=()):
+                             blockers=None, pin=None, drill=None, extra_paths=()):
         """Bind the first named revision and check all cited versions before sending copied text."""
         if not self.pmic_only:
             return
@@ -6710,16 +7069,33 @@ class CoreService:
                                   for c in view["cards"]):
             blockers.append("反哺经验卡仅限本机，请重新核对交付。")
             return
-        cited_runs, bad_material = self._cited_runs(pid, task_text, check_materials=True)
+        cited_runs, bad_material = self._cited_runs(pid, task_text, drill=drill, check_materials=True)
+        seen_runs = set(cited_runs)
+        required_drills = {drill["runId"]} if drill else set()
         for run_id in cited_runs:
             ids = self.desk._core_groups.get(run_id)
             if not ids:
+                if run_id in required_drills:
+                    blockers.append("下钻来源作业不可用，请返回原作业重新核对。")
+                    return
                 continue
             first = self.desk.rows[ids[0]]
-            refs = [ref for key in ids for ref in core_jobs.refs(self.desk.rows[key])]
+            refs = [ref for key in ids
+                    for ref in (*core_jobs.refs(self.desk.rows[key]), *core_jobs.question_refs(self.desk.rows[key]))]
             if first["coreProject"] != pid or self._private_references(pid, refs, local_codes, view["cards"]):
                 blockers.append("反哺作业含仅限本机或不可用的依据，请重新核对交付。")
                 return
+            parent_drill = first.get("coreSourceDrill")
+            if parent_drill:
+                required_drills.add(parent_drill["runId"])
+            for sub_id, sub_bad in [self._cited_runs(pid, _arch_task_text(first), drill=parent_drill,
+                                                     check_materials=True)]:
+                if sub_bad:
+                    bad_material = True
+                for next_run in sub_id:
+                    if next_run not in seen_runs:
+                        seen_runs.add(next_run)
+                        cited_runs.append(next_run)
             for rev in _arch_revisions(_arch_task_text(first), _frozen_arch_source(first)):
                 if rev not in revisions:
                     revisions.append(rev)
@@ -6787,7 +7163,7 @@ class CoreService:
     def preview(self, d, *, grants=None, _dispatch=False):
         with self.desk.lock:
             self._ensure_task_access(d.get("projectId") if type(d) is dict else None)
-            pid, task, accept, flow, roles, stages, task_tier, subtasks = self._choose(d)
+            pid, task, accept, flow, roles, stages, task_tier, planned = self._choose(d)
         self.router.protect(d, allow_unreadable=True)
         if grants is None:
             grants = self._grants(d)
@@ -6800,14 +7176,52 @@ class CoreService:
             blockers = []
             sources = _task_sources(d) if self.pmic_only else {}
             pin = _arch_pin(sources, task_tier)
+            drill = sources.get("sourceDrill")
             paths = self._project_arch_paths(pid)
-            text = "\n".join([task, accept, *(s[k] for s in subtasks for k in ("title", "goal"))])
+            text = "\n".join([task, accept, *(s[k] for s in planned[1:] if s["phase"] == "work" and "subtask" in s
+                                              for k in ("subtask", "goal"))])
             bound_arch = self._module_architecture(view, flow, task_tier, local_codes, text, blockers=blockers,
-                                                    pin=pin, extra_paths=paths)
-            warnings = []
-            if self.pmic_only and (cited := set(self._cited_runs(pid, task))):
+                                                    pin=pin, drill=drill, extra_paths=paths)
+            warnings, digests = [], {}
+            confirm_required = False
+            if self.pmic_only and (cited := self._cited_runs(pid, text, drill=drill)):
+                # 同一草稿可引用多轮、多个支路。摘录时的版次早于首次预览，须按所属作业分别核对。
+                drill_refs = collections.defaultdict(list)
+                if drill:
+                    drill_refs[drill["runId"]].append((drill["stepId"], str(drill["stepRev"]), str(drill["frameRev"])))
+                for run_id, step_id, step_ver, frame_ver in _DRILL_EVIDENCE.findall(text):
+                    drill_refs[run_id].append((step_id, step_ver, frame_ver))
+                # Bind the same evidence checked above, including steps awaiting a replacement result.
+                for run_id in cited:
+                    ids = self.desk._core_groups.get(run_id)
+                    if not ids or self.desk.rows[ids[0]]["coreProject"] != pid:
+                        continue
+                    evidence = []
+                    unfinished = False
+                    for key in ids:
+                        member = self.desk.rows[key]
+                        latest = current_result(member)
+                        evidence.append((key, member["state"], latest["version"] if latest else 0,
+                                         digest(latest["text"]) if latest else ""))
+                        if member["phase"] in ("frame", "work") and (
+                                member["state"] not in ("done", "review", "approved") or not latest):
+                            unfinished = True
+                    refs = drill_refs.get(run_id)
+                    if refs:
+                        versions = {key: str(version) for key, _, version, _ in evidence}
+                        if unfinished or any(
+                            versions.get(step_id) != (step_ver.lstrip("0") or "0")
+                            or (frame_ver and versions[ids[0]] != (frame_ver.lstrip("0") or "0"))
+                            for step_id, step_ver, frame_ver in refs
+                        ):
+                            confirm_required = True
+                            warnings.append(f"所引用的源作业步骤版次已变化或正在重算，请核对草稿摘录是否需按新版更新（{run_id}）。")
+                    elif unfinished:
+                        confirm_required = True
+                        warnings.append(f"所引用的源作业正在重算或尚未定稿，请核对是否等待新版交付（{run_id}）。")
+                    digests[run_id] = core_jobs.fingerprint(evidence)
                 for run in self._runs(view):
-                    if run["id"] not in cited:
+                    if run["id"] not in digests:
                         continue
                     state = "stale" if run["stale"] else run["state"]
                     if state in ("stale", "failed", "stopped"):
@@ -6817,9 +7231,10 @@ class CoreService:
                 blockers.append(_VERDICT_CHANGED)
             if blockers:
                 # Don't reflect the copied charter in a role packet, even in a blocked preview.
-                digest = core_jobs.fingerprint([d, blockers])
+                blocked_digest = core_jobs.fingerprint([d, blockers, digests])
                 return dict(projectId=pid, flow=flow, taskTier=task_tier, enabled=False, steps=[],
-                            blockers=list(dict.fromkeys(blockers)), warnings=warnings, digest=digest, previewDigest=digest)
+                            blockers=list(dict.fromkeys(blockers)), warnings=list(dict.fromkeys(warnings)),
+                            digest=blocked_digest, previewDigest=blocked_digest)
         parameters = (inspect.signature(core_context.build_context).parameters
                       if self.pmic_only and (task_tier or pin) else {})
         accepts_contract = bound_arch and "architecture_contract" in parameters
@@ -6855,32 +7270,17 @@ class CoreService:
         blockers.extend(_mandatory_blockers(view, self.pmic_only, local_codes))
         steps = []
         selected = set()
-        digests = {}
         models = self.router.snapshot(synthetic=self.desk.custom_executor)
         if models["error"]:
             blockers.append(models["error"])
-        routes = self.pmic_only and _architecture_routes(task_tier, [s["worker"] for s in subtasks])
-        goal_tier = task_tier or ("system" if flow == "design" and d.get("deliveryTarget") == "architecture" else "")
-        for i, (worker, stage) in enumerate(zip(roles, stages, strict=True)):
-            goal = DISTILL if flow == "distill" else _default_goal(worker, self.pmic_only, goal_tier)
-            step_subtask = ""
+        for i, step in enumerate(planned):
+            worker, stage, goal = step["worker"], step["phase"], step["goal"]
+            step_subtask = step.get("subtask", "")
             context_options = dict(pdk_options)
             if "task_tier" in parameters:
                 context_options["task_tier"] = task_tier
-            if i == 0 and task_tier:
-                step_subtask, goal = _tier_framing(task_tier, pmic_only=self.pmic_only,
-                                                   maturity_stage=d.get("maturityStage", ""), routes=routes)
-            elif 1 <= i <= len(subtasks):
-                item = subtasks[i - 1]
-                step_subtask, goal = item["title"], item["goal"]
+            if i and stage == "work" and step_subtask:
                 context_options["subtask"] = f"{step_subtask} {goal}"
-            elif worker == "tech_challenge" and task_tier == "subblock_opt":
-                if routes:
-                    step_subtask = team.PMIC_ROUTE_REVIEW
-                goal = "独立复算各候选方案 aw-calc 与物理边界，淘汰越界方案，输出《多方案定量横向比选与优中选优报告》供工程师拍板。"
-            elif routes and worker == "knowledge" and d.get("deliveryTarget") == "cards":
-                # 汇总岗没有并行 peers，随冻结工作包保留本次架构路线比选的身份。
-                step_subtask = team.PMIC_ROUTE_REVIEW
             context_options.update(
                 task=context_task,
                 role=worker,
@@ -6894,7 +7294,7 @@ class CoreService:
                 pmic_only=self.pmic_only,
             )
             if system_contract:
-                if worker in ("architect", "tech_challenge") or stage in ("summary", "manual"):
+                if stage in ("work", "check", "summary"):
                     context_options["architecture_contract"] = system_contract
             elif accepts_contract:
                 subtask = context_options.get("subtask", step_subtask)
@@ -6909,6 +7309,8 @@ class CoreService:
                 pack["text"] = ""
             if step_subtask:
                 pack["subtask"] = step_subtask
+            if step.get("wave") == 2:
+                pack["wave"] = 2
             role = team.ROLES.get(worker)
             profile = model_router.resolve(models["routing"], role or {"id": worker})
             if worker == "knowledge" and d.get("deliveryTarget") == "architecture":
@@ -6949,7 +7351,7 @@ class CoreService:
                     preloadedSkills=[s["name"] for s in binding.get("corePreloads", ())],
                     resolvedModel=profile,
                     modelLabel=model_router.label(profile),
-                    phase="summary" if stage == "manual" else stage,
+                    phase=stage,
                     goal=goal,
                     **pack,
                 )
@@ -6971,7 +7373,7 @@ class CoreService:
             dict(
                 schema="aw.core.preview.v1",
                 version=view["version"],
-                spec=d,
+                spec=_wave_spec(d) if self.pmic_only else d,
                 roles=roles,
                 taskTier=task_tier,
                 systemRoots=grants,
@@ -6980,7 +7382,7 @@ class CoreService:
                 refDigests=digests,
                 steps=[
                     [s["worker"], s.get("subtask", ""), s["goal"], s["digest"], s["resolvedModel"],
-                     [(c["id"], c["rev"]) for c in s["selected"]]]
+                     [(c["id"], c["rev"]) for c in s["selected"]]] + ([2] if s.get("wave") == 2 else [])
                     for s in steps
                 ],
                 accept=accept,
@@ -7014,6 +7416,8 @@ class CoreService:
         )
         if self.pmic_only:
             result["maturityStage"] = d.get("maturityStage", "")
+            if confirm_required:
+                result["confirmRequired"] = True
         try:
             return self._protect_material(result)
         except model_router.VaultUnavailable:
@@ -7041,6 +7445,7 @@ class CoreService:
         grants = []
         if not already:
             grants = self._grants(selected)
+        spec_hash = core_jobs.fingerprint(_wave_spec(selected) if self.pmic_only else selected)
         with self.desk.lock:
             self._ensure_task_access(selected.get("projectId"))
             group = self.desk._core_groups.get(key, [])
@@ -7049,7 +7454,7 @@ class CoreService:
                 fresh(
                     ref["coreProject"] == selected.get("projectId")
                     and ref.get("corePreview") == d["digest"]
-                    and ref.get("coreSpecHash") == core_jobs.fingerprint(selected),
+                    and ref.get("coreSpecHash") == spec_hash,
                     "已受理的请求不能更改内容。",
                 )
                 return dict(ok=True, id=key, ids=list(group), replayed=True)
@@ -7075,7 +7480,7 @@ class CoreService:
                     digest=s["digest"],
                     resolvedModel=s["resolvedModel"],
                     refs=[dict(id=c["id"], rev=c["rev"]) for c in s["selected"]],
-                    **{k: s[k] for k in ("subtask", "coreSkills", "corePreloads", "coreRefDigests") if s.get(k)},
+                    **{k: s[k] for k in ("subtask", "wave", "coreSkills", "corePreloads", "coreRefDigests") if s.get(k)},
                 )
                 for s in pack["steps"]
             ]
@@ -7091,14 +7496,14 @@ class CoreService:
                 spec["basis"] = selected["basis"]
             if "demandId" in selected:
                 spec["demandId"] = selected["demandId"]
-            for field in ("deliveryTarget", "preloadSkills", "excludeSkills"):
+            for field in ("deliveryTarget", "preloadSkills", "excludeSkills", "sourceDrill"):
                 if field in selected:
                     spec[field] = selected[field]
             if grants:
                 spec["systemRoots"] = grants
             spec["excluded"] = selected.get("exclude") or []
             spec.update(runId=key, requestId=req.hex, steps=steps, previewDigest=pack["digest"],
-                        specHash=core_jobs.fingerprint(selected))
+                        specHash=spec_hash)
             if self.pmic_only and selected.get("replacesRunId"):
                 ids = self.desk.submit_core(spec, replaces_run_id=selected["replacesRunId"])
             else:
@@ -7129,7 +7534,7 @@ class CoreService:
         check = next(m for m in members if m["phase"] == "check")
         group = {m["id"]: m for m in members if m["phase"] == "work"}
         corrections = {}
-        affected = set()
+        affected = set(targets)  # A wave-2 reader may precede its producer in the preview.
         for m in members:
             key = m["id"]
             if key in targets:
@@ -7254,14 +7659,15 @@ class CoreService:
         pin = _frozen_arch_source(t)
         paths = self._project_arch_paths(pid)
         arch = self._module_architecture(view, t.get("coreFlow"), t.get("coreTaskTier"), local_codes,
-                                         _arch_task_text(t), blockers=blockers, pin=pin, extra_paths=paths)
+                                         _arch_task_text(t), blockers=blockers, pin=pin, extra_paths=paths,
+                                         drill=t.get("coreSourceDrill"))
         if blockers:
             raise Conflict(blockers[0])
         drawing = self._describe_basis(self._drawing(pid, t["coreBasis"]))[0] if t.get("coreBasis") else ""
         system_contract = (_system_architecture_contract(arch, pin)
                            if arch and t.get("coreTaskTier") == "system" else "")
         rebuilt = {}
-        for m in members:
+        for i, m in enumerate(members):
             if m["id"] not in affected:
                 continue
             task = m["mission"]
@@ -7272,11 +7678,13 @@ class CoreService:
             if drawing:
                 task += "\n" + drawing
             subtask = m.get("coreSubtask") or ""
+            if i > 0 and m["phase"] == "work" and m["worker"] not in core_jobs.RESEARCH:
+                subtask = f"{subtask} {m.get('goal', '')}".strip()
             tier = m.get("coreTaskTier") or ""
             scoped_tier = tier in ("module", "subblock_opt")
             contract = ""
             if system_contract:
-                if m["worker"] in ("architect", "tech_challenge") or m["phase"] in ("summary", "manual"):
+                if m["phase"] in ("work", "check", "summary", "manual"):
                     contract = system_contract
             elif arch:
                 contract = self._extract_module_architecture_contract(arch, m["mission"], subtask,
@@ -7352,7 +7760,8 @@ class CoreService:
             need(core_jobs.bound(t, frozen, team.ROLES), "工作步骤与原派工记录不一致，请重新预览派工。")
             has_summary = any(m.get("phase") == "summary" for m in members)
             affected = {step_id}
-            for m in members:  # core_jobs.bound verifies topological order.
+            # The validated recipe has strictly more dependencies at each successive stage.
+            for m in sorted(members, key=lambda member: len(member["deps"])):
                 check_unready = (
                     has_summary and m.get("phase") == "check" and (
                         m.get("summaryPaused")
@@ -7715,20 +8124,25 @@ class CoreService:
                 rev = arch["rev"]
                 origins.add(rev)
                 refs.extend(arch.get("refs", ()))
+            invalid_run = False
             if job_id:
                 task = self.desk.rows.get(job_id)
                 need(task and task.get("coreProject") == pid, "只能选取本项目的工作成果。")
-                if self.pmic_only:
-                    origins.update(self._run_arch_revs(pid, task["coreRun"]))
-                for member in self.desk.members(task) if self.pmic_only else [task]:
-                    refs.extend(core_jobs.refs(member))
-                    refs.extend(core_jobs.question_refs(member))
+                if self.pmic_only and task.get("coreRun"):
+                    _, parent_revs, closure_refs, invalid_run = self._run_citation_closure(pid, task["coreRun"])
+                    origins.update(parent_revs)
+                    refs.extend(closure_refs)
+                else:
+                    for member in self.desk.members(task) if self.pmic_only else [task]:
+                        refs.extend(core_jobs.refs(member))
+                        refs.extend(core_jobs.question_refs(member))
                 if job_version is not None:
                     history = self.desk.detail(job_id)["history"]
                     need(any(e.get("kind") == "result" and e.get("version") == job_version for e in history),
                          "未找到所选工作卡的交付版本，请重新核对。")
             sources = []
-            offline = target.upper() in codes or self._private_references(pid, refs, codes, sources=sources)
+            offline = (invalid_run or target.upper() in codes
+                       or self._private_references(pid, refs, codes, sources=sources))
             if self.pmic_only and origins and not offline:
                 versions = self.store.list_architectures(pid, include_refs=True)
                 offline = bool(origins & self._restricted_arch_revs(self.store.view(pid), versions, codes))
@@ -8097,7 +8511,7 @@ class CoreService:
                     engine=t.get("engine", ""),
                     proof=re.sub(r"会话尾号 [0-9a-fA-F-]+ · ", "", t.get("proof", "")),
                     sysReadAudit=core_jobs.read_receipts(t),
-                    deps=t["deps"],
+                    deps=list(t.get("deps", ())) if self.pmic_only else t["deps"],
                     goal=t["goal"],
                     resultHash=digest(latest["text"]) if latest else "",
                     history=[
@@ -8108,6 +8522,8 @@ class CoreService:
                             "choice_question", "choice_answer", "invalidate")
                     ],
                 )
+                if self.pmic_only and "coreInputs" in t:
+                    step["coreInputs"] = dict(t["coreInputs"])
             return run
 
     def previous(self, pid):

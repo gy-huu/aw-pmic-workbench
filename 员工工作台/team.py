@@ -107,7 +107,7 @@ _PMIC_PDK_FALLBACK = (
 )
 _PMIC_SYSTEM_ARCH_THINKING = (
     "站在全芯片闭环、信号与能量传递高度做顶层架构评估、拆分或反哺调平，比较控制调制与功率拓扑的取舍。"
-    "严禁在 L1 顶层架构阶段越级下沉去算小信号子模块内部的晶体管 W/L 与并联指，"
+    "严禁在 L1 顶层架构阶段越级下沉去算小信号子模块内部的晶体管宽长比与并联指，"
     "内部晶体管级 gm/Id 或 μCox 推导留给 L2/L3 按任务书逐个模块完成。"
     "按应用场景框定输入输出、稳态负载与高 di/dt 瞬态边界，禁止孤立瞎猜或用 B、U、X、E0 等抽象符号留白。"
     "对目标 PDK:* 核对电压域耐压选型、高低压隔离、功率开关管 Ron·A / Qg 的损耗与面积可行性，"
@@ -138,11 +138,17 @@ _PMIC_DESIGN_THINKING = (
     "写清支路连接、尺寸与并联指，能在 Virtuoso/Spectre 搭图初仿。初设不得冒充项目硬指标、PDK 限值、已有几何或仿真实测结果。"
     "先算清零极点、支路电流账与压降裕度，严禁用大范围盲目扫参（Parametric Sweep）代替机理分析与参数推导。扫参仅限机理锁定后的窄窗口居中微调。"
 )
+_PMIC_DIGITAL_THINKING = (
+    "按数字与混合信号控制支路设计。依据上下游时钟与接口场景，核对状态转移条件、仲裁优先级、跨时钟域同步级数、"
+    "建立保持与复位释放窗口、异常默认值及传播延迟算式。注明时钟频率、相位关系和单元时序依据，缺项列为待核假设。"
+)
 _PMIC_LAYOUT_ROLES = ("layout", "rd_floorplan", "rd_interconnect")
 _PMIC_LAYOUT_THINKING = (
     "按上下游场景与支路稳态电流、开关高 di/dt 瞬态回路、压降预算、热源及敏感模拟节点耦合框定物理约束，"
     "禁止孤立瞎猜或用 B、U、X、E0 等代数符号留白。"
     "参照目标 PDK:* 器件与规则卡中的金属层方块阻、载流密度、过孔阻抗、最小间距、护环隔离与匹配参数。"
+    "核查匹配对称、共质心与热等温线、开尔文采样，按大电流回路电感和电阻分别计算 L·di/dt 与 IR-Drop。"
+    "缺目标 PDK 规则时不臆测 DRC 间距，列出待查规则及受影响的网络。"
     "缺实测寄生参数时，M1/M2 显式列出同节点基准与工况并挂账补测，M3/M4 如实暴露未核销验证缺口，"
     "M4 严禁用典型参数替代目标 PDK 实测与 PEX 后仿签核依据。"
     "正向推导器件分指、对称匹配、金属层与线宽、间距、过孔阵列，估算寄生与压降，能在 Virtuoso 落图并跑 PEX 验证。"
@@ -170,6 +176,7 @@ PMIC_ROLE_PERSONAS["tech_challenge"] = (
     "核查上下游场景框定依据，指出忽略数字负载高 di/dt 瞬态而孤立猜负载或电容的风险。"
     "对跳过机理推导直接填 W/L 的方案，要求参照 PDK 器件 DC/AC 特征，按 gm/Id 或 μCox 复算工作点，对照电学目标与几何初值。"
     "严禁用大范围盲目扫参代替零极点、支路电流账与压降裕度计算。"
+    "跨支路调配以整模块净总账闭合为准，沿信号链追溯造成物理失效的源头。"
     "逐项指出失效路径、基于机理的建议调整方向、参考修正量级和复验判据。按阶段判定 fixes，未到核销阶段的次级寄生与精细角落列入挂账清单。"
 )
 PMIC_ROLE_PERSONAS["knowledge"] = (
@@ -226,7 +233,7 @@ _ARCHITECTURE = {
 _PMIC_ARCHITECTURE = {
     "work": "\n按本岗职责交付架构手记，列出主拓扑、模块接口、信号与功率路径，按工况给出定量预算、单位与裕量。",
     "system_work": (
-        "严格遵守第 1 步的系统行为级契约和 Verilog-A 模型端口限制，只核算「本岗分派子任务」指定的架构职能或子系统。"
+        "遵守第 1 步的系统硬边界和 Verilog-A 模型端口限制，只核算「本岗分派子任务」指定的架构职能或子系统。"
         "开头写【本岗交接摘要】（不超过 150 字），按契约定量推导参数、{conditions}和各项裕量，标出越界风险。"
     ),
     "summary": "\n在 deliverable 中用精炼的 Markdown 交付系统架构，用表格和关键算式说明设计取舍。",
@@ -306,6 +313,10 @@ _PMIC_WORK_STYLE = (
     "⑤ 最小 Spectre/Virtuoso 仿真激励、观测点与通过判据，严禁用大范围盲目扫参代替机理定值。"
     "aw-calc 只留 4～12 条决定核心参数的物理算式，优先主极点与零点、偏置电流、充放电斜率、摆幅与压降裕量、损耗，"
     "禁止用简单加减法凑行数。"
+)
+_PMIC_DIGITAL_WORK_STYLE = (
+    "\n用状态转移表或寄存器读写时序表说明控制行为，列明同步与复位策略、非法输入和掉电时的安全态。"
+    "用 aw-calc 验算关键路径延迟、建立保持裕量与最小脉宽，给出跨时钟域和复位竞争的验证激励、观测点与通过判据。"
 )
 _PMIC_SYSTEM_WORK_STYLE = (
     "\n架构正文分五项。"
@@ -395,7 +406,8 @@ _PMIC_BLOCK_CHARTER_RULE = """
 "interface" 写上下游电平、阻抗与驱动扇出边界，如 "IN: VFB/VREF=0.6V; OUT: COMP 驱动 Cin≤80fF"。
 targets 与 interface 各用不超过 240 字的单行字符串。"""
 
-_TIER_DIRECTIVES = {
+# Core 1.3 的分层提示保持原样，PMIC 在下方单独定义先导与复核要求。
+_CORE_TIER_DIRECTIVES = {
     "system": {
         "frame": (
             "第 1 步先输出《系统行为级模型与模块边界契约》。用 GFM 管道表格按模块列出定量端口与行为传递契约，"
@@ -463,6 +475,81 @@ _TIER_DIRECTIVES = {
     },
 }
 
+_WAVE_SUMMARY = "【供第二梯队耦合消费的定量实参摘要】"
+_WAVE_PROPOSAL = "【跨域参数/配额调优建议】"
+_PMIC_NET_REVIEW = (
+    "总工签核须逐项核查真实物理失效机理，包括 SOA 击穿、上下管直通、环路相位裕度崩塌、闩锁与热失控。"
+)
+_PMIC_WAVE_REVIEW = (
+    f"对第二梯队的{_WAVE_PROPOSAL}复算增减量，净总账平衡且边界安全即采纳并写明调平结果，严禁机械照搬先导步初分比例。"
+    "若耦合精算暴露第一梯队的硬物理卡点，如 Cgg/tdrv 拖垮相位裕度、驱动负载超出 VDD_INT 带载上限，"
+    "或 OCP 消隐与关断总延迟超出 SOA 窗口，必须在 fixes 中指明第一梯队对应任务 ID、"
+    "失效工况、修正量和复验判据，触发依赖它的第二梯队级联重算。"
+)
+_TIER_DIRECTIVES = {
+    "system": {
+        **_CORE_TIER_DIRECTIVES["system"],
+        "frame": (
+            "第 1 步输出《系统行为级模型与模块边界契约》。锚定外部应用工况包络、顶层端口骨架与弹性工作配额池。"
+            "用 GFM 表格给出输入输出、负载瞬态、信号方向及电平、阻抗、增益、带宽 BW、极点、延迟、阈值及迟滞的边界，"
+            "列出静态电流 Iq、精度、带宽时序与损耗温升总预算。区分外部硬约束、初分区间和可调余量。"
+            "用 ```veriloga 围栏给出可在 Spectre 运行的 Verilog-A 模型骨架，端口和传递关系与表格对应，注明假设依据。"
+            "不要在先导步把各子域的内部电路拓扑或子配额框定太死，给下游专员留出高性价比结构折中与跨域配额置换空间。"
+        ),
+        "check": (_CORE_TIER_DIRECTIVES["system"]["check"]
+                  + "复算四本总账的各域合计与剩余裕量，核对整芯片净总账闭合。" + _PMIC_NET_REVIEW),
+    },
+    "module": {
+        **_CORE_TIER_DIRECTIVES["module"],
+        "frame": (
+            "第 1 步输出《模块内部信号流与子支路接口分配契约》。锚定外部应用工况包络和模块端口约束，"
+            "沿信号与偏置路径给出主干节点电压、电流、阻抗区间、直流工作点（DC）、交流摆幅与带宽（AC）边界，"
+            "列出偏置、压降和寄生的弹性工作配额池。工作点与尺寸估算用于界定可行区间。"
+            "不要在先导步把各子支路的内部电路拓扑或子配额框定太死，给下游专员留出高性价比结构折中与跨域配额置换空间。"
+        ),
+        "check": (_CORE_TIER_DIRECTIVES["module"]["check"]
+                  + "复算各支路的电流、摆幅与寄生，核对整模块净总账闭合。" + _PMIC_NET_REVIEW),
+    },
+    "subblock_opt": _CORE_TIER_DIRECTIVES["subblock_opt"],
+}
+
+
+def _pmic_wave_work(t, tier, *, digital=False):
+    if int(t.get("coreWave") or 0) == 2:
+        if digital:
+            return (
+                "你处于第二梯队。直接读取「输入工作成果」中第一梯队交付的状态转移表、时钟与接口参数，"
+                "逐项引用任务 ID、工况和单位，复核握手延迟与复位时序。"
+                f"若需调整前置参数，单列{_WAVE_PROPOSAL}，给出原值、增减量、依据和调整后的时序裕量。"
+            )
+        return (
+            "你处于第二梯队。必须直接读取并使用「输入工作成果」中第一梯队交付的真实参数，逐项引用任务 ID、工况、单位与适用区间。"
+            "严禁自编功率级或偏置假设，缺项须指出影响哪些计算和边界。"
+            "按失效机理比较零极点跟踪、瞬态加速、无损采样、自适应消隐、共质心与等温线布局、开尔文解耦等方案。"
+            "若微调第一梯队参数或跨模块置换配额可改善整体折中，如增加驱动 Iq 换取更高环路带宽，"
+            f"必须单列{_WAVE_PROPOSAL}，给出对应任务 ID、原值、定量增减量、物理依据及调平后的净总账与安全裕量。"
+        )
+    if digital:
+        return (
+            "你处于第一梯队。比较控制路径、仲裁与同步方案的时序裕量和代价。"
+            f"正文末尾必须附简表{_WAVE_SUMMARY}，列出状态转移延迟、建立保持窗口与复位边界，"
+            "标明工况、单位、依据和假设范围，用 aw-calc 验算。"
+        )
+    if tier == "system":
+        params = (
+            "被控功率级 Gvd(s) 关键极零点、Ron/Qg/Cgg、采样增益 Ri、驱动延迟 tdrv、SOA 窗口、"
+            "VREF 容差、VDD_INT 带载上限与四本总账余量"
+        )
+    elif tier == "module" and t["worker"] in _PMIC_LAYOUT_ROLES:
+        params = "匹配分组与对称轴、主电流路径线宽与过孔阵列、关键回路寄生电阻电感与压降估算、热源等温与隔离边界"
+    else:
+        params = "核心节点 DC 工作点、小信号 gm/ro、节点寄生电容与摆幅裕量（数字控制支路对应列出状态转移延迟、建立保持窗口与复位边界）"
+    return (
+        "你处于第一梯队。不要退缩到过度保守的教科书默认结构，按工况比较分段驱动、自适应死区驱动、"
+        "动态偏置增强、低压差高摆幅等方案的收益与代价。"
+        f"正文末尾必须附简表{_WAVE_SUMMARY}，按本岗职责给出{params}。标明工况、单位、依据和假设范围，用 aw-calc 验算。"
+    )
+
 
 _CALC_DIAGNOSTIC = "【本机算式复算诊断】"
 
@@ -515,28 +602,71 @@ _PRIOR_BOUNDARY = re.compile(r"风险|待核|边界|反例|阈值|裕度|裕量|
 _PRIOR_QUANTITY = re.compile(
     r"\d|[=<>≤≥≈≠±×÷%℃°Ω]|(?<![A-Za-z])(?:[fpnuμµmkMG]?(?:V|A|W|F|H|Hz|s|Ohm)|dB|ppm)(?![A-Za-z])"
 )
-_PRIOR_BLOCK = re.compile(
-    r"^[ \t]*(?P<fence>(?P<mark>[`~])(?P=mark){2,})[ \t]*(?:aw-calc|aw-topology|verilog(?:-?a)?)\b"
-    r".*?^[ \t]*(?P=fence)(?P=mark)*[ \t]*\r?$"
-    rf"|^{re.escape(_CALC_DIAGNOSTIC)}[^\r\n]*\Z",
-    re.MULTILINE | re.DOTALL | re.IGNORECASE,
+_PRIOR_ARTIFACT = re.compile(r"(?:aw-calc|aw-topology|verilog(?:-?a)?)\b", re.IGNORECASE)
+_PRIOR_SECTION_HEADERS = (
+    "【本岗交接摘要】", "【本方案指标与代价摘要】", "【挂账假设】", _WAVE_SUMMARY, _WAVE_PROPOSAL, _CALC_DIAGNOSTIC,
+)
+_PRIOR_SUMMARY_HEADER = re.compile(
+    r"【(?:风险|反例|待核|未决|验证|仿真|结论|总结|下一步|交付)[^】]*】"
 )
 _TABLE_SEPARATOR = re.compile(r"\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?")
 
 
+def _protected_prior_spans(text):
+    """按原文顺序保留完整交接章节、独立交付围栏和末尾复算诊断，区间互不重叠。"""
+    start = offset = 0
+    level = None  # None 表示节外，0 表示无井号的独立交接块。
+    fence = ""
+    for raw in text.splitlines(keepends=True):
+        pos, offset = offset, offset + len(raw)
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                if artifact:
+                    yield start, offset
+                fence = ""
+            continue
+        if line.startswith(("```", "~~~")):
+            tail = line.lstrip(line[0])
+            fence = line[:len(line) - len(tail)]
+            # 章节内的围栏随章节原样保留，内部标题不参与分节。
+            artifact = level is None and _PRIOR_ARTIFACT.match(tail.lstrip())
+            if artifact:
+                start = pos
+            continue
+
+        heading = re.match(r"^(#{1,6})(?=[ \t]|【|$)", line)
+        hashes = len(heading[1]) if heading else 0
+        indent = len(raw) - len(raw.lstrip(" \t"))
+        # Markdown 按标题层级分节。裸交接块只认一、二级标题和同级或更浅的顶层章名。
+        if level is not None and (
+            0 < hashes <= (level or 2)
+            or (level == 0 and indent <= section_indent
+                and (line.startswith(_PRIOR_SECTION_HEADERS) or _PRIOR_SUMMARY_HEADER.fullmatch(line)))
+        ):
+            yield start, pos
+            level = None
+        if level is None and (_WAVE_SUMMARY in line or _WAVE_PROPOSAL in line):
+            start, level, section_indent = pos, hashes, indent
+        elif level is None and offset == len(text) and line.startswith(_CALC_DIAGNOSTIC):
+            yield pos, offset
+    if level is not None:
+        yield start, offset
+
+
 def compact_prior_text(text, limit=1100):
-    """Budget prose and complete table rows, preserving fenced artifacts and host diagnostics."""
+    """Budget prose and complete table rows outside protected handoffs and artifacts."""
     if not isinstance(text, str) or len(text) <= 1200:
         return text
 
-    blocks = []
-
-    def protect(match):
-        blocks.append(match.group())
-        return "\n"
-
-    prose = _PRIOR_BLOCK.sub(protect, text).strip()
-    lines = prose.splitlines()
+    prose, blocks = [], []
+    cursor = 0
+    for start, end in _protected_prior_spans(text):
+        prose.append(text[cursor:start])
+        blocks.append(text[start:end].rstrip("\r\n"))
+        cursor = end
+    prose.append(text[cursor:])
+    lines = "\n".join(prose).strip().splitlines()
     candidates = {}
     in_summary = False
     table = None
@@ -650,7 +780,20 @@ def _peer_label(peer):
     return f"{label}({worker})" if role else worker
 
 
-def assignment(t, prior, source, *, peers=(), slim_prior=False):
+def _is_digital_branch(t):
+    task = f"{t.get('coreSubtask', '')} {t.get('goal', '')}"
+    digital = re.search(
+        r"寄存器|译码|跨时钟域|状态机|串行协议|数字逻辑|数字接口|数模控制接口|序列仲裁"
+        r"|(?<![A-Za-z0-9_])(?:I2C|SPI|PMBus|FSM|VID)(?![A-Za-z0-9_])",
+        task, re.I)
+    return bool(digital) and not re.search(
+        r"误差放大|运放|运算放大|比较器|迟滞比较|基准|带隙|偏置|电流镜|镜像|功率管|开关管|栅极驱动|驱动级|电荷泵|自举"
+        r"|斜坡|锯齿波|电流采样|采样保持|缓冲器|输出缓冲|迟滞|消隐|电平移位"
+        r"|(?<![A-Za-z0-9_])(?:OTA|EA|LDO|BGR|VREF|PTAT|CSA|ZCD)(?![A-Za-z0-9_])",
+        task, re.I)
+
+
+def assignment(t, prior, source, *, peers=(), slim_prior=False, two_wave=None):
     role = ROLES[t["worker"]]
     mode = t["mode"]
     pmic_core = slim_prior and bool(t.get("coreRun"))
@@ -670,28 +813,37 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
         tier == "system" or t["worker"] == "architect" or route_step or route_cards
         or (t.get("coreTarget") == "architecture" and (not tier or t["worker"] == "knowledge"))
     )
-    pmic_layout = pmic_core and t["worker"] in _PMIC_LAYOUT_ROLES
+    pmic_layout = pmic_core and not pmic_system and t["worker"] in _PMIC_LAYOUT_ROLES
+    pmic_digital = (pmic_core and not pmic_system and tier in ("module", "subblock_opt")
+                    and t["worker"] in ("design", "rd_interface", "rd_budget") and _is_digital_branch(t))
     pmic_research = pmic_core and t["worker"] == "research"
     # 旧组织简介也会要求找反例或比对版次，已配置人格的 PMIC 岗位只用新约定。
     brief = "" if pmic_core and t["worker"] in PMIC_ROLE_PERSONAS else role["brief"]
     instructions = (PMIC_ROLE_PERSONAS.get(t["worker"], role.get("instructions", ""))
                     if pmic_core else role.get("instructions", ""))
-    if pmic_system and t["worker"] in ("rd_budget", "rd_interface", "feasibility"):
+    if pmic_digital:
+        instructions = _PMIC_HANDOFF + _PMIC_DIGITAL_THINKING
+    elif pmic_system and t["worker"] in ("rd_budget", "rd_interface", "feasibility"):
         instructions = PMIC_ROLE_GOALS[t["worker"]] + _PMIC_SYSTEM_ARCH_THINKING
-    elif pmic_system and t["worker"] == "design":
-        # 兼容已排队的旧 L1 分工，不能把 design 的支路定尺寸要求带回架构层。
+    elif pmic_system and (t["worker"] == "design" or t["worker"] in _PMIC_LAYOUT_ROLES):
+        # L1 的自定义分工也按架构岗处理，避免要求支路定尺寸或布线。
         instructions = _PMIC_HANDOFF + PMIC_ROLE_PERSONAS["architect"]
     elif pmic_system and t["worker"] == "knowledge" and t.get("coreTarget") == "architecture":
         instructions = "汇总已核对的系统预算、模块任务书与模型契约，逐项列出待验证风险。" + _PMIC_SYSTEM_ARCH_THINKING
-    elif pmic_system and t["worker"] == "knowledge" and t.get("coreTarget") == "cards":
+    elif pmic_system and t["worker"] == "knowledge":
         instructions = (
             "复盘全芯片架构取舍、闭环稳定性、四本系统总账及模块接口契约。"
             "从配额分解、跨模块耦合和实算反哺中提炼可跨项目复用的系统设计方法与失效反例，"
             "注明工况、证据、适用边界、验证判据与挂账清单。"
-        )
+        ) + _PMIC_SYSTEM_ARCH_THINKING
+    elif pmic_system and t["worker"] == "research":
+        instructions = (
+            "围绕全芯片架构开展系统级预研，从资料提取应用工况、控制与功率拓扑、系统预算和模块接口约束。"
+            "注明出处，区分原文实测、推算与本项目假设，列出影响架构选择的证据缺口。"
+        ) + _PMIC_SYSTEM_ARCH_THINKING
     elif pmic_system and t["worker"] == "tech_challenge":
         instructions = (
-            "独立复核系统闭环、四本总账、跨域接口与 Verilog-A 契约，复算配额差值和调平余量，核对 PDK 耐压及 SOA。"
+            "独立复核系统闭环、四本总账、跨域接口与 Verilog-A 契约，复算跨域配额置换后的净总账与调平余量，核对 PDK 耐压及 SOA。"
             "按阶段指出系统级失效路径、修正方向和复验判据。L1 不要求小信号模块内部晶体管 W/L 与并联指。"
         )
     prompt = f"""你在一个由真人负责人和多个真实 AI 工作者组成的团队担任{role["name"]}，岗位是{role["role"]}。{brief}
@@ -789,6 +941,7 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
                 prompt += "\n仅在有依据且需复算原文数据时附算式，不补造缺失的参数。" + _PMIC_WORK_CALC
             else:
                 style = (_PMIC_LAYOUT_WORK_STYLE if pmic_layout else
+                         _PMIC_DIGITAL_WORK_STYLE if pmic_digital else
                          _PMIC_SYSTEM_WORK_STYLE if pmic_system else _PMIC_WORK_STYLE)
                 prompt += style + _PMIC_WORK_CALC
     elif t.get("reportMode")=="engineering" and mode!="ask" and t["phase"] in ("work","manual","summary"):
@@ -852,11 +1005,14 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
             elif stage == "frame" or (stage == "work" and t["worker"] == "architect"):
                 prompt += supplements
         if mode != "ask":
+            pmic_design = pmic_prompt and t.get("coreFlow") == "design"
+            wave_tier = pmic_design and tier in ("system", "module")
+            directives = _TIER_DIRECTIVES if pmic_design else _CORE_TIER_DIRECTIVES
             if stage in ("summary", "manual"):
                 if tier == "system" and t["worker"] == "knowledge" and architecture:
-                    directive = _TIER_DIRECTIVES["system"]["summary"] + architecture_rules["summary"] + sections
+                    directive = directives["system"]["summary"] + architecture_rules["summary"] + sections
             else:
-                directive = _TIER_DIRECTIVES.get(tier, {}).get(stage)
+                directive = directives.get(tier, {}).get(stage)
                 if pmic_prompt and tier == "system" and stage == "frame":
                     directive += (
                         "为使 Spectre dcOp/tran 收敛，.va 须包含 disciplines.vams，比较器和开关的离散输出用 "
@@ -869,7 +1025,15 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
                 elif directive and stage == "work":
                     if pmic_prompt and tier == "system":
                         directive = _PMIC_ARCHITECTURE["system_work"]
+                    elif pmic_digital and tier == "module":
+                        directive = "遵守第 1 步的内部节点契约，只设计本岗控制支路，量化各接口的时序裕量。"
                     directive = directive.format(conditions="本轮工况" if stage_level == "m1" else "最坏工况")
+                    if wave_tier and two_wave is False:
+                        directive += "本轮按单梯队并行执行；若子任务目标提及前置梯队参数，请直接依据先导步契约框定合理边界并标明假设。"
+                    elif wave_tier:
+                        directive += _pmic_wave_work(t, tier, digital=pmic_digital)
+                elif wave_tier and two_wave is not False and stage == "check":
+                    directive += _PMIC_WAVE_REVIEW
         if directive:
             prompt = prompt.replace("通常不超过1100字。", "").replace("，不超过600字", "").replace("1500字以内，", "")
             prompt += "\n" + directive
@@ -905,7 +1069,7 @@ def assignment(t, prior, source, *, peers=(), slim_prior=False):
             prompt += "\n" + _MATURITY_DIRECTIVES[stage_level]
             if stage_level == "m1" and stage in ("work", "frame"):
                 prompt += "先抓标称与主瓶颈工况，极限角落精调挂账至 M2。"
-                if not (pmic_layout or pmic_research):
+                if not (pmic_layout or pmic_research or pmic_digital):
                     prompt += _M1_SYSTEM_WORK if pmic_system else _M1_WORK
                 if not pmic_research:
                     prompt += _M1_WORK_NOTES

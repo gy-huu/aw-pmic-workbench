@@ -32,13 +32,16 @@ MATURITY_STAGES = {"m1", "m2", "m3", "m4"}
 UPSTREAM_LIMIT = 96000
 QUESTION_CHANGED = "追问时查阅的知识已变化。"
 BASE = {"requestId", "projectId", "project", "runId", "task", "accept", "flow", "steps"}
-STEP = {"worker", "phase", "goal", "context", "digest", "refs"}
+_STEP_REQUIRED = {"worker", "phase", "goal"}
+STEP = _STEP_REQUIRED | {"subtask", "wave"}
+_FROZEN_REQUIRED = _STEP_REQUIRED | {"context", "digest", "refs"}
+_FROZEN_STEP = _FROZEN_REQUIRED | STEP | {"resolvedModel", "coreSkills", "corePreloads", "coreRefDigests"}
 OPTIONAL = {
     "guardHash", "goalRev", "previewDigest", "specHash", "basis", "systemRoots", "excluded", "demandId",
-    "deliveryTarget", "preloadSkills", "excludeSkills", "taskTier", "maturityStage",
+    "deliveryTarget", "preloadSkills", "excludeSkills", "taskTier", "maturityStage", "sourceDrill",
 }
 PRIVATE = {"coreContext", "coreSeal", "coreCorrection", "coreInputs", "systemRoots", "agentState", "agentSeal",
-           "coreSkills", "corePreloads", "coreRefDigests"}
+           "coreSkills", "corePreloads", "coreRefDigests", "coreSourceDrill"}
 RESERVED = {
     "projectId",
     "runId",
@@ -75,6 +78,14 @@ def check(ok, reason):
 
 def match(pattern, value):
     return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def validate_drill(source):
+    check(type(source) is dict and set(source) == {"runId", "stepId", "stepRev", "frameRev"}
+          and match(RUN, source["runId"])
+          and type(source["stepId"]) is str and re.fullmatch(r"W-[0-9]+", source["stepId"])
+          and all(type(source[k]) is int and source[k] >= 0 for k in ("stepRev", "frameRev")),
+          "bad_sources")
 
 
 def string(value, maximum, *, empty=False):
@@ -141,11 +152,66 @@ def order(flow, roles, delivery_target=None, *, subtasks=None):
     return ["work"] * work_count + (["check"] if analysis else ["check", "summary"])
 
 
-def dependencies(ids, index, phases=None):
+def normalize_waves(phases, raw_waves, *, flow="design", task_tier=""):
+    """Validate the supplied waves before collapsing single-wave recipes."""
+    check(len(phases) == len(raw_waves), "bad_steps")
+    waves = []
+    has_base = False
+    for phase, wave in zip(phases, raw_waves, strict=True):
+        if phase != "work":
+            check(wave is None or wave == "" or (type(wave) is int and wave in (0, 1)), "bad_steps")
+            waves.append(1)
+            continue
+        check(type(wave) is int and wave in (1, 2), "bad_steps")
+        waves.append(wave)
+        has_base |= wave == 1
+    if flow != "design" or task_tier == "subblock_opt" or not has_base:
+        return [1] * len(waves)
+    return waves
+
+
+def step_waves(flow, steps, task_tier=""):
+    # The queue historically labels the leading researcher "work". It supplies
+    # the frame even when every actual designer requested the second wave.
+    phases = ["frame" if flow == "design" and s["worker"] in RESEARCH else s["phase"] for s in steps]
+    return normalize_waves(phases, [s.get("wave", 1) for s in steps], flow=flow, task_tier=task_tier)
+
+
+def validate_steps(flow, raw, roles, task_tier=""):
+    """Normalize planned steps without changing the caller's draft or the legacy shape."""
+    check(type(raw) is list and 1 <= len(raw) <= 9, "bad_steps")
+    for step in raw:
+        check(type(step) is dict and _STEP_REQUIRED <= step.keys() <= STEP
+              and type(step["worker"]) is str and step["worker"] in roles
+              and step["phase"] in ("frame", "work", "check", "summary", "manual")
+              and type(step["goal"]) is str and step["goal"].strip() and len(step["goal"]) <= 4000
+              and "\0" not in step["goal"], "bad_steps")
+        if "subtask" in step:
+            title = step["subtask"]
+            check(flow == "design" and type(title) is str and title.strip() and len(title) <= 80
+                  and "\0" not in title, "bad_steps")
+    waves = step_waves(flow, raw, task_tier)
+    steps = []
+    for original, wave in zip(raw, waves, strict=True):
+        item = original.copy()
+        if wave == 1:
+            item.pop("wave", None)
+        steps.append(item)
+    return steps
+
+
+def dependencies(ids, index, phases=None, waves=None):
     if index == 0:
         return []
-    is_work = phases[index] == "work" if phases is not None else index < len(ids) - 2
-    return ids[:1] if is_work else ids[:index]
+
+    def is_work(i):
+        return phases[i] == "work" if phases is not None else i < len(ids) - 2
+
+    if not is_work(index):
+        return ids[:index]
+    if waves is not None and waves[index] == 2:
+        return [ids[0], *(ids[i] for i in range(1, len(ids)) if is_work(i) and waves[i] != 2)]
+    return ids[:1]
 
 
 def validate_skill_selection(spec):
@@ -196,6 +262,8 @@ def validate(spec, roster):
     if "maturityStage" in spec:
         check(type(spec["maturityStage"]) is str and spec["maturityStage"] in MATURITY_STAGES
               and spec["flow"] != "distill", "迭代阶段设置无效")
+    if "sourceDrill" in spec:
+        validate_drill(spec["sourceDrill"])
     validate_skill_selection(spec)
     if "basis" in spec:
         core_basis.validate(spec["basis"])
@@ -232,13 +300,14 @@ def validate(spec, roster):
     check(type(steps) is list and 1 <= len(steps) <= 9, "请核对核心步骤")
     check(
         all(type(s) is dict
-            and STEP <= set(s) <= STEP | {"resolvedModel", "coreSkills", "corePreloads", "coreRefDigests", "subtask"}
+            and _FROZEN_REQUIRED <= s.keys() <= _FROZEN_STEP
             and type(s["worker"]) is str for s in steps),
         "核心步骤字段不完整",
     )
     target = spec.get("deliveryTarget")
     subtasks = _design_subtasks(spec["flow"], steps, target, "subtask")
     phases = order(spec["flow"], [s["worker"] for s in steps], target, subtasks=subtasks)
+    step_waves(spec["flow"], steps, spec.get("taskTier", ""))
     revisions = {}
     for step, phase in zip(steps, phases, strict=True):
         if "subtask" in step:
@@ -312,7 +381,9 @@ def seal(t):
                 "coreTarget",
                 "coreTaskTier",
                 "coreMaturityStage",
+                "coreSourceDrill",
                 "coreSubtask",
+                "coreWave",
                 "coreGoalRev",
                 "corePreview",
                 "coreSpecHash",
@@ -331,7 +402,8 @@ def seal(t):
             )
             if k not in ("coreBasis", "coreDemand", "resolvedModel", "systemRoots", "sysReadAudit", "sysReadChars",
                          "coreDynamicRefs", "coreExcluded", "coreTarget", "coreSkills", "corePreloads",
-                         "coreRefDigests", "coreTaskTier", "coreSubtask", "coreMaturityStage") or t.get(k)
+                         "coreRefDigests", "coreTaskTier", "coreSubtask", "coreMaturityStage", "coreWave",
+                         "coreSourceDrill") or t.get(k)
         }
     )
 
@@ -409,6 +481,8 @@ def metadata(task, version=0):
         out["coreMaturityStage"] = task["coreMaturityStage"]
     if task.get("coreSubtask"):
         out["coreSubtask"] = task["coreSubtask"]
+    if int(task.get("coreWave") or 0) == 2:
+        out["coreWave"] = 2
     if task.get("releasedWithRisks"):
         out["releasedWithRisks"] = True
     if followup(task):
@@ -435,6 +509,15 @@ def bound(t, group, roles):
         subtasks = _design_subtasks(t["coreFlow"], group, target, "coreSubtask")
         phases = order(t["coreFlow"], [x["worker"] for x in group], None if target == "" else target,
                        subtasks=subtasks)
+        waves = []
+        for card in group:
+            wave = card.get("coreWave")
+            if wave is not None and (type(wave) is not int or wave not in (0, 1, 2)):
+                return False
+            waves.append(wave or 1)
+        if waves != normalize_waves(["frame", *phases[1:]], waves, flow=t["coreFlow"],
+                                    task_tier=t.get("coreTaskTier")):
+            return False
         if (
             t["group"] != ids[0]
             or t["id"] not in ids
@@ -461,6 +544,7 @@ def bound(t, group, roles):
                         "coreTarget",
                         "coreTaskTier",
                         "coreMaturityStage",
+                        "coreSourceDrill",
                         "project",
                         "coreGoalRev",
                         "corePreview",
@@ -475,7 +559,7 @@ def bound(t, group, roles):
                 )
                 or card.get("coreStep") != i + 1
                 or card["phase"] != phases[i]
-                or card["deps"] != dependencies(ids, i, phases)
+                or card["deps"] != dependencies(ids, i, phases, waves)
                 or card.get("source")
                 or card.get("reference")
                 or card.get("coreSeal") != seal(card)

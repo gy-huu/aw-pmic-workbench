@@ -162,9 +162,15 @@ PMIC 模式下，M 卡的 `auto` 不参与关键词自动召回，直接写 `M00
 ### 项目架构的四阶段闭环
 
 1. **🧭 多架构路线比选**　`arch_route_eval` 预设复用 `taskTier="subblock_opt"` 的比选流程，默认 `deliveryTarget="analysis"`，3 个 `architect` 子任务在相同工况下量化瞬态、功耗和外围折中。候选均为架构师时显示「L1 架构路线比选裁决」。由工程师选定主路线，点「🏛 按选定路线展开全芯片架构拆分」预填下一轮，原分析作业保留。
-2. **🏛 L1 系统拆解（Top-Down）**　沿用预设键 `system_4mod`，默认 `taskTier="system"`、`deliveryTarget="architecture"`。由 `architect + rd_budget + rd_interface` 三岗协作，交付 Spectre `Verilog-A` 行为模型、四本全局总账（静态电流 Iq、精度、带宽与延迟、功率损耗）与各片内模块的《个体模块设计任务书》。L1 不计算小信号管 `W/L`。
-3. **🧩 L2/L3 个体模块按序攻关**　按 `phase`（P1 → P2 → P3）排序，将 `targets` 和 `interface` 带入 L2（`module`，默认 `cards`）。参照目标 PDK 的 DC/AC 特征，用 `gm/Id` 或适用的 `μCox` 平方律推导单个模块的工作点与尺寸，用 L3（`subblock_opt`，默认 `analysis`）量化局部方案差异。
-4. **🔄 已完成模块反哺校准顶层架构（Bottom-Up）**　「🔄 模块实算反哺架构」按架构 V 版汇集 `designed`、`verified`、`accepted` 模块的交付线索，预填 `system` 任务。回查原作业、图纸、沙盒和生效项目卡，比较同工况实算值与原配额。重调平四本总账，更新模型参数与端口边界，保留未完成模块的假设，交付新版架构。`verified` 表示模块已有审阅图纸或验证沙盒记录在库。
+2. **🏛 L1 系统拆解（Top-Down）**　`system_4mod` 默认 `taskTier="system"`、`deliveryTarget="architecture"`，四大物理域分两梯队，同梯队并行。第一梯队由 `architect` 确定功率与驱动级，`rd_budget` 确定基准偏置与片内供电，分配四本全局总账（静态电流 Iq、精度、带宽与延迟、功率损耗）。第二梯队由 `architect` 基于首梯队参数设计控制级与环路调制，交付 Spectre `Verilog-A` 闭环模型，`rd_interface` 设计保护监测与时序状态机，汇总《个体模块设计任务书》。应用预设时，仅按当前任务文本识别多轨、电源树、PMBus 等关键词，命中时自动增派第 5 路 `rd_interface` 承担多轨序列仲裁与数字接口。总架构师 `tech_challenge` 签核跨域调配后的净总账。超限时按依赖反向级联重算，先修订上游参数，再重算下游。L1 不计算小信号管 `W/L`。
+3. **🧩 L2/L3 个体模块按序攻关**　按 `phase`（P1 → P2 → P3）排序，将 `targets` 和 `interface` 带入 L2（`module`，默认 `cards`）。参照目标 PDK 的 DC/AC 特征，用 `gm/Id` 或适用的 `μCox` 平方律推导单个模块的工作点与尺寸，用 L3（`subblock_opt`，默认 `analysis`）量化局部方案差异。`module_3sub` 预设 4 项。电路第一梯队 2 条 `design` 基础支路，第二梯队 1 条 `design` 耦合支路与 1 个专员核查岗。基准偏置和通用模拟配 `rd_floorplan`，功率驱动配 `rd_interconnect`，调制采样配 `rd_budget`，保护时序和数字接口配 `rd_interface`。版图先由两个 `layout` 支路并行设计，再由 `rd_floorplan`、`rd_interconnect` 并行核查。
+4. **🔄 已完成模块反哺校准顶层架构（Bottom-Up）**　「🔄 模块实算反哺架构」按架构 V 版汇集 `designed`、`verified`、`accepted` 模块的交付线索，预填 `system` 任务。回查原作业、图纸、沙盒和生效项目卡，比较同工况实算值与原配额。反哺固定 3 项。第一梯队由 `architect` 回代模型，`rd_budget` 重调平四本总账。第二梯队由 `rd_interface` 刷新关联模块的配额与端口边界，保留未完成模块的假设，交付新版架构。`verified` 表示模块已有审阅图纸或验证沙盒记录在库。
+
+#### 三层任务拆解与多方案比选
+
+- `flow="design"` 的 `spec.subtasks[]` 和 `spec.steps[]` 执行步（`phase="work"`）用整数 `wave` 表示梯队。第一梯队省略该键。仅当存在第一梯队执行步时，第二梯队才写 `wave=2`。全选第 2 梯队、`taskTier="subblock_opt"` 或非设计流程均省略该键。预览用 `wave`，队列用 `coreWave`。
+- 第一梯队依赖先导步，第二梯队依赖先导步及全部第一梯队执行步。独立复核和汇总分别等待各自之前的所有步骤。模块批次 `aw-topology.blocks[].phase`（P1～P3）与作业内的执行梯队分别记录。
+- 从 L2 执行步点「🏆 下钻 L3 多方案竞标」，或在关联卡点旁点「🏆 下钻 L3 竞标破局」，预填 `taskTier="subblock_opt"`、`deliveryTarget="analysis"`，沿用有效的 `sourceArchRev`、`sourceBlockId` 和可复用依据。正文带入源作业、节点契约、支路结论和可选卡点。`layout`、`rd_floorplan`、`rd_interconnect` 支路预填 3 个 `layout` 方案，其余支路预填 3 个 `design` 方案。工程师核对后派工。
 
 #### 片内模块任务书字段
 
