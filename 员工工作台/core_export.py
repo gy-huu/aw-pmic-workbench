@@ -351,7 +351,7 @@ def _cards(view, raw_history, project, version, budget):
                           remoteCode=_string(head["remoteCode"], 13, True), peerReadOnly=True, shared=True)
             _need(re.fullmatch(r"K[0-9]{3,12}", remote["remoteCode"])
                   and library == "project" and head.get("shared") is True
-                  and (local_through or (head["origin"] == "human" and not head.get("sourceKey"))),
+                  and (local_through or (head["origin"] in ("human", "worker") and not head.get("sourceKey"))),
                   "共享卡身份不完整。")
         _need(type(history) is list and history and len(history) == last - first + 1, "卡片版本历史不完整。")
         if local_through:
@@ -470,6 +470,13 @@ def _cards(view, raw_history, project, version, budget):
                     source="" if omitted else budget.text(source, 2000, field=location + "来源"),
                     sourceOmitted=omitted,
                 )
+            markers = sorted({
+                t.strip() for group in (c.get("provenanceTags"), head.get("provenanceTags") if n == last else ())
+                for t in (group or ())
+                if isinstance(t, str) and (t.strip() == "NDA:仅本机" or t.strip()[:4].casefold() == "pdk:")
+            })
+            if markers:
+                item["provenanceTags"] = markers
             item["changedFields"] = (
                 [field for field in _CHANGES if item[field] != nodes[key, n - 1][field]] if n > first else []
             )

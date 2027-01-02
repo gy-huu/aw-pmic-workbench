@@ -78,6 +78,7 @@ _CARD_FIELDS = {"kind", "title", "body", "scope", "source", "tags", "refs", "pin
 _ARCH_FIELDS = {"rev", "title", "status", "markdown", "topology", "openRisks", "reason"}
 _PROPOSAL_EVENTS = ("card.proposed", "card.supplemented", "card.decided")
 _PERSONAL_REF = "团队项目知识不能直接引用仅限本机的本人知识，请先将该依据转入项目知识。"
+_UNSHARED_CHECKLIST = "所引依据已归入未共享的模块检查单，请先共享该检查单或改绑已共享依据。"
 _PROPOSE_FIRST = "待核卡转为团队共享知识须先提交提案，由主机或系统与架构负责人核实。"
 _CONFLICT = "仍与现有项目知识存在冲突，请先通知上传者补充适用边界或合并内容。"
 _MEMBERSHIP_EVENTS = "json_extract(body,'$.kind') IN ('seats.changed','member.left','takeover.decided')"
@@ -781,24 +782,42 @@ def _block_orphan_publications(db, project):
     return bool(rows)
 
 
-def _rewind_card_dependents(db, project, key, rev, confirmed):
+def _rewind_card_dependents(db, project, key, rev, confirmed, *, lost_markers=None, prov_map=None, live_pins=None):
     # A host revision may reuse the same number for different content. Pin
     # every affected local revision to the last common basis so it goes stale.
     rows = db.execute(
-        "SELECT id, rev, refs FROM card_revisions WHERE project_id=? AND id!=? AND instr(refs, ?)>0",
+        "SELECT id, rev, refs, details FROM card_revisions WHERE project_id=? AND id!=? AND instr(refs, ?)>0",
         (project, key, key),
     ).fetchall()
-    for other, number, raw in rows:
+    for other, number, raw, raw_details in rows:
         pins = {}
         changed = False
+        inherited_lost = []
         for ref in json.loads(raw):
             if ref["id"] == key and ref["rev"] >= rev:
+                if lost_markers:
+                    inherited_lost.extend(lost_markers.get(ref["rev"], lost_markers.get("all", ())))
                 ref = {"id": key, "rev": confirmed}
                 changed = True
             pins[ref["id"], ref["rev"]] = ref
         if changed:
-            db.execute("UPDATE card_revisions SET refs=? WHERE project_id=? AND id=? AND rev=?",
-                       (_dump(list(pins.values())), project, other, number))
+            if lost_markers is not None:
+                det = json.loads(raw_details)
+                extra = store._visibility_markers(
+                    det.get("provenanceTags"),
+                    inherited_lost,
+                    (prov_map or {}).get(other, ()),
+                    ((live_pins or {}).get((other, number)) or {}).get("provenanceTags", ()),
+                )
+                if extra:
+                    det["provenanceTags"] = extra
+                db.execute(
+                    "UPDATE card_revisions SET refs=?, details=? WHERE project_id=? AND id=? AND rev=?",
+                    (_dump(list(pins.values())), _dump(det), project, other, number),
+                )
+            else:
+                db.execute("UPDATE card_revisions SET refs=? WHERE project_id=? AND id=? AND rev=?",
+                           (_dump(list(pins.values())), project, other, number))
 
     # Leave the original wire bodies blocked. An explicit retry rebuilds them
     # from the repaired history and retains any already confirmed shares.
@@ -841,10 +860,10 @@ def _retain_card_chain(db, project, card, parent_id):
     )
 
 
-def _card_conflicted(db, project, key, refs, *, approver=False):
+def _card_conflicted(db, project, key, refs, *, approver=False, compacted_ids=()):
     # A copied project can carry the exact UUID of a remote card. A later
     # revision of a quarantined child may no longer list its original parents.
-    lineage = [key, *(ref["id"] for ref in refs)]
+    lineage = [key, *(ref["id"] for ref in refs), *compacted_ids]
     return db.execute(
         """SELECT 1 FROM card_heads h JOIN card_revisions r USING(project_id,id,rev)
            WHERE project_id IN (?,?) AND id=? AND NOT coalesce(json_extract(details,'$.peerReadOnly'),0)
@@ -875,6 +894,126 @@ def _shared_head(db, project, key):
     card = store._card(row)
     _match(card.get("library") != "personal", _PERSONAL_REF)
     return dict(card, sharedFromRev=row["first_rev"], publisher=row["member"])
+
+
+def _unshared_checklist(refs, heads, by_code):
+    pending, seen = list(refs), set()
+    while pending:
+        ref = pending.pop()
+        pin = ref["id"], ref["rev"]
+        if pin in seen:
+            continue
+        seen.add(pin)
+        parent = heads.get(ref["id"])
+        if not parent:
+            continue
+        chain = store.pinned_successor_chain(ref, parent, by_code)
+        if (not chain and parent.get("state") == "retired" and (parent.get("mergedIntoId")
+                or store._MERGED_CHECKLIST_RE.fullmatch((parent.get("reason") or "").strip()))):
+            return True
+        if any(not hop.get("shared") for hop in chain):
+            return True
+        # The live graph can replace a pin with a final checklist. Keep the
+        # raw edge as well so a private intermediate hop cannot disappear.
+        for row in chain or (parent,):
+            pending.extend(row.get("refs", ()))
+            pending.extend(row.get("effectiveRefs", ()))
+    return False
+
+
+def _checklist_links(db, project, revision):
+    """Send the retirement pointer and only the public, reciprocal source IDs."""
+    links = {}
+    if revision["state"] == "retired" and revision.get("mergedIntoId"):
+        links["mergedIntoId"] = revision["mergedIntoId"]
+    if "模块检查单" in revision["tags"]:
+        sources = [key for key in revision.get("compactedIds", ())
+                   if (old := _shared_head(db, project, key)) and old["state"] == "retired"
+                   and old.get("mergedIntoId") == revision["id"]]
+        if sources:
+            links["compactedIds"] = sources
+    return links
+
+
+def _projected_provenance_map(db, project, core=None):
+    live_heads = store._heads(db, project, full=True)
+    live_pins = store._dependency_history(db, project, live_heads)
+    extra_origins = (
+        {cid: core._origin_pins(c, project) for cid, c in live_heads.items()}
+        if core is not None and hasattr(core, "_origin_pins") else None
+    )
+    store._mark_private_provenance(
+        live_heads, live_pins, store.checklist_index(live_heads.values()),
+        store._intrinsic_private, extra_origins,
+    )
+    return {cid: c.get("provenanceTags", ()) for cid, c in live_heads.items()}, live_pins
+
+
+def _card_payload(db, project, revision, *, pmic_only=False, approved_explicit=(), derived_provenance=None):
+    """The publisher has already verified that every raw pin is shared."""
+    payload = {k: revision[k] for k in _CARD_FIELDS | {"state", "id", "rev", "code", "reason", "at"}}
+    payload["code"] = revision.get("remoteCode") or revision["code"]
+    if derived_provenance is None:
+        prov_map, live_pins = _projected_provenance_map(db, project)
+        key = revision["id"]
+        derived_provenance = (
+            *prov_map.get(key, ()),
+            *(live_pins.get((key, revision["rev"])) or {}).get("provenanceTags", ()),
+        )
+    own_prov = set(store._visibility_markers(revision.get("provenanceTags")))
+    if own_prov or derived_provenance:
+        covered_prov = set()
+        if payload.get("refs"):
+            for r_row in store._pinned_card_rows(db, project, payload["refs"]):
+                r_card = store._card(r_row, project)
+                covered_prov.update(store._visibility_markers(r_card.get("tags"), r_card.get("provenanceTags")))
+        prov = [
+            m for m in store._visibility_markers(own_prov, derived_provenance)
+            if m != "NDA:仅本机" and (m in own_prov or m not in covered_prov)
+        ]
+        _need(len(prov) <= 512, "共享知识卡关联的工艺保密标记超过 512 项上限，请先拆分依据。")
+        if prov:
+            payload["provenanceTags"] = prov
+    if pmic_only:
+        payload.update(_checklist_links(db, project, revision))
+        if approved_explicit:
+            payload["explicitRefIds"] = store._explicit_ref_ids(approved_explicit, payload["refs"])
+        if not revision.get("revalidatedRev") and (revision.get("origin") == "worker" or "autoRefs" in revision):
+            auto_source = revision.get("autoRefs")
+            rows_data = None
+            if auto_source is None and payload["refs"]:
+                first = revision.get("sharedFromRev", 1) if revision.get("peerReadOnly") else 1
+                rows = db.execute(
+                    "SELECT refs,details FROM card_revisions WHERE project_id=? AND id=? AND rev BETWEEN ? AND ? ORDER BY rev",
+                    (project, revision["id"], first, revision["rev"]),
+                ).fetchall()
+                if len(rows) == revision["rev"] - first + 1:
+                    rows_data = [(json.loads(r[0]), json.loads(r[1])) for r in rows]
+                    auto_source = store._continuous_refs(
+                        payload["refs"], (dict(refs=r_refs) for r_refs, _ in rows_data), len(rows_data))
+            candidates = [r for r in (auto_source or ())
+                          if r in payload["refs"] and r["id"] not in approved_explicit]
+            if candidates and not revision.get("peerReadOnly"):
+                # Resolve explicit textual citations in the original author's namespace across revisions
+                # so peers whose local K-codes differ retain the dependency monotonically.
+                heads = store._heads(db, project)
+                texts = ["\n".join(revision.get(k, "") for k in ("title", "scope", "body"))]
+                if rows_data:
+                    texts.extend("\n".join(det.get(k, "") for k in ("title", "scope", "body"))
+                                 for _, det in rows_data)
+                combined_text = "\n".join(texts)
+                filtered = []
+                for ref in candidates:
+                    local_code = heads.get(ref["id"], {}).get("code", "")
+                    if local_code and re.search(
+                            rf"(?<![A-Za-z0-9_]){re.escape(local_code)}(?![A-Za-z0-9_])", combined_text):
+                        continue
+                    filtered.append(ref)
+                candidates = filtered
+            payload["autoRefs"] = store._refs(candidates)
+    if core_export._private(payload["source"]) or revision.get("origin") == "worker" or revision.get("sourceKey"):
+        payload["source"] = ""
+    return payload
 
 
 def _active_target(db, project, key, rev):
@@ -934,6 +1073,8 @@ def _append_card_revision(db, project, old, fields, state, reason, stamp, **meta
     details = {k: v for k, v in fields.items() if k != "refs"}
     details.update(code=old["code"], at=stamp, reason=reason, sourceKey=old.get("sourceKey", ""),
                    origin=old.get("origin", "human"), **metadata)
+    if hasattr(store, "_inherit_card_provenance"):
+        store._inherit_card_provenance(old, details, fields["refs"])
     db.execute("INSERT INTO card_revisions VALUES(?,?,?,?,?,?)",
                (project, key, rev, state, _dump(fields["refs"]), _dump(details)))
     db.execute("UPDATE card_heads SET rev=? WHERE project_id=? AND id=?", (rev, project, key))
@@ -2196,8 +2337,95 @@ class Collaboration:
     def _require_shareable_card(self, project_id, card):
         _need(not self._is_local_only_card(project_id, card), "仅本机保密工艺资料禁止共享到团队协同。")
 
+    def _require_publication_provenance(self, db, pid, item, *, proposal=None):
+        if item.get("state") != "active":
+            return
+        prov_map, live_pins = None, None
+
+        def ensure_map():
+            nonlocal prov_map, live_pins
+            if prov_map is None:
+                prov_map, live_pins = _projected_provenance_map(db, pid, self.core)
+
+        indep_req, all_req = set(), set()
+        if proposal is not None:
+            p_indep = store._visibility_markers(proposal.get("provenanceTags"))
+            indep_req.update(p_indep)
+            all_req.update(p_indep)
+            if pt_id := proposal.get("targetId"):
+                ensure_map()
+                retargeted = pt_id != item.get("id")
+                if pt_head := _shared_head(db, pid, pt_id):
+                    indep_req.update(store._visibility_markers(pt_head.get("provenanceTags")))
+                    all_req.update(store._visibility_markers(
+                        pt_head.get("tags") if retargeted else (), pt_head.get("provenanceTags")
+                    ))
+                all_req.update(store._visibility_markers(prov_map.get(pt_id, ())))
+                if pt_rev := proposal.get("baseRev"):
+                    all_req.update(
+                        store._visibility_markers((live_pins.get((pt_id, pt_rev)) or {}).get("provenanceTags", ()))
+                    )
+            p_card = proposal.get("card") or {}
+            all_req.update(store._visibility_markers(p_card.get("tags"), p_card.get("provenanceTags")))
+            if p_refs := (p_card.get("refs") or ()):
+                ensure_map()
+                for ref in p_refs:
+                    all_req.update(store._visibility_markers(prov_map.get(ref["id"], ())))
+                    all_req.update(
+                        store._visibility_markers((live_pins.get((ref["id"], ref["rev"])) or {}).get("provenanceTags", ()))
+                    )
+                for r_row in store._pinned_card_rows(db, pid, store._refs(p_refs)):
+                    r_card = store._card(r_row, pid)
+                    all_req.update(store._visibility_markers(r_card.get("tags"), r_card.get("provenanceTags")))
+        if existing := _shared_head(db, pid, store._identifier(item.get("id"), "K")):
+            ensure_map()
+            indep_req.update(store._visibility_markers(existing.get("provenanceTags")))
+            all_req.update(store._visibility_markers(existing.get("provenanceTags")))
+            all_req.update(store._visibility_markers(prov_map.get(existing["id"], ())))
+        if not indep_req and not all_req:
+            return
+        ensure_map()
+        direct_prov = set(store._visibility_markers(item.get("provenanceTags")))
+        covered = direct_prov | set(store._visibility_markers(item.get("tags")))
+        if i_refs := (item.get("refs") or ()):
+            checked_refs = store._refs(i_refs)
+            for ref in checked_refs:
+                covered.update(store._visibility_markers(prov_map.get(ref["id"], ())))
+                covered.update(
+                    store._visibility_markers((live_pins.get((ref["id"], ref["rev"])) or {}).get("provenanceTags", ()))
+                )
+            for r_row in store._pinned_card_rows(db, pid, checked_refs):
+                r_card = store._card(r_row, pid)
+                covered.update(store._visibility_markers(r_card.get("tags"), r_card.get("provenanceTags")))
+        _match(indep_req <= direct_prov and all_req <= covered,
+               "共享知识卡缺少原提案或原卡关联的工艺保密标记。")
+
+    def _sharing_graph(self, db, project, *, view=None, shared=None):
+        if view is None:
+            view = self.store._snapshot(project, _db=db)
+        if shared is None:
+            shared = {r[0] for r in db.execute("SELECT id FROM collab_cards WHERE project=?", (project,))}
+        heads = {c["id"]: dict(c, shared=c["id"] in shared) for c in view["cards"]}
+        return heads, store.checklist_index(heads.values())
+
+    def _blocked_checklist(self, db, project, card, graph=None):
+        if not getattr(self.core, "pmic_only", False) or card.get("state") == "retired":
+            return False
+        refs = list(card.get("refs", ()))
+        if card.get("sourceKey") or card.get("sourceJob"):
+            refs.extend(self.core._origin_pins(card, project))
+        return bool(refs) and _unshared_checklist(refs, *(graph or self._sharing_graph(db, project)))
+
+    def _validate_shared_refs(self, db, project, key, refs):
+        if getattr(self.core, "pmic_only", False):
+            _match(not self._blocked_checklist(db, project, dict(refs=refs)), _UNSHARED_CHECKLIST)
+            store._validate_refs(db, project, key, refs, pmic_only=True, worker_refs=self.store.worker_refs)
+        else:
+            store._validate_refs(db, project, key, refs)
+
     def _publish_upstream(self, db, project, card, preferred_domain, parent_id):
         heads = {c["id"]: c for c in self.core.view(project)["cards"]}
+        by_code = store.checklist_index(heads.values()) if getattr(self.core, "pmic_only", False) else None
         pending, dependencies = list(card["refs"]), {}
         while pending:
             ref = pending.pop()
@@ -2206,6 +2434,11 @@ class Collaboration:
             _match(upstream, "请先共享所引用的上游依据卡。")
             _match(upstream.get("library") != "personal", _PERSONAL_REF)
             self._require_shareable_card(project, upstream)
+            if by_code and upstream.get("shared"):
+                chain = store.pinned_successor_chain(ref, upstream, by_code)
+                if (chain and all(c.get("shared") for c in chain)
+                        and chain[-1]["state"] == "active" and not chain[-1]["stale"]):
+                    continue
             _match(upstream["rev"] == ref["rev"] and upstream["state"] == "active" and not upstream["stale"],
                    "请先核实现行知识卡及其依据。")
             if key in dependencies or upstream.get("shared"):
@@ -2220,7 +2453,7 @@ class Collaboration:
                                    preferred_domain=preferred_domain, parent_id=parent_id)
 
     def _publish_card(self, db, project, key, rev, *, preferred_domain="", parent_id=None, auto_refs=False,
-                      takeover_id=None, direct_retire=False):
+                      takeover_id=None, direct_retire=False, sharing_graph=None, approved_explicit=()):
         room = _room(db, project)
         me = _me(room)
         known = db.execute("SELECT * FROM collab_cards WHERE project=? AND id=?", (project, key)).fetchone()
@@ -2243,6 +2476,7 @@ class Collaboration:
             return self._emit
 
         head_emit = revision_emitter(card)
+        _match(not self._blocked_checklist(db, project, card, sharing_graph), _UNSHARED_CHECKLIST)
         _match(card.get("library") != "personal", _PERSONAL_REF)
         _match(not card.get("peerReadOnly") or (known and can_approve_knowledge(me)),
                "同事的共享卡为只读，请发起协同需求。")
@@ -2253,14 +2487,18 @@ class Collaboration:
         if not known and rev > 1 and not can_approve_knowledge(me):
             _match(takeover_id and parent_id, _PROPOSE_FIRST)
             _check_decision(db, project, room["roster"], me["memberId"], takeover_id, "approve")
+        pmic_mode = getattr(self.core, "pmic_only", False)
+        derived_prov_map, live_pins = _projected_provenance_map(db, project, self.core)
+        _card_payload(
+            db, project, card, pmic_only=pmic_mode, approved_explicit=approved_explicit,
+            derived_provenance=(
+                *derived_prov_map.get(key, ()),
+                *(live_pins.get((key, rev)) or {}).get("provenanceTags", ()),
+            ),
+        )
         if auto_refs and card["refs"] and card["state"] == "active":
             self._publish_upstream(db, project, card, preferred_domain, parent_id)
         published, positions, resumed = _prepare_card_retry(db, project, key)
-        if not me["isHost"] and (known or published or card["refs"]):
-            _retain_card_chain(db, project, card, parent_id)
-        if resumed:
-            self.rooms[project].notify_workers()
-            self._signal(project)
         domain = preferred_domain if preferred_domain in me["domains"] else me["domains"][0]
         if known:
             changing_author = known["member"] != me["memberId"]
@@ -2269,17 +2507,13 @@ class Collaboration:
                 domain = known["domain"]
             if changing_author:
                 _match(rev not in published, "共享卡已发布，请先修订。")
-            db.execute("UPDATE collab_cards SET member=?,domain=? WHERE project=? AND id=?",
-                       (me["memberId"], domain, project, key))
             # The local head can advance while the host rejects an offline edit.
             # A later revision must not skip that edit or expose private earlier drafts.
             first = max(known["first_rev"], rev) if changing_author else known["first_rev"]
         else:
             first = min(published, default=rev)
             _match(card["state"] == "active", "只有核实后的现行知识卡才能共享，已共享卡请使用撤回。")
-            db.execute(
-                "INSERT INTO collab_cards VALUES(?,?,?,?,?)", (project, key, me["memberId"], domain, first)
-            )
+        staged = []
         for number in range(first, rev + 1):
             if number in published:
                 continue
@@ -2292,21 +2526,36 @@ class Collaboration:
                 _match(row, "共享知识卡版本不连续，请核对本机记录。")
                 revision = store._card(row)
                 emit = revision_emitter(revision)
+                _match(not self._blocked_checklist(db, project, revision, sharing_graph), _UNSHARED_CHECKLIST)
             _match(revision["state"] in ("active", "retired"), "不能共享待核知识卡。")
             self._check_refs(db, project, key, revision["refs"])
             _match(revision.get("library") != "personal", _PERSONAL_REF)
-            payload = {k: revision[k] for k in _CARD_FIELDS | {"state", "id", "rev", "code", "reason", "at"}}
-            payload["code"] = revision.get("remoteCode") or revision["code"]
+            payload = _card_payload(
+                db, project, revision, pmic_only=pmic_mode,
+                approved_explicit=approved_explicit if number == rev else (),
+                derived_provenance=(
+                    *derived_prov_map.get(key, ()),
+                    *(live_pins.get((key, number)) or {}).get("provenanceTags", ()),
+                ),
+            )
             if takeover_id and not known and number > 1 and not can_approve_knowledge(me):
                 payload["takeoverId"] = takeover_id
-            if (
-                core_export._private(payload["source"])
-                or revision.get("origin") == "worker"
-                or revision.get("sourceKey")
-            ):
-                payload["source"] = ""
+            staged.append((number, emit, payload))
+        if not me["isHost"] and (known or published or card["refs"]):
+            _retain_card_chain(db, project, card, parent_id)
+        if known:
+            db.execute("UPDATE collab_cards SET member=?,domain=? WHERE project=? AND id=?",
+                       (me["memberId"], domain, project, key))
+        else:
+            db.execute(
+                "INSERT INTO collab_cards VALUES(?,?,?,?,?)", (project, key, me["memberId"], domain, first)
+            )
+        for number, emit, payload in staged:
             emit(db, project, "card.published", dict(payload, domain=domain),
                  queue_position=positions.get(number), parent_id=parent_id)
+        if resumed:
+            self.rooms[project].notify_workers()
+            self._signal(project)
         return card
 
     def on_store(self, db, data, answer):
@@ -2376,7 +2625,8 @@ class Collaboration:
         # seat change cannot revoke that decision or turn a local author into a peer.
         pid, me = room["project"], _me(room)
         if prior.get("peerReadOnly"):
-            self.store.receive_card(db, pid, card, me, allow_approver=True)
+            options = {"pmic_only": True} if getattr(self.core, "pmic_only", False) else {}
+            self.store.receive_card(db, pid, card, me, allow_approver=True, **options)
             return
         local = db.execute(
             "SELECT local_source,revalidated FROM collab_outbox_local WHERE project=? AND event_id=?",
@@ -2385,6 +2635,24 @@ class Collaboration:
         fields = {k: card[k] for k in _CARD_FIELDS}
         metadata = dict(library="project", shared=True, sharedFromRev=prior.get("sharedFromRev", 1),
                         authorName=me["name"])
+        if getattr(self.core, "pmic_only", False) and "mergedIntoId" in card:
+            metadata["mergedIntoId"] = card["mergedIntoId"]
+        prov_map, _ = _projected_provenance_map(db, pid, self.core)
+        covered_after = set()
+        if fields.get("refs"):
+            for r_row in store._pinned_card_rows(db, pid, fields["refs"]):
+                if r_row["project_id"] == pid:
+                    r_card = store._card(r_row, pid)
+                    covered_after.update(
+                        store._visibility_markers(r_card.get("tags"), r_card.get("provenanceTags"))
+                    )
+        residual = [m for m in store._visibility_markers(prov_map.get(prior["id"], ()))
+                    if m not in covered_after]
+        combined_prov = store._visibility_markers(
+            prior.get("provenanceTags"), card.get("provenanceTags"), residual,
+        )
+        if combined_prov:
+            metadata["provenanceTags"] = combined_prov
         if local:
             fields["source"] = local["local_source"]
         if local and local["revalidated"]:
@@ -2394,14 +2662,30 @@ class Collaboration:
         _append_card_revision(db, pid, prior, fields, card["state"], card["reason"], card["at"], **metadata)
         db.execute("UPDATE projects SET version=version+1 WHERE id=?", (pid,))
 
-    def _save_conflict_draft(self, db, pid, card):
+    def _save_conflict_draft(self, db, pid, card, *, extra_provenance=(), prov_map=None, live_pins=None):
         # A conflict is private and unverified. In particular, do not bind old
         # references to the host's different version of the same material.
         values = {k: card[k] for k in _CARD_FIELDS}
         note = f"离线修订冲突，原卡 {card['code']}@r{card['rev']}，请重新核实依据。"
         values.update(action="capture", state="draft", refs=[], pinned=False,
                       reason=(note + card["reason"])[:1000])
-        self.store._write_card(db, pid, values, False, revalidate=False, allow_peer_edit=False, author_name="")
+        write_kw = dict(revalidate=False, allow_peer_edit=False, author_name="")
+        if prov_map is None or live_pins is None:
+            prov_map, live_pins = _projected_provenance_map(db, pid, self.core)
+        ref_prov = list(extra_provenance or ())
+        if card.get("refs"):
+            for ref in card["refs"]:
+                ref_prov.extend(prov_map.get(ref["id"], ()))
+                ref_prov.extend((live_pins.get((ref["id"], ref["rev"])) or {}).get("provenanceTags", ()))
+            for r_row in store._pinned_card_rows(db, pid, card["refs"]):
+                r_card = store._card(r_row, pid)
+                ref_prov.extend(store._visibility_markers(r_card.get("tags"), r_card.get("provenanceTags")))
+        markers = store._visibility_markers(card.get("provenanceTags"), ref_prov)
+        if markers:
+            values["provenanceTags"] = markers
+        if getattr(self.store, "pmic_only", False) and "pmic_only" in inspect.signature(self.store._write_card).parameters:
+            write_kw["pmic_only"] = True
+        self.store._write_card(db, pid, values, False, **write_kw)
         db.execute("UPDATE projects SET version=version+1 WHERE id=?", (pid,))
 
     def _save_goal_draft(self, db, pid, payload):
@@ -2437,10 +2721,11 @@ class Collaboration:
         edits = [json.loads(row["body"])["payload"] for row in queued]
         if edits[0]["rev"] != rev:
             return
+        prov_map, live_pins = _projected_provenance_map(db, pid, self.core)
         if head["rev"] < rev:
             if queued[0]["state"] == "blocked":
                 return  # already saved on push rejection
-            self._save_conflict_draft(db, pid, edits[0])
+            self._save_conflict_draft(db, pid, edits[0], prov_map=prov_map, live_pins=live_pins)
         else:
             # An author optimistically appended the edits. Only compensate an
             # exact, unconfirmed tail above the last logged revision.
@@ -2454,16 +2739,35 @@ class Collaboration:
             rows = db.execute(
                 "SELECT * FROM card_revisions WHERE project_id=? AND id=? AND rev>=? ORDER BY rev", (pid, key, rev)
             ).fetchall()
+            lost_markers = {}
+            all_lost = []
             for row, edit in zip(rows, edits, strict=True):
                 card = store._card(row)
                 _match(all(card[k] == edit[k] for k in (_CARD_FIELDS - {"source"}) | {"rev", "at", "state"}),
                        "本机离线记录与待发版本不一致，请核对。")
-                self._save_conflict_draft(db, pid, card)
+                ref_extra = []
+                for r in card.get("refs", ()):
+                    ref_extra.extend(prov_map.get(r["id"], ()))
+                    ref_extra.extend((live_pins.get((r["id"], r["rev"])) or {}).get("provenanceTags", ()))
+                rev_prov = store._visibility_markers(
+                    card.get("tags"), card.get("provenanceTags"),
+                    (live_pins.get((key, card["rev"])) or {}).get("provenanceTags", ()),
+                    prov_map.get(key, ()), ref_extra,
+                )
+                lost_markers[card["rev"]] = rev_prov
+                all_lost.extend(rev_prov)
+                self._save_conflict_draft(db, pid, card, extra_provenance=rev_prov,
+                                          prov_map=prov_map, live_pins=live_pins)
+            if all_lost:
+                lost_markers["all"] = store._visibility_markers(all_lost)
+            else:
+                lost_markers = None
             db.execute("UPDATE card_heads SET rev=? WHERE project_id=? AND id=?", (confirmed, pid, key))
             # Both guards, the repaired pins, drafts and host insert share the poll transaction.
             db.execute("DROP TRIGGER card_revisions_DELETE")
             db.execute("DROP TRIGGER card_revisions_UPDATE")
-            _rewind_card_dependents(db, pid, key, rev, confirmed)
+            _rewind_card_dependents(db, pid, key, rev, confirmed,
+                                    lost_markers=lost_markers, prov_map=prov_map, live_pins=live_pins)
             db.execute("DELETE FROM card_revisions WHERE project_id=? AND id=? AND rev>=?", (pid, key, rev))
             db.execute("UPDATE projects SET version=version-? WHERE id=?", (len(rows), pid))
             store._protect(db, "card_revisions", ("DELETE", "UPDATE"))
@@ -2479,8 +2783,19 @@ class Collaboration:
             # A local UUID collision must never authorize editing an unshared original.
             _match(not db.execute("SELECT 1 FROM card_heads WHERE project_id=? AND id=?",
                                   (project, data["id"])).fetchone(), "共享知识卡编号冲突。")
-        if "allow_approver" in inspect.signature(self.store.receive_card).parameters:
-            self.store.receive_card(db, project, data, member, allow_approver=approver)
+        params = inspect.signature(self.store.receive_card).parameters
+        if "allow_approver" in params:
+            options = {"allow_approver": approver}
+            if getattr(self.core, "pmic_only", False) and "pmic_only" in params:
+                options["pmic_only"] = True
+                if "compactedIds" in data:
+                    sources = data["compactedIds"]
+                    _need(type(sources) is list and 1 <= len(sources) <= 24, "共享检查单的原卡编号无效。")
+                    for key in sources:
+                        original = _shared_head(db, project, store._identifier(key, "K"))
+                        _match(original and original["state"] == "retired"
+                               and original.get("mergedIntoId") == data["id"], "共享检查单与原卡不对应。")
+            self.store.receive_card(db, project, data, member, **options)
         elif not (approver and prior):
             self.store.receive_card(db, project, data, member)
         else:
@@ -2501,24 +2816,43 @@ class Collaboration:
             )
             db.execute("UPDATE projects SET version=version+1 WHERE id=?", (project,))
 
-    def _write_shared_card(self, db, project, data, author_name, *, parent_id=None):
+    def _write_shared_card(self, db, project, data, author_name, *, parent_id=None, approved_explicit=(),
+                           extra_provenance=(), independent_provenance=()):
         me = _me(_room(db, project))
         _match(can_approve_knowledge(me), "仅主机或系统与架构负责人可以维护共享项目知识。")
         _need(data["action"] in ("capture", "revise", "retire") and data.get("library") != "personal",
               "项目知识操作无效。")
-        fields, _, _ = store._prepare(dict(data, projectId=project, requestId=uuid.uuid4().hex), False)
+        clean_data = {k: v for k, v in data.items() if k != "provenanceTags"}
+        raw_indep = store._visibility_markers(data.get("provenanceTags"), independent_provenance)
+        fields, _, _ = store._prepare(dict(clean_data, projectId=project, requestId=uuid.uuid4().hex), False)
         old = None if fields["action"] == "capture" else _active_target(db, project, fields["id"], fields["rev"])
         params = inspect.signature(self.store._write_card).parameters
         options = {"allow_peer_edit": True, "author_name": author_name, "revalidate": False}
+        if raw_indep:
+            fields["provenanceTags"] = raw_indep
+        prov_map, _ = _projected_provenance_map(db, project, self.core)
+        projected_prov = store._visibility_markers(
+            extra_provenance,
+            prov_map.get(old["id"], ()) if old else (),
+        )
+        if projected_prov:
+            options["projected_provenance"] = projected_prov
+        if getattr(self.store, "pmic_only", False):
+            options.update(pmic_only=True, worker_refs=self.store.worker_refs)
+            if approved_explicit:
+                options["approved_explicit"] = approved_explicit
         if old and old.get("peerReadOnly") and "allow_peer_edit" not in params:
             card = _card_fields(project, {k: fields.get(k, old[k]) for k in _CARD_FIELDS})
             state = "retired" if fields["action"] == "retire" else "active"
             if state == "active":
                 store._validate_refs(db, project, old["id"], card["refs"])
                 _need(any(old[k] != card[k] for k in card), "请先修改卡片内容或重新绑定依据。")
+            combined_meta_prov = store._visibility_markers(raw_indep, projected_prov)
+            extra_meta = {"provenanceTags": combined_meta_prov} if combined_meta_prov else {}
             key, rev, code = _append_card_revision(
                 db, project, old, card, state, fields["reason"], _now(),
                 remoteCode=old.get("remoteCode") or old["code"], authorName=author_name,
+                **extra_meta,
             )
         else:
             written = self.store._write_card(db, project, fields, False,
@@ -2529,7 +2863,8 @@ class Collaboration:
             else:
                 key, rev, code = written
         db.execute("UPDATE projects SET version=version+1 WHERE id=?", (project,))
-        self._publish_card(db, project, key, rev, parent_id=parent_id)
+        self._publish_card(db, project, key, rev, parent_id=parent_id,
+                           **({"approved_explicit": approved_explicit} if approved_explicit else {}))
         return key, rev, code
 
     def _audit_card_candidate(self, project, candidate, *, target_id=""):
@@ -2572,6 +2907,9 @@ class Collaboration:
     def _candidate(self, db, project, values, previous=None):
         prior = previous or {}
         op = values.get("op", prior.get("op", "create"))
+        if "explicitRefIds" in values:
+            _need(getattr(self.core, "pmic_only", False) and op in ("revise", "merge")
+                  and type(values["explicitRefIds"]) is list, "请在修订或融合提案中指定手动引用。")
         _need(op in ("create", "merge", "revise", "retire") and
               (not previous or (op == "retire") == (prior["op"] == "retire")), "项目知识操作无效。")
         reason = _text(values.get("reason", prior.get("reason", "")), 1000, "提报原因", required=op == "retire")
@@ -2583,20 +2921,106 @@ class Collaboration:
         else:
             target = _active_target(db, project, target_id, base)
             code = target.get("remoteCode") or target["code"]
+        pmic_mode = getattr(self.core, "pmic_only", False)
+        prov_map, live_pins = (None, None)
+        merged_p = ()
+        if "provenanceTags" in values or "provenanceTags" in prior:
+            raw_p = values.get("provenanceTags")
+            if raw_p is not None:
+                _need(type(raw_p) is list and len(raw_p) <= 512 and all(type(t) is str for t in raw_p),
+                      "共享保密标记格式无效。")
+                cleaned_p = store._visibility_markers(t.strip() for t in raw_p)
+                _need(len(cleaned_p) == len(set(t.strip() for t in raw_p)) and "NDA:仅本机" not in cleaned_p,
+                      "共享保密标记无效。")
+            else:
+                cleaned_p = ()
+            merged_p = store._visibility_markers(prior.get("provenanceTags"), cleaned_p)
+        if op not in ("create", "retire"):
+            prov_map, live_pins = _projected_provenance_map(db, project, self.core)
+            target_prov = store._visibility_markers(target.get("provenanceTags"), prov_map.get(target_id, ()))
+            self._require_shareable_card(
+                project, dict(target, provenanceTags=target_prov) if target_prov else target
+            )
         supplied = op != "retire" or "card" in values
         card = _card_fields(project, values.get("card")) if supplied else prior.get("card", {})
+        if op != "retire" and (prior.get("card") or prior.get("targetId") or op != "create"):
+            if prov_map is None:
+                prov_map, live_pins = _projected_provenance_map(db, project, self.core)
+            prior_prov = []
+            indep_prior = []
+            if old_tid := prior.get("targetId"):
+                retargeted = old_tid != target_id
+                if old_head := _shared_head(db, project, old_tid):
+                    indep_prior.extend(store._visibility_markers(old_head.get("provenanceTags")))
+                    prior_prov.extend(store._visibility_markers(
+                        old_head.get("tags") if retargeted else (), old_head.get("provenanceTags")
+                    ))
+                prior_prov.extend(prov_map.get(old_tid, ()))
+                if old_brev := prior.get("baseRev"):
+                    prior_prov.extend((live_pins.get((old_tid, old_brev)) or {}).get("provenanceTags", ()))
+                    for r_row in store._pinned_card_rows(db, project, [dict(id=old_tid, rev=old_brev)]):
+                        r_card = store._card(r_row, project)
+                        indep_prior.extend(store._visibility_markers(r_card.get("provenanceTags")))
+                        prior_prov.extend(store._visibility_markers(
+                            r_card.get("tags") if retargeted else (), r_card.get("provenanceTags")
+                        ))
+            if op != "create":
+                indep_prior.extend(store._visibility_markers(target.get("provenanceTags")))
+                prior_prov.extend(store._visibility_markers(target.get("provenanceTags")))
+                prior_prov.extend(prov_map.get(target_id, ()))
+            if prior_card := prior.get("card"):
+                prior_prov.extend(store._visibility_markers(prior_card.get("tags")))
+                for ref in prior_card.get("refs", ()):
+                    prior_prov.extend(prov_map.get(ref["id"], ()))
+                    prior_prov.extend((live_pins.get((ref["id"], ref["rev"])) or {}).get("provenanceTags", ()))
+                if prior_card.get("refs"):
+                    for r_row in store._pinned_card_rows(db, project, prior_card["refs"]):
+                        r_card = store._card(r_row, project)
+                        prior_prov.extend(store._visibility_markers(r_card.get("tags"), r_card.get("provenanceTags")))
+            covered_new = set()
+            if card:
+                covered_new.update(store._visibility_markers(card.get("tags")))
+            if card and card.get("refs"):
+                for ref in card["refs"]:
+                    covered_new.update(store._visibility_markers(prov_map.get(ref["id"], ())))
+                    covered_new.update(
+                        store._visibility_markers((live_pins.get((ref["id"], ref["rev"])) or {}).get("provenanceTags", ()))
+                    )
+                for r_row in store._pinned_card_rows(db, project, card["refs"]):
+                    r_card = store._card(r_row, project)
+                    covered_new.update(store._visibility_markers(r_card.get("tags"), r_card.get("provenanceTags")))
+            indep_set = set(store._visibility_markers(indep_prior))
+            uncovered_prior = [
+                m for m in store._visibility_markers(indep_prior, prior_prov)
+                if m != "NDA:仅本机" and (m in indep_set or m not in covered_new)
+            ]
+            if uncovered_prior:
+                merged_p = store._visibility_markers(merged_p, uncovered_prior)
         if card:
-            self._require_shareable_card(project, card)
+            self._require_shareable_card(project, dict(card, provenanceTags=merged_p) if merged_p else card)
         if supplied:
             if op in ("revise", "merge"):
                 card = self._proposal_card(op, card, target)
             self._check_refs(db, project, target_id, card["refs"])
-            store._validate_refs(db, project, target_id, card["refs"])
+            self._validate_shared_refs(db, project, target_id, card["refs"])
         audit = {} if op == "retire" else self._audit_card_candidate(project, card, target_id=target_id)
-        return dict(op=op, targetId=target_id, targetCode=code, baseRev=base, card=card, reason=reason, audit=audit)
+        result = dict(op=op, targetId=target_id, targetCode=code, baseRev=base, card=card, reason=reason, audit=audit)
+        if merged_p:
+            result["provenanceTags"] = merged_p
+        if pmic_mode and op in ("revise", "merge"):
+            ids = values.get("explicitRefIds")
+            if ids is None and prior.get("targetId") == target_id:
+                ids = [r["id"] for r in card["refs"] if r["id"] in prior.get("explicitRefIds", ())]
+            if ids:
+                selected = store._explicit_ref_ids(ids, card["refs"])
+                _need(all(r in target["refs"] for r in card["refs"] if r["id"] in selected),
+                      "手动确认的引用须为原卡已有版次。")
+                result["explicitRefIds"] = selected
+        return result
 
     def _approve_card(self, db, project, proposal, d, event_id):
         target, rev = proposal["targetId"], proposal["baseRev"]
+        approval = {}
         target_card = _active_target(db, project, target, rev) if target else None
         if proposal["op"] == "retire":
             _need(not {"mergedCard", "mergeTargetId", "mergeTargetRev"}.intersection(d), "撤回不能修改正文或目标。")
@@ -2614,16 +3038,52 @@ class Collaboration:
             source = proposal["card"] if op in ("revise", "merge") else None
             card = self._proposal_card(op, card, target_card, merge_source=source)
             self._check_refs(db, project, target, card["refs"])
-            store._validate_refs(db, project, target, card["refs"])
+            self._validate_shared_refs(db, project, target, card["refs"])
             if not d.get("allowConflict"):
                 audit = self._audit_card_candidate(project, card, target_id=target)
                 _match(audit["verdict"] != "conflict", _CONFLICT)
             fields = dict(card, action="capture", state="active")
+            if proposal.get("provenanceTags"):
+                approval["independent_provenance"] = proposal["provenanceTags"]
+            prov_map, live_pins = _projected_provenance_map(db, project, self.core)
+            extra_prov = []
+            indep_prov = list(approval.get("independent_provenance", ()))
+            if proposal.get("targetId"):
+                retargeted_approval = proposal["targetId"] != target
+                orig_target = _shared_head(db, project, proposal["targetId"])
+                if orig_target:
+                    indep_prov.extend(store._visibility_markers(orig_target.get("provenanceTags")))
+                    extra_prov.extend(store._visibility_markers(
+                        orig_target.get("tags") if retargeted_approval else (), orig_target.get("provenanceTags")
+                    ))
+                extra_prov.extend(prov_map.get(proposal["targetId"], ()))
+            if target_card:
+                indep_prov.extend(store._visibility_markers(target_card.get("provenanceTags")))
+                extra_prov.extend(store._visibility_markers(target_card.get("provenanceTags")))
+                extra_prov.extend(prov_map.get(target, ()))
+            if cleaned_indep := store._visibility_markers(indep_prov):
+                approval["independent_provenance"] = cleaned_indep
+            prop_card = proposal.get("card") or {}
+            extra_prov.extend(store._visibility_markers(prop_card.get("tags")))
+            prop_refs = prop_card.get("refs") or ()
+            if prop_refs:
+                for ref in prop_refs:
+                    extra_prov.extend(prov_map.get(ref["id"], ()))
+                    extra_prov.extend((live_pins.get((ref["id"], ref["rev"])) or {}).get("provenanceTags", ()))
+                for r_row in store._pinned_card_rows(db, project, prop_refs):
+                    r_card = store._card(r_row, project)
+                    extra_prov.extend(store._visibility_markers(r_card.get("tags"), r_card.get("provenanceTags")))
+            if cleaned_extra := store._visibility_markers(extra_prov):
+                approval["extra_provenance"] = cleaned_extra
             if target:
                 fields.update(action="revise", id=target, rev=rev)
+                if target == proposal["targetId"] and proposal.get("explicitRefIds"):
+                    approval["approved_explicit"] = [r["id"] for r in card["refs"]
+                                                     if r in proposal["card"]["refs"]
+                                                     and r["id"] in proposal["explicitRefIds"]]
         fields["reason"] = proposal["reason"] or d.get("note", "").strip() or "负责人确认合入项目知识"
         if _me(_room(db, project))["isHost"]:
-            return self._write_shared_card(db, project, fields, proposal["fromName"])
+            return self._write_shared_card(db, project, fields, proposal["fromName"], **approval)
 
         # The host may have declined the proposal or advanced the target while this
         # architect was offline. Prepare the exact revision with CoreStore, but only
@@ -2631,7 +3091,7 @@ class Collaboration:
         if target:
             _require_free_revision(db, project, target, rev + 1)
         db.execute("SAVEPOINT aw_pending_approval")
-        result = self._write_shared_card(db, project, fields, proposal["fromName"], parent_id=event_id)
+        result = self._write_shared_card(db, project, fields, proposal["fromName"], parent_id=event_id, **approval)
         publication = db.execute(
             """SELECT body FROM collab_outbox JOIN collab_auto_publications USING(project,event_id)
                WHERE project=? AND parent_id=? AND state='pending' AND json_extract(body,'$.kind')='card.published'
@@ -2919,9 +3379,27 @@ class Collaboration:
             _need(set(data) == fields, "项目知识审批字段无效。")
             p.update(state=states[decision], decisionNote=note)
         else:
+            pmic_mode = getattr(self.core, "pmic_only", False)
             fields = {"op", "targetId", "targetCode", "baseRev", "reason", "card", "audit"}
+            allowed_fields = set(fields)
+            if pmic_mode or not host_receive:
+                if "explicitRefIds" in data:
+                    if not pmic_mode:
+                        store._explicit_ref_ids(data["explicitRefIds"], (data.get("card") or {}).get("refs"))
+                    allowed_fields.add("explicitRefIds")
+                    if pmic_mode:
+                        fields.add("explicitRefIds")
+            if "provenanceTags" in data:
+                raw_pt = data["provenanceTags"]
+                _need(type(raw_pt) is list and len(raw_pt) <= 512 and all(type(t) is str for t in raw_pt),
+                      "共享保密标记格式无效。")
+                cleaned_pt = store._visibility_markers(t.strip() for t in raw_pt)
+                _need(len(cleaned_pt) == len(set(t.strip() for t in raw_pt)) and "NDA:仅本机" not in cleaned_pt,
+                      "共享保密标记无效。")
+                allowed_fields.add("provenanceTags")
+                fields.add("provenanceTags")
             extra = {"id"} if not prior else {"id", "previous", "note"}
-            _need(set(data) == fields | extra, "项目知识提案字段无效。")
+            _need(set(data) == allowed_fields | extra, "项目知识提案字段无效。")
             content = {k: data[k] for k in fields}
             # Recheck client-supplied audits on the host. Replicas replay the accepted
             # audit unchanged, even if their private card numbers or intake version differ.
@@ -3002,17 +3480,21 @@ class Collaboration:
             _match(data["domain"] in member["domains"], "不能跨职责域维护知识卡。")
             if host_receive:
                 self._require_shareable_card(pid, data)
+                self._require_publication_provenance(db, pid, data)
             if "takeoverId" in data:
                 data = data.copy()
                 _check_decision(db, pid, roster, actor, data.pop("takeoverId"), "approve")
             elif host_receive and not can_approve_knowledge(member) and store._revision(data["rev"]) > 1:
                 _match(_shared_head(db, pid, data["id"]), _PROPOSE_FIRST)
             if replica_seq is not None and _card_conflicted(
-                db, pid, data["id"], data["refs"], approver=can_approve_knowledge(member)
+                db, pid, data["id"], data["refs"], approver=can_approve_knowledge(member),
+                compacted_ids=data.get("compactedIds", ()) if getattr(self.core, "pmic_only", False) else (),
             ):
                 db.execute("INSERT INTO collab_conflicts VALUES(?,?,?)", (pid, replica_seq, data["id"]))
                 return
             self._check_refs(db, pid, data["id"], data["refs"])
+            if host_receive:
+                _match(not self._blocked_checklist(db, pid, data), _UNSHARED_CHECKLIST)
             if replica_seq is not None:
                 self._reconcile_direct_card(db, room, data)
             self._receive_card(db, pid, data, member)
@@ -3066,6 +3548,7 @@ class Collaboration:
                     _active_target(db, pid, proposal["targetId"], proposal["baseRev"])
                 item = publication["payload"]
                 if item["state"] == "active":
+                    self._require_publication_provenance(db, pid, item, proposal=proposal)
                     if getattr(self.core, "pmic_only", False):
                         # Validate signed peer approvals before the publication replaces the shared head.
                         target = _shared_head(db, pid, item["id"])
@@ -3075,7 +3558,7 @@ class Collaboration:
                             source = proposal["card"] if op in ("revise", "merge") else None
                             checked = self._proposal_card(op, card, target, merge_source=source)
                             _need(checked == card, "项目规格基线修订须保留规格基线标签。")
-                    store._validate_refs(db, pid, item["id"], store._refs(item["refs"]))
+                    self._validate_shared_refs(db, pid, item["id"], store._refs(item["refs"]))
                 self._apply(db, room, publication, actor, host_receive=True)
                 room["last_seq"] += 1
                 _append(db, pid, room["last_seq"], publication)
@@ -3587,6 +4070,8 @@ class Collaboration:
         ready_shared = shared - blocked
         # Batch adoption has uncommitted heads. An independent read would still see drafts.
         view = self.core.view(project) if selected is None else self.store._snapshot(project, _db=db)
+        graph = (self._sharing_graph(db, project, view=view, shared=ready_shared)
+                 if getattr(self.core, "pmic_only", False) else None)
         # Room creation, seat handover and batch adoption all publish through this filter.
         cards = {
             c["id"]: c for c in view["cards"]
@@ -3594,6 +4079,7 @@ class Collaboration:
             and c["id"] not in ready_shared and c["state"] == "active"
             and not c["stale"] and not c.get("peerReadOnly") and c.get("library") != "personal"
             and not self._is_local_only_card(project, c)
+            and not self._blocked_checklist(db, project, c, graph)
         }
         parents = {key: {r["id"] for r in c["refs"]} for key, c in cards.items()}
         # on_store already published revisions of previously shared heads.
@@ -3606,7 +4092,7 @@ class Collaboration:
                 self._protect(card.get("source", ""))
                 self._publish_card(
                     db, project, key, card["rev"], preferred_domain=preferred_domain, parent_id=parent_id,
-                    takeover_id=takeover_id
+                    takeover_id=takeover_id, sharing_graph=graph
                 )
                 ready_shared.add(key)
                 if key not in shared or selected is not None:
@@ -3800,9 +4286,13 @@ class Collaboration:
             raise ValueError("未知协同操作。")
         return dict(ok=True)
 
-    def operate(self, d):
+    def operate(self, d, *, _provenance_tags=(), _fingerprint=None):
         action, project = d["action"], d.get("projectId")
-        _need(set(d) <= ACTIONS[action] | {"action", "requestId", "projectId"}, "协同操作含未授权字段。")
+        allowed = ACTIONS[action] | {"action", "requestId", "projectId"}
+        if getattr(self.core, "pmic_only", False) and action in ("proposeCard", "supplementCardProposal"):
+            allowed.add("explicitRefIds")
+        _need(set(d) <= allowed, "协同操作含未授权字段。")
+        command = dict(d, provenanceTags=list(_provenance_tags)) if _provenance_tags else d
         if action == "collabAddresses":
             details = peer.local_address_details(allow_loopback=self.allow_loopback)
             return dict(addresses=[d["ip"] for d in details], addressDetails=details)
@@ -3849,7 +4339,7 @@ class Collaboration:
                 self._signal(project)
             else:
                 rid = store._request_id(d["requestId"])
-                fingerprint = hashlib.sha256(peer.wire(d)).hexdigest()
+                fingerprint = _fingerprint or hashlib.sha256(peer.wire(d)).hexdigest()
                 deferred_marks = []
                 with self.store._open(write=True) as db:
                     prior = db.execute("SELECT * FROM requests WHERE request_id=?", (rid,)).fetchone()
@@ -3865,7 +4355,7 @@ class Collaboration:
                         member, deferred_marks = json.loads(pending["member"]), json.loads(pending["pins"])
                     else:
                         room = _room(db, project)
-                        answer = self._command(db, room, d, deferred_marks)
+                        answer = self._command(db, room, command, deferred_marks)
                         db.execute("INSERT INTO requests VALUES(?,?,?)", (rid, fingerprint, _dump(answer)))
                         if deferred_marks:
                             member = _me(room)

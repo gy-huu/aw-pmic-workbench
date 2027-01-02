@@ -222,6 +222,19 @@ def _tags(values):
     return list(dict.fromkeys(_text(v, 40, "标签", required=True) for v in values))
 
 
+def _nda_tags(tags, baseline_markers=()):
+    if "NDA:仅本机" in tags:
+        return tags
+    tags = list(tags)
+    if len(tags) == 24:
+        # Reserve the marker without displacing the PDK or changing the module.
+        drop = next((i for i in reversed(range(len(tags)))
+                     if not tags[i].upper().startswith(("PDK:", "模块:", "模块："))
+                     and tags[i] not in baseline_markers and tags[i] not in ("参考设计清单", "器件选型表")), -1)
+        tags.pop(drop)
+    return [*tags, "NDA:仅本机"]
+
+
 def _refs(values, *, limit=64, allow_digest=False):
     _need(type(values) is list and len(values) <= limit, f"引用应为列表，最多 {limit} 项。")
     refs, seen = [], set()
@@ -247,7 +260,47 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-def _prepare(data, worker):
+def _visibility_markers(*groups):
+    """The only provenance that can travel with an independent copy."""
+    return sorted({t for group in groups for t in group or ()
+                   if isinstance(t, str) and (t == "NDA:仅本机" or t[:4].casefold() == "pdk:")})
+
+
+def _explicit_ref_ids(ids, refs=None):
+    _need(type(ids) is list and len(ids) <= 64, "请核对手动引用的卡片编号。")
+    ids = [_identifier(key, "K") for key in ids]
+    _need(len(ids) == len(set(ids)), "手动引用不能重复。")
+    if refs is not None:
+        _need(set(ids) <= {r["id"] for r in refs}, "手动引用须对应本次保留的工作卡依据。")
+    return sorted(ids)
+
+
+def _conversion_pin(source, project):
+    """Normalize the request identity without consulting a mutable live card."""
+    if isinstance(source, str):
+        return dict(id=_identifier(source, "K"), projectId=project)
+    _need(type(source) is dict and source.keys() <= {"id", "rev", "library", "projectId"}, "原卡标识无效。")
+    pin = dict(id=_identifier(source.get("id"), "K"), rev=_revision(source.get("rev")),
+               projectId=source.get("projectId", project))
+    if pin["projectId"] != PERSONAL_PROJECT_ID:
+        _identifier(pin["projectId"], "P")
+    if "library" in source:
+        _need(source["library"] in ("personal", "project"), "原卡知识库无效。")
+        pin["library"] = source["library"]
+    return pin
+
+
+def _conversion_card(pin, cards):
+    card = next((c for c in cards if c["id"] == pin["id"]), None)
+    _match(card and card["state"] != "retired" and pin.get("rev", card["rev"]) == card["rev"]
+           and pin.get("library", card["library"]) == card["library"]
+           and (pin["projectId"] == card["projectId"]
+                or (card["library"] == "personal" and pin["projectId"] == PERSONAL_PROJECT_ID)),
+           "原卡已变化，请重新打开最新版再转化。")
+    return card
+
+
+def _prepare(data, worker, *, pmic_only=False):
     _need(type(data) is dict, "请提交一项知识库操作。")
     data = data.copy()
     if worker:
@@ -264,6 +317,8 @@ def _prepare(data, worker):
         _need(type(data.get("autoShareRefs", False)) is bool, "自动共享引用标记必须是布尔值。")
         if action in ("capture", "revise"):
             allowed.add("library")
+            if pmic_only:
+                allowed.update(("convertFrom", "explicitRefIds"))
             _need(data.get("library", "project") in ("project", "personal"), "请选择项目知识或本人知识。")
         if action == "capture":
             # A copied AI draft can keep its label, but only the receipt adapter may bind a sourceKey.
@@ -313,6 +368,10 @@ def _prepare(data, worker):
             data["tags"] = _tags(data["tags"])
         if "refs" in data:
             data["refs"] = _refs(data["refs"])
+        if "convertFrom" in data:
+            data["convertFrom"] = _conversion_pin(data["convertFrom"], data["projectId"])
+        if "explicitRefIds" in data:
+            data["explicitRefIds"] = _explicit_ref_ids(data["explicitRefIds"], data.get("refs"))
     digest = hashlib.sha256(_dump(data).encode("utf-8")).hexdigest()
     return data, request, digest
 
@@ -456,13 +515,128 @@ def card_digest(card):
     return hashlib.sha256(_dump(content).encode()).hexdigest()
 
 
-def _pinned_card_rows(db, pid, refs):
+def _pinned_card_rows(db, pid, refs, *, full_histories=None):
     # Visit pins first so SQLite uses the full (project_id, id, rev) index.
+    if full_histories is not None:
+        # A historical source may itself have dropped an older dependency.
+        # UNION visits each revision once, including in malformed cyclic imports.
+        return db.execute(
+            """WITH RECURSIVE pins(id,rev) AS (
+                   SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(:pins)
+                   UNION
+                   SELECT r.id,r.rev FROM json_each(:histories) w CROSS JOIN card_revisions r
+                   WHERE r.project_id IN (:pid,:personal) AND r.id=w.value
+                   UNION
+                   SELECT json_extract(a.value,'$.id'),json_extract(a.value,'$.rev')
+                   FROM pins p CROSS JOIN card_revisions r CROSS JOIN json_each(r.refs) a
+                   WHERE r.project_id IN (:pid,:personal) AND r.id=p.id AND r.rev=p.rev
+                   UNION
+                   SELECT json_extract(a.value,'$.id'),json_extract(a.value,'$.rev')
+                   FROM pins p CROSS JOIN card_revisions r CROSS JOIN json_each(r.details,'$.compactedFrom') a
+                   WHERE r.project_id IN (:pid,:personal) AND r.id=p.id AND r.rev=p.rev
+                   UNION
+                   SELECT s.id,s.rev FROM pins p CROSS JOIN card_revisions r
+                     CROSS JOIN json_each(r.details,'$.compactedIds') a CROSS JOIN card_revisions s
+                   WHERE r.project_id=:pid AND r.id=p.id AND r.rev=p.rev
+                     AND s.project_id=:pid AND s.id=a.value
+               ) SELECT r.* FROM pins p CROSS JOIN card_revisions r
+                 WHERE r.project_id IN (:pid,:personal) AND r.id=p.id AND r.rev=p.rev""",
+            dict(pins=_dump(refs), histories=_dump(full_histories), pid=pid, personal=PERSONAL_PROJECT_ID),
+        )
     return db.execute(
         """SELECT r.* FROM json_each(?) p CROSS JOIN card_revisions r
            ON r.project_id IN (?,?) AND r.id=json_extract(p.value,'$.id')
            AND r.rev=json_extract(p.value,'$.rev')""", (_dump(refs), pid, PERSONAL_PROJECT_ID)
     )
+
+
+def _continuous_refs(refs, revisions, latest):
+    """Reconstruct pre-autoRefs ledgers conservatively, including gaps and manual re-additions."""
+    common = {(r["id"], r["rev"]) for r in refs}
+    count = 0
+    for row in revisions:
+        if not row or not common:
+            return []
+        common.intersection_update((r["id"], r["rev"]) for r in row["refs"])
+        count += 1
+    return [r for r in refs if (r["id"], r["rev"]) in common] if count == latest else []
+
+
+def _inherit_card_provenance(old, details, refs, *, auto_refs=None):
+    """Keep local-only identifiers through a team edit without putting them on the wire."""
+    for field in ("compactedFrom", "compactedIds", "mergedIntoId"):
+        if field in old:
+            details[field] = old[field]
+    if "provenanceTags" in old or "provenanceTags" in details:
+        markers = _visibility_markers(old.get("provenanceTags"), details.get("provenanceTags"))
+        if markers:
+            details["provenanceTags"] = markers
+    if "autoRefs" in old:
+        details["autoRefs"] = [r for r in refs if r in old["autoRefs"] and (auto_refs is None or r in auto_refs)]
+
+
+_CARD_CODE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(K[0-9]{3,12})(?![A-Za-z0-9_])")
+
+
+def _worker_history(heads, history, lookup=None):
+    ref_lookup = heads if lookup is None else lookup
+    for key, card in heads.items():
+        if (card.get("origin") == "worker" or "autoRefs" in card) and "autoRefs" not in card:
+            first = card.get("sharedFromRev", 1) if card.get("peerReadOnly") else 1
+            revisions = [history.get((key, rev)) for rev in range(first, card["rev"] + 1)]
+            auto = _continuous_refs(card["refs"], revisions, card["rev"] - first + 1)
+            if auto and not card.get("peerReadOnly"):
+                cited = set(_CARD_CODE_TOKEN_RE.findall("\n".join(
+                    str((rev_card or {}).get(f, ""))
+                    for rev_card in revisions
+                    for f in ("title", "scope", "body")
+                )))
+                if cited:
+                    auto = [r for r in auto if (ref_lookup.get(r["id"]) or {}).get("code", "") not in cited]
+            card["autoRefs"] = auto
+
+
+def _mark_shared_checklists(db, pid, heads):
+    # Local publication lives in collab_cards. Archive and write-time checks
+    # also need this fact before the collaboration layer decorates a live view.
+    if (any(c["state"] == "retired" and "mergedIntoId" not in c
+            and _MERGED_CHECKLIST_RE.fullmatch((c.get("reason") or "").strip()) for c in heads.values())
+            and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collab_cards'").fetchone()):
+        for row in db.execute("SELECT id FROM collab_cards WHERE project=?", (pid,)):
+            if row[0] in heads:
+                heads[row[0]]["shared"] = True
+
+
+def _dependency_history(db, pid, heads, extra=()):
+    """Resolve all pins, including original worker receipts, in one indexed query."""
+    requested = set(extra)
+    pairs = requested.copy()
+    full_histories = set()
+    for key, card in heads.items():
+        pairs.update((r["id"], r["rev"]) for r in (*card["refs"], *card.get("compactedFrom", ())))
+        # The public checklist knows only the source IDs. Include every local
+        # source revision, especially the last active revision before retirement.
+        full_histories.update(card.get("compactedIds", ()))
+        if card.get("origin") == "worker" or "autoRefs" in card:
+            pairs.add((key, 1))
+            if card.get("sharedFromRev", 1) > 1:
+                pairs.add((key, card["sharedFromRev"]))
+            if "autoRefs" not in card and card["rev"] > 1 and card["refs"]:
+                full_histories.add(key)
+    # Snapshot heads are already in memory. Re-read explicit batch requests,
+    # since collaboration can replace even the same numbered revision.
+    history, pins = {}, []
+    for key, rev in pairs:
+        if (key, rev) not in requested and key in heads and heads[key]["rev"] == rev:
+            history[key, rev] = heads[key]
+        else:
+            pins.append(dict(id=key, rev=rev))
+    if pins or full_histories:
+        for row in _pinned_card_rows(db, pid, pins, full_histories=sorted(full_histories)):
+            history[row["id"], row["rev"]] = _card(row, pid)
+    _mark_shared_checklists(db, pid, heads)
+    _worker_history(heads, history)
+    return history
 
 
 def _architecture_digests(db, pid, refs):
@@ -501,11 +675,11 @@ def _heads(db, project, full=False, *, include_kind=False):
     # A personal write sees only the personal graph. Leave bodies in SQLite
     # for write-time checks and count each library's labels independently.
     columns = "r.*" if full else "r.project_id,r.id,r.rev,r.state,r.refs"
-    if include_kind:
+    if include_kind and not full:
         columns += ",json_extract(r.details,'$.kind') AS kind"
     # Head rows are inserted once, never deleted or replaced. Their per-project
     # creation order therefore gives the same label without fetching the body.
-    order = "r.rowid DESC" if full else "h.rowid"
+    order = "r.rowid DESC" if full and not include_kind else "h.rowid"
     result, counts = {}, defaultdict(int)
     cursor = db.execute(
         f"""SELECT {columns} FROM card_heads h JOIN card_revisions r
@@ -584,7 +758,7 @@ def _check_export_size(db, selection):
     _need(size <= EXPORT_MAX_BYTES, "知识历史超过 16 MiB，请分项目整理。")
 
 
-def _all_revisions(db, selection):
+def _all_revisions(db, selection, *, pmic_only=False, worker_refs=None, history_out=None):
     """Read this project's heads and all older versions with one indexed join.
 
     Keep the same head order as view() and the same per-card order as history().
@@ -606,10 +780,19 @@ def _all_revisions(db, selection):
             past[key].append(card)
     _need(past.keys() <= heads.keys(), "知识修订缺少当前版本，请核对备份。")
     ordered = {k: heads[k] for k in sorted(heads, key=head_order.get)}
-    reasons, cause = _staleness(ordered, clipped)
+    by_code = checklist_index(ordered.values()) if pmic_only else None
+    if pmic_only:
+        if history_out is None:
+            history_out = {}
+        history_out.update(((key, card["rev"]), card) for key, card in heads.items())
+        history_out.update(((key, card["rev"]), card) for key, rows in past.items() for card in rows)
+        _mark_shared_checklists(db, selection["project"], ordered)
+        reasons, cause = _project_dependencies(ordered, history_out, worker_refs, clipped)
+    else:
+        reasons, cause = _staleness(ordered, clipped)
     history = {
         key: [
-            _display(old, ordered, reasons, cause)
+            _display(old, ordered, reasons, cause, by_code)
             for old in sorted(past.get(key, ()), key=lambda c: c["rev"])
         ]
         for key in heads
@@ -641,12 +824,86 @@ def _label(heads, key):
     return f"{code}（{key}）" if code else key
 
 
-def _mismatch(ref, heads):
+_MERGED_CHECKLIST_RE = re.compile(r"^已合并归入模块检查单\s+(K[0-9]{3,12})\s*$")
+
+
+def checklist_index(cards):
+    index = {}
+    for c in cards:
+        if c.get("library", "project") == "project" and "模块检查单" in (c.get("tags") or ()):
+            pid = c.get("projectId", c.get("project_id"))
+            index[pid, c["code"]] = c
+            if c.get("id"):
+                index[pid, c["id"]] = c
+    return index
+
+
+def checklist_chain(target, by_code):
+    """Follow only reciprocal, same-project compaction records. Never rewrite a pin."""
+    if not target or target.get("state") != "retired" or target.get("library", "project") != "project":
+        return ()
+    pid = target.get("projectId", target.get("project_id"))
+    if not pid or not by_code:
+        return ()
+    cur, seen, chain = target, set(), []
+    while cur.get("state") == "retired":
+        match = _MERGED_CHECKLIST_RE.fullmatch((cur.get("reason") or "").strip())
+        code = cur.get("code")
+        identity = cur.get("id") or code
+        if not match or not code or identity in seen:
+            return ()
+        seen.add(identity)
+        # Assigning a peer's next local K-number must never redirect a
+        # retirement to a different card, even when both bodies cite that number.
+        link = cur.get("mergedIntoId")
+        nxt = by_code.get((pid, link or match[1]))
+        if (not nxt or nxt.get("projectId", nxt.get("project_id")) != pid
+                or nxt.get("library", "project") != "project" or not nxt.get("code")
+                or (nxt.get("id") or nxt["code"]) in seen or "模块检查单" not in (nxt.get("tags") or ())):
+            return ()
+        if "mergedIntoId" in cur or "compactedIds" in nxt:
+            if (not link or link != nxt.get("id") or not cur.get("id")
+                    or not isinstance(nxt.get("compactedIds"), (list, tuple))
+                    or cur["id"] not in nxt["compactedIds"]):
+                return ()
+        else:
+            # Only legacy, local records can rely on reciprocal display codes.
+            if (any(c.get("shared") or c.get("remoteCode") or c.get("peerReadOnly") for c in (cur, nxt))
+                    or nxt["code"] != match[1]
+                    or not re.search(rf"(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])", nxt.get("body") or "")):
+                return ()
+        chain.append(nxt)
+        cur = nxt
+    return tuple(chain) if cur.get("state") in ("active", "draft") else ()
+
+
+def checklist_successor(target, by_code):
+    chain = checklist_chain(target, by_code)
+    return chain[-1] if chain else None
+
+
+def pinned_successor_chain(ref, card, by_code):
+    # The only intervening revision allowed on the pinned card is its retirement.
+    if (by_code and card and card["state"] == "retired" and ref.get("id") == card.get("id")
+            and type(ref.get("rev")) is int and ref["rev"] > 0
+            and card["rev"] == ref["rev"] + 1):
+        return checklist_chain(card, by_code)
+    return ()
+
+
+def pinned_successor(ref, card, by_code):
+    chain = pinned_successor_chain(ref, card, by_code)
+    return chain[-1] if chain else None
+
+
+def _mismatch(ref, heads, successor=None):
     key = _label(heads, ref["id"])
     target = heads.get(ref["id"])
     if not target:
         return f"上游 {key} 不在当前项目。"
     if target["state"] == "retired":
+        if successor:
+            return "" if successor["state"] == "active" else f"上游 {key} 所归入的 {successor['code']} 尚未生效。"
         return f"上游 {key} 已撤回，请更换依据。"
     if target["rev"] != ref["rev"]:
         return f"上游 {key} 已从第 {ref['rev']} 版更新到第 {target['rev']} 版，请重新核对。"
@@ -655,47 +912,131 @@ def _mismatch(ref, heads):
     return ""
 
 
-def _validate_refs(db, project, key, refs, heads=None):
+def _dependencies(card, heads, worker_refs, history, protected=None):
+    # Older worker receipts stored every input. Keep the original refs for
+    # history and digest checks, projecting only the applicable edges here.
+    if worker_refs and (card.get("origin") == "worker" or "autoRefs" in card):
+        refs = worker_refs(card["refs"], card, heads, history)
+        if protected and card["id"] in protected:
+            return [r for r in card["refs"] if r["id"] in protected[card["id"]] or r in refs]
+        return refs
+    return card["refs"]
+
+
+def _intrinsic_private(card):
+    return (card.get("localOnly") or "NDA:仅本机" in card.get("tags", ())
+            or "NDA:仅本机" in card.get("provenanceTags", ()))
+
+
+_CYCLE = "引用会形成循环，请移除直接或间接指向本卡的依据。"
+
+
+def _validate_refs(db, project, key, refs, heads=None, *, pmic_only=False, worker_refs=None, card=None,
+                   history=None, worker_receipt=False):
     if not refs:
         return
+    if not pmic_only:
+        worker_refs = None
     if heads is None:
-        heads = _heads(db, project)
-    stack, visited = list(refs), set()
+        heads = _heads(db, project, full=pmic_only)
+    by_code = checklist_index(heads.values()) if pmic_only else None
+    protected = {}
+    if pmic_only:
+        inherited = heads.get(key, {}).get("refs", ())
+        for ref in refs:
+            if ref not in inherited:
+                # A trusted job receipt inherits the immutable dispatch pins
+                # even when collection happens after compaction.
+                successor = pinned_successor(ref, heads.get(ref["id"]), by_code) if worker_receipt else None
+                issue = _mismatch(ref, heads, successor)
+                _match(not issue, issue)
+                _match(not (successor or heads[ref["id"]]).get("stale"), "选中的依据已经变化。请重新核对。")
+        if history is None:
+            history = _dependency_history(db, project, heads)
+        if worker_refs and any(c.get("origin") == "worker" or "autoRefs" in c for c in heads.values()):
+            _mark_private_provenance(heads, history, by_code, _intrinsic_private, protected=protected)
+        if worker_refs and card and (card["origin"] == "worker" or "autoRefs" in card) and key in heads:
+            proposed = dict(card, id=key, rev=heads[key]["rev"] + 1, refs=refs)
+            relevant = _dependencies(proposed, heads, worker_refs, history, protected)
+            refs = [r for r in refs if r not in inherited or r in relevant]
+    # Exit markers distinguish a shared ancestor from a cycle in an inherited
+    # checklist's own prerequisites. Keep deep chains off the Python stack.
+    stack, visited, visiting = list(refs), set(), {key}
     while stack:
         ref = stack.pop()
+        if isinstance(ref, str):
+            visiting.remove(ref)
+            visited.add(ref)
+            continue
         parent = ref["id"]
-        _match(parent != key, "引用会形成循环，请移除直接或间接指向本卡的依据。")
+        _match(parent != key, _CYCLE)
         if project == PERSONAL_PROJECT_ID:
             # A transaction-local snapshot may include both libraries.
             target = heads.get(parent, {})
             _match(target.get("library") == "personal" or target.get("project_id") == PERSONAL_PROJECT_ID,
                    "本人知识只能引用其他本人知识条目，不能依赖单一项目卡片。")
-        issue = _mismatch(ref, heads)
+        successor = pinned_successor(ref, heads.get(parent), by_code)
+        issue = _mismatch(ref, heads, successor)
         _match(not issue, issue)
+        if successor:
+            parent = successor["id"]
+        _match(parent != key and (not pmic_only or parent not in visiting), _CYCLE)
         if parent not in visited:
-            visited.add(parent)
-            stack.extend(heads[parent]["refs"])
+            if pmic_only:
+                visiting.add(parent)
+                stack.append(parent)
+            else:
+                visited.add(parent)
+            stack.extend(_dependencies(heads[parent], heads, worker_refs, history, protected))
 
 
-def _staleness(heads, clipped=()):
+def _staleness(heads, clipped=(), *, by_code=None, worker_refs=None, history=None, effective=None, protected=None):
     """One pass over edges. Keep the immediate parent and a bounded root cause for deep chains."""
     children, reasons, cause = defaultdict(list), defaultdict(list), {}
     # Historical personal pins stay stale even though the live head is private.
     for key in clipped:
         cause[key] = "本人知识已有新版，此版仅供追溯。"
         reasons[key].append(cause[key])
+    incoming = dict.fromkeys(heads, 0) if by_code is not None else None
     for key, card in heads.items():
-        for ref in card["refs"]:
-            issue = _mismatch(ref, heads)
+        resolved = {}
+        applicable = _dependencies(card, heads, worker_refs, history, protected)
+        if effective is not None and (card.get("origin") == "worker" or "autoRefs" in card):
+            card["decoupledRefs"] = [r.copy() for r in card["refs"] if r not in applicable]
+        for ref in applicable:
+            successor = pinned_successor(ref, heads.get(ref["id"]), by_code)
+            issue = _mismatch(ref, heads, successor)
             if issue:
                 reasons[key].append(issue)
                 cause.setdefault(key, issue)
             else:
-                children[ref["id"]].append(key)
+                children[successor["id"] if successor else ref["id"]].append(key)
+                if incoming is not None:
+                    incoming[key] += 1
+            if effective is not None:
+                pin = dict(id=successor["id"], rev=successor["rev"]) if successor and not issue else ref.copy()
+                resolved[pin["id"]] = pin
+        if effective is not None:
+            effective[key] = list(resolved.values())
+    if incoming is not None:
+        # Kahn's residual vertices are precisely the cycles and their dependents.
+        # A retirement can introduce a self-loop or a longer cycle after validation.
+        ready = deque(k for k, count in incoming.items() if not count)
+        while ready:
+            for child in children[ready.popleft()]:
+                incoming[child] -= 1
+                if not incoming[child]:
+                    ready.append(child)
+        for key, count in incoming.items():
+            if count:
+                reasons[key].append(_CYCLE)
+                cause[key] = _CYCLE
     pending = deque(cause)
     while pending:
         parent = pending.popleft()
         for child in children[parent]:
+            if cause.get(child) == _CYCLE:
+                continue
             reasons[child].append(f"上游 {_label(heads, parent)} 的依据已失效。{cause[parent]}")
             if child not in cause:
                 cause[child] = cause[parent]
@@ -703,16 +1044,121 @@ def _staleness(heads, clipped=()):
     return reasons, cause
 
 
-def _display(card, heads, reasons, cause):
+def _mark_private_provenance(heads, history, by_code, is_private, extra_refs=None, *, protected=None):
+    """Follow privacy independently of the live dependency graph, at revision granularity."""
+    history = history or {}
+    extra_refs = extra_refs or {}
+    current = {key: (key, card.get("rev")) for key, card in heads.items()}
+    records = dict(history)
+    records.update((current[key], card) for key, card in heads.items())
+    revisions = defaultdict(list)
+    for node in records:
+        revisions[node[0]].append(node)
+    children, derived = defaultdict(set), defaultdict(set)
+    private, tags, inherited = set(), {}, defaultdict(set)
+    for node, card in records.items():
+        key = node[0]
+        # Carry visibility markers only. Historical bodies, job content and
+        # arbitrary labels must not become part of a derived card's view.
+        tags[node] = set(_visibility_markers(card.get("tags"), card.get("provenanceTags")))
+        if is_private(card):
+            private.add(node)
+            if card.get("provenanceTags") and is_private(dict(card, tags=card["provenanceTags"], localOnly=False)):
+                derived[node].add(key)
+        initial_refs = [
+            ref for rev_num in {1, card.get("sharedFromRev", 1)}
+            for ref in (history.get((key, rev_num)) or {}).get("refs", ())
+        ] if (card.get("origin") == "worker" or "autoRefs" in card) else ()
+        for source in card.get("compactedIds", ()):
+            for version in revisions[source]:
+                children[version].add((node, source))
+        for ref in (*card.get("refs", ()), *card.get("compactedFrom", ()),
+                    *initial_refs, *extra_refs.get(key, ())):
+            parent = ref["id"]
+            children[parent, ref["rev"]].add((node, parent))
+            if parent in current:
+                children[current[parent]].add((node, parent))
+            for hop in checklist_chain(heads.get(parent), by_code):
+                if hop["id"] == key:
+                    break
+                if hop["id"] in current:
+                    children[current[hop["id"]]].add((node, parent))
+    # One queue handles both current policy and the PDK markers that a later
+    # filter_model_cards call may have to reevaluate with a stricter policy.
+    queued = private | {node for node in records if tags[node]}
+    pending = deque(queued)
+    while pending:
+        parent = pending.popleft()
+        queued.remove(parent)
+        for child, source in children[parent]:
+            changed = False
+            if parent in private:
+                derived[child].add(source)
+                if child not in private:
+                    private.add(child)
+                    changed = True
+            if tags[parent]:
+                inherited[child].update(tags[parent])
+                if not tags[parent].issubset(tags[child]):
+                    tags[child].update(tags[parent])
+                    changed = True
+            if changed and child not in queued:
+                pending.append(child)
+                queued.add(child)
+    for node in private:
+        records[node]["localOnly"] = True
+    for node, markers in inherited.items():
+        records[node]["provenanceTags"] = sorted(markers.union(records[node].get("provenanceTags", ())))
+    derived = {node[0]: sources for node, sources in derived.items() if current.get(node[0]) == node}
+    if protected is not None:
+        protected.update(derived)
+    else:
+        # A service-level PDK restriction can become known after the store
+        # projected the graph. Restore omitted confidential worker pins.
+        for key, sources in derived.items():
+            card = heads[key]
+            if ("autoRefs" not in card and card.get("origin") != "worker") or "effectiveRefs" not in card:
+                continue
+            card["decoupledRefs"] = [r for r in card.get("decoupledRefs", ()) if r["id"] not in sources]
+            refs = {r["id"]: r for r in card["effectiveRefs"]}
+            for ref in card["refs"]:
+                if ref["id"] in sources:
+                    final = pinned_successor(ref, heads.get(ref["id"]), by_code)
+                    pin = dict(id=final["id"], rev=final["rev"]) if final and final["state"] == "active" else ref.copy()
+                    refs[pin["id"]] = pin
+            card["effectiveRefs"] = list(refs.values())
+    return set(derived)
+
+
+def _project_dependencies(heads, history, worker_refs, clipped=()):
+    """Add PMIC view metadata without changing any ledger field or digest."""
+    _worker_history(heads, history)
+    by_code = checklist_index(heads.values())
+    effective, protected = {}, {}
+    _mark_private_provenance(heads, history, by_code, _intrinsic_private, protected=protected)
+    reasons, cause = _staleness(heads, clipped, by_code=by_code, worker_refs=worker_refs,
+                                history=history, effective=effective, protected=protected)
+    for key, card in heads.items():
+        card["effectiveRefs"] = effective[key]
+    return reasons, cause
+
+
+def _display(card, heads, reasons, cause, by_code=None):
     head = heads[card["id"]]
     if card["rev"] == head["rev"]:
+        if "effectiveRefs" in head and card is not head:
+            card = dict(card, **{k: head[k] for k in (
+                "effectiveRefs", "decoupledRefs", "autoRefs", "provenanceTags", "localOnly"
+            ) if k in head})
         issues = reasons.get(card["id"], []).copy()
     else:
         issues = [f"本卡已有第 {head['rev']} 版，此版仅供追溯。"]
         for ref in card["refs"]:
-            issue = _mismatch(ref, heads)
-            if not issue and ref["id"] in cause:
-                issue = f"上游 {_label(heads, ref['id'])} 的依据已失效。{cause[ref['id']]}"
+            successor = pinned_successor(ref, heads.get(ref["id"]), by_code)
+            issue = _mismatch(ref, heads, successor)
+            parent = successor["id"] if successor else ref["id"]
+            if not issue and parent in cause:
+                issue = f"上游 {_label(heads, parent)} 的依据已失效。{cause[parent]}"
             if issue:
                 issues.append(issue)
     if card["state"] == "retired":
@@ -738,7 +1184,7 @@ def _archive_rechecks(cards):
             stale.add(key)
         if card.get("kind") == "question":
             questions.add(key)
-        for ref in card.get("refs", ()):
+        for ref in card.get("effectiveRefs", card.get("refs", ())):
             children[ref["id"]].append(key)
     pending = deque(stale | questions)
     while pending:
@@ -827,15 +1273,23 @@ def _archive_folder(name, at, archive_id):
     return f"{at[:10].replace('-', '')}_{component}_{archive_id[2:10]}"
 
 
-def _archive_snapshot(db, project, data, extra_stats, stale_ids):
+def _archive_snapshot(db, project, data, extra_stats, stale_ids, *, pmic_only=False, worker_refs=None,
+                      local_ids=(), baseline_markers=(), visibility=None):
     pid = project["id"]
     _need(extra_stats is None or type(extra_stats) is dict, "项目统计无效。")
     # Personal heads participate in dependency checks, but their content never leaves the live ledger.
-    heads = _heads(db, pid, include_kind=True)
-    reasons, _ = _staleness(heads)
+    heads = _heads(db, pid, full=pmic_only, include_kind=True)
+    if pmic_only:
+        reasons, _ = _project_dependencies(heads, _dependency_history(db, pid, heads), worker_refs)
+    else:
+        reasons, _ = _staleness(heads)
     history = defaultdict(list)
     for row in db.execute("SELECT * FROM card_revisions WHERE project_id=? ORDER BY id,rev", (pid,)):
         card = _card(row)
+        if pmic_only:
+            # Personal input visibility is retained independently of its local
+            # identity. Keep the original project-to-project pins for audit.
+            card["refs"] = [r for r in card["refs"] if heads.get(r["id"], {}).get("library") == "project"]
         # Internal job receipts, credentials and machine/peer identifiers are not portable.
         history[card["id"]].append({k: card[k] for k in _CONTENT | {
             "id", "rev", "code", "at", "reason", "origin", "revalidatedRev", "needsCheck"
@@ -843,9 +1297,11 @@ def _archive_snapshot(db, project, data, extra_stats, stale_ids):
     current = []
     for key, head in heads.items():
         stale = bool(reasons.get(key) or key in stale_ids)
-        if head["project_id"] == pid:
+        if head.get("library", "project") == "project" and head.get("project_id", pid) == pid:
             _need(history[key] and history[key][-1]["rev"] == head["rev"], "知识修订版本不完整。")
             current.append(dict(history[key][-1], stale=stale))
+            if pmic_only:
+                current[-1]["effectiveRefs"] = head["effectiveRefs"]
         else:
             current.append(dict(head, library="personal", stale=stale))
     result = classify_for_archive(current)
@@ -861,6 +1317,16 @@ def _archive_snapshot(db, project, data, extra_stats, stale_ids):
         if card["kind"] != "question" or card["state"] != "active":
             card["category"] = overrides.get(key, card["category"])
         card.update(body=head["body"], refs=head["refs"], history=history[key])
+        if pmic_only:
+            # Keep the portable policy with the archived revision. The existing
+            # history JSON survives SQLite recovery without a schema migration.
+            markers = _visibility_markers(heads[key].get("provenanceTags"), (visibility or {}).get(key))
+            if markers:
+                card["provenanceTags"] = head["provenanceTags"] = markers
+        if pmic_only and (key in local_ids or heads[key].get("localOnly")):
+            # Preserve confidentiality on the reusable copy even when a source
+            # job disappears on close. Never rewrite the original ledger.
+            card["tags"] = _nda_tags(card["tags"], baseline_markers)
         categories[card["category"]] += 1
         tiers[card["tier"]] += 1
     stats = dict(cardCount=len(cards), verifiedCount=tiers["verified"], total=len(cards), verified=tiers["verified"],
@@ -1097,6 +1563,11 @@ def _archived_card(row, *, full):
                 canPromotePersonal=row["tier"] == "verified")
     if full:
         card.update(body=row["body"], refs=json.loads(row["refs"]), history=json.loads(row["history"]))
+        markers = card["history"][-1].get("provenanceTags") if card["history"] else None
+    else:
+        markers = json.loads(row["provenance_tags"]) if row["provenance_tags"] else None
+    if markers:
+        card["provenanceTags"] = markers
     return card
 
 
@@ -1172,8 +1643,12 @@ def _delete_project_rows(db, pid):
 
 
 class CoreStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, pmic_only=False, worker_refs=None):
         self.root = Path(os.path.abspath(root))
+        self.pmic_only = pmic_only
+        # Edition checks belong at projection/validation time. An existing
+        # collaboration desk may attach the PMIC edition after construction.
+        self.worker_refs = worker_refs
         _need(not self.root.drive.startswith("\\\\"), "知识库需要本机目录。")
         self.db = self.root / "core.sqlite3"
         self.collab = None
@@ -1243,6 +1718,14 @@ class CoreStore:
             raise StorageError("知识库无法完整读取或保存，请核对文件和备份。") from None
 
     classify_for_archive = staticmethod(classify_for_archive)
+
+    def goal_history_map(self, project_id):
+        """Read just the immutable goal texts for a run citation walk."""
+        _identifier(project_id, "P")
+        with self._open() as db:
+            if db is None:
+                return {}
+            return dict(db.execute("SELECT rev,goal FROM project_goals WHERE project_id=?", (project_id,)))
 
     def list_architectures(self, project_id, *, include_refs=False, include_latest=False, include_blocks=False):
         _identifier(project_id, "P")
@@ -1351,7 +1834,8 @@ class CoreStore:
                     db.execute("INSERT INTO requests VALUES(?,?,?)", (request, fingerprint, _dump(prior)))
             return prior
 
-    def batch_capture_drafts(self, project_id, cards, request_id, *, distillation=None, origin="human"):
+    def batch_capture_drafts(self, project_id, cards, request_id, *, distillation=None, origin="human",
+                             _provenance_tags=None):
         """The entire batch and its per-card receipts share one write transaction."""
         _identifier(project_id, "P")
         request = _request_id(request_id)
@@ -1376,7 +1860,8 @@ class CoreStore:
             created = []
             numbers = {}
             for item in items:
-                answer = self.change(dict(item, requestId=uuid.uuid4().hex), _db=db, _numbers=numbers)
+                answer = self.change(dict(item, requestId=uuid.uuid4().hex), _db=db, _numbers=numbers,
+                                     **({"_provenance_tags": _provenance_tags} if _provenance_tags else {}))
                 title = item.get("title") or item["body"].strip().splitlines()[0][:160]
                 info = dict(id=answer["id"], code=answer["code"], rev=answer["rev"], title=title)
                 if distillation is not None:
@@ -1437,6 +1922,8 @@ class CoreStore:
         data = dict(action="capture", kind=card["kind"], title=card["title"], body=card["body"],
                     scope=card["scope"], tags=card["tags"], refs=[], shared=False, state="draft",
                     library=library, source=_text(composed, 2000, "来源"))
+        if self.pmic_only and (markers := _visibility_markers(card.get("provenanceTags"), card["tags"])):
+            data["provenanceTags"] = markers
         if strip_tags:
             data["tags"] = [tag for tag in card["tags"] if tag not in strip_tags]
         # Archive cards keep the original identity only in the revision history.
@@ -1449,7 +1936,8 @@ class CoreStore:
         if original.get("needsCheck") or original.get("reason") == SPEC_CHECK_REASON:
             data["reason"] = SPEC_CHECK_REASON
         owner, key, rev, code = self._write_card(
-            db, project, data, worker, revalidate=False, allow_peer_edit=False, author_name="", _numbers=_numbers
+            db, project, data, worker, revalidate=False, allow_peer_edit=False, author_name="", _numbers=_numbers,
+            pmic_only=self.pmic_only, worker_refs=self.worker_refs,
         )
         db.execute("UPDATE projects SET version=version+1 WHERE id=?", (owner,))
         answer = dict(ok=True, id=key, code=code, rev=rev, library=library)
@@ -1458,7 +1946,7 @@ class CoreStore:
         return answer
 
     def convert_card(self, project_id, card_id, *, target_library, request_id, stale_ids=(), source_rev=None,
-                     strip_tags=(), check_personal_kind=None):
+                     strip_tags=(), check_personal_kind=None, _local_ids=(), _visibility=()):
         """Copy a current head to the other library as a private, unverified draft."""
         _identifier(project_id, "P")
         _identifier(card_id, "K")  # Both libraries use K- UUIDs. Their display codes differ.
@@ -1489,6 +1977,15 @@ class CoreStore:
             _match(card["library"] == source_library and re.fullmatch(prefix + r"[0-9]{3,}", card["code"]),
                    "来源卡的知识库归属或编号无效。")
             _match(card["state"] != "retired", "已撤回的知识卡不能转化。")
+            stale = card["state"] != "active" or card_id in stale_ids
+            if self.pmic_only:
+                heads = _heads(db, project_id, full=True)
+                pins = _dependency_history(db, project_id, heads)
+                reasons, _ = _project_dependencies(heads, pins, self.worker_refs)
+                stale = stale or card_id in reasons
+                card["provenanceTags"] = _visibility_markers(heads[card_id].get("provenanceTags"), _visibility)
+                if card_id in _local_ids or heads[card_id].get("localOnly"):
+                    card["tags"] = _nda_tags(card["tags"], strip_tags)
             if target_library == "personal":
                 if check_personal_kind:
                     check_personal_kind(card["kind"])
@@ -1496,8 +1993,7 @@ class CoreStore:
                     project["name"], project_id,
                     lambda name: f"源自项目《{name}》· {card['code']}@r{card['rev']}（跨项目复用前请核对通用工况）",
                 )
-                if (card["state"] != "active" or card_id in stale_ids
-                        or card_id in _staleness(_heads(db, project_id))[0]):
+                if stale or (not self.pmic_only and card_id in _staleness(_heads(db, project_id))[0]):
                     scope = "[原项目卡状态：待核或需复查 · 复用前须重新核验]\n" + card["scope"]
                     card["scope"] = scope if len(scope) <= 2000 else scope[:1999] + "…"
             else:
@@ -1509,7 +2005,7 @@ class CoreStore:
 
     def archive_and_delete_project(self, project_id, *, confirm_name, summary="", category_overrides=None,
                                    promote_personal_ids=None, extra_stats=None, request_id,
-                                   stale_ids=(), guard=None, strip_tags=()):
+                                   stale_ids=(), guard=None, strip_tags=(), _local_ids=(), _visibility=None):
         data, request, fingerprint = _archive_request(
             project_id, request_id, confirm_name, summary, category_overrides, promote_personal_ids
         )
@@ -1520,7 +2016,9 @@ class CoreStore:
                 project = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
                 _match(project, "项目不存在，请刷新后重新选择。")
                 _need(data["confirmName"] == project["name"], "输入的确认项目名称与当前项目不一致。")
-                snapshot = _archive_snapshot(db, project, data, extra_stats, set(stale_ids))
+                snapshot = _archive_snapshot(db, project, data, extra_stats, set(stale_ids),
+                                             pmic_only=self.pmic_only, worker_refs=self.worker_refs,
+                                             local_ids=_local_ids, baseline_markers=strip_tags, visibility=_visibility)
                 _check_archive_material(snapshot)
                 if guard:
                     guard(snapshot)
@@ -1574,9 +2072,11 @@ class CoreStore:
                     metadata = _fold("\n".join(item[k] for k in ("projectName", "projectId", "goal", "summary")))
                     required = [term for term in terms if term not in metadata]
                     matches = []
+                    markers = "json_extract(history,'$[#-1].provenanceTags')" if self.pmic_only else "NULL"
                     for card in db.execute(
-                        """SELECT card_id,code,rev,category,tier,state,stale,kind,title,body,scope,source,tags,
-                                  verify_note FROM archived_cards
+                        f"""SELECT card_id,code,rev,category,tier,state,stale,kind,title,body,scope,source,tags,
+                                  verify_note,{markers} AS provenance_tags
+                           FROM archived_cards
                            WHERE archive_id=? AND (?='' OR category=?) AND (?='' OR tier=?) ORDER BY rowid""",
                         (item["archiveId"], category, category, tier, tier),
                     ):
@@ -1695,8 +2195,8 @@ class CoreStore:
         matches.sort(reverse=True)
         return {"ids": [m[2] for m in matches], "version": version}
 
-    def view(self, project_id=""):
-        return self._snapshot(project_id)
+    def view(self, project_id="", *, history_out=None):
+        return self._snapshot(project_id, history_out=history_out)
 
     def export_snapshot(self, project_id, version):
         """Return view and grouped histories from the same read transaction."""
@@ -1711,7 +2211,7 @@ class CoreStore:
             _match(sum(_versions(db, project_id)) == version, "知识版本已变化，请刷新。")
             return dict(db.execute("SELECT id,rev FROM card_heads WHERE project_id=?", (PERSONAL_PROJECT_ID,)))
 
-    def _snapshot(self, project_id, export_version=None, *, _db=None):
+    def _snapshot(self, project_id, export_version=None, *, _db=None, history_out=None):
         if project_id != "":
             _identifier(project_id, "P")
         with (nullcontext(_db) if _db is not None else self._open()) as db:
@@ -1741,10 +2241,14 @@ class CoreStore:
                 )
             ]
             clipped = ()
+            pins = {}
             if export_version is None:
                 heads = _heads(db, key, full=True)
+                if self.pmic_only:
+                    pins = _dependency_history(db, key, heads)
             else:
-                heads, history, clipped = _all_revisions(db, selection)
+                heads, history, clipped = _all_revisions(db, selection, pmic_only=self.pmic_only,
+                                                          worker_refs=self.worker_refs, history_out=pins)
                 architectures = _architecture_history(db, key)
             if self.collab:
                 self.collab.annotate_cards(db, key, heads)
@@ -1752,7 +2256,12 @@ class CoreStore:
                     for card_id, head in heads.items():
                         if head.get("localThroughRev"):
                             self.collab.annotate_history(db, key, card_id, history[card_id])
-        reasons, cause = _staleness(heads, clipped)
+        if self.pmic_only:
+            reasons, cause = _project_dependencies(heads, pins, self.worker_refs, clipped)
+            if history_out is not None:
+                history_out.update(pins)
+        else:
+            reasons, cause = _staleness(heads, clipped)
         cards = [_display(card, heads, reasons, cause) for card in heads.values()]
         snapshot = dict(
             projects=projects,
@@ -1775,7 +2284,7 @@ class CoreStore:
             snapshot["omittedPersonalRevisions"] = personal_version
         return snapshot, history
 
-    def batch_card_revisions(self, project_id, pins, *, heads=None):
+    def batch_card_revisions(self, project_id, pins, *, heads=None, history_out=None):
         """Read only the requested revisions. Missing pins remain absent for callers to reject."""
         _identifier(project_id, "P")
         pairs = {(_identifier(key, "K"), _revision(rev)) for key, rev in pins}
@@ -1784,18 +2293,44 @@ class CoreStore:
         with self._open() as db:
             _versions(db, project_id)
             if heads is None:
-                heads = _heads(db, project_id)
+                heads = _heads(db, project_id, full=self.pmic_only)
                 if self.collab:
                     self.collab.annotate_cards(db, project_id, heads)
-            refs = [dict(id=key, rev=rev) for key, rev in pairs if key in heads]
-            reasons, cause = _staleness(heads)
+            pairs = [(key, rev) for key, rev in pairs if key in heads]
+            if self.pmic_only:
+                # Do not mutate a caller's annotated view while checking receipts.
+                heads = {key: dict(card) for key, card in heads.items()}
+                history = _dependency_history(db, project_id, heads, pairs)
+                if history_out is not None:
+                    # A modern head can supersede a legacy dispatch revision.
+                    # Its current autoRefs cannot prove continuity at dispatch.
+                    workers = [history[pair] for pair in pairs if history.get(pair, {}).get("origin") == "worker"
+                               and "autoRefs" not in history[pair]]
+                    legacy = [card["id"] for card in workers if card["refs"]
+                              and any((card["id"], n) not in history for n in range(1, card["rev"]))]
+                    if legacy:
+                        for row in _pinned_card_rows(db, project_id, [], full_histories=legacy):
+                            history.setdefault((row["id"], row["rev"]), _card(row, project_id))
+                    for card in workers:
+                        _worker_history({card["id"]: card}, history, lookup=heads)
+                reasons, cause = _project_dependencies(heads, history, self.worker_refs)
+                if history_out is not None:
+                    history_out.update(history)
+                by_code = checklist_index(heads.values())
+                cards = (dict(history[pair]) for pair in pairs if pair in history)
+            else:
+                refs = [dict(id=key, rev=rev) for key, rev in pairs]
+                reasons, cause = _staleness(heads)
+                by_code = None
+                cards = (_card(row, project_id) for row in _pinned_card_rows(db, project_id, refs))
             result = {}
-            for row in _pinned_card_rows(db, project_id, refs):
-                card = _card(row, project_id)
+            for card in cards:
                 head = heads[card["id"]]
                 if head.get("sharedFromRev") and card["rev"] >= head["sharedFromRev"]:
-                    card.update(shared=True, domain=head["domain"], sharedFromRev=head["sharedFromRev"])
-                result[card["id"], card["rev"]] = _display(card, heads, reasons, cause)
+                    domain = head.get("domain") or head.get("remoteDomain")
+                    card.update(shared=True, sharedFromRev=head["sharedFromRev"],
+                                **({"domain": domain} if domain else {}))
+                result[card["id"], card["rev"]] = _display(card, heads, reasons, cause, by_code)
         return result
 
     def history(self, project_id, card_id):
@@ -1803,9 +2338,11 @@ class CoreStore:
         _identifier(card_id, "K")
         with self._open() as db:
             _versions(db, project_id)
-            heads = _heads(db, project_id)
+            heads = _heads(db, project_id, full=self.pmic_only)
             _match(card_id in heads, "项目中没有这张知识卡。")
-            owner = heads[card_id]["project_id"]
+            head = heads[card_id]
+            owner = (PERSONAL_PROJECT_ID if head.get("library") == "personal"
+                     else head.get("project_id", project_id))
             past = [
                 _card(row, project_id)
                 for row in db.execute(
@@ -1815,8 +2352,15 @@ class CoreStore:
             ]
             if self.collab and owner != PERSONAL_PROJECT_ID:
                 self.collab.annotate_history(db, project_id, card_id, past)
-        reasons, cause = _staleness(heads)
-        return [_display(card, heads, reasons, cause) for card in past]
+            if self.pmic_only:
+                pins = _dependency_history(db, project_id, heads)
+        if self.pmic_only:
+            by_code = checklist_index(heads.values())
+            reasons, cause = _project_dependencies(heads, pins, self.worker_refs)
+        else:
+            by_code = None
+            reasons, cause = _staleness(heads)
+        return [_display(card, heads, reasons, cause, by_code) for card in past]
 
     @staticmethod
     def _receipt(db, request, fingerprint):
@@ -1828,31 +2372,96 @@ class CoreStore:
 
     def receipt(self, fields):
         """Check a browser retry before the service validates today's live dependencies."""
-        _, request, fingerprint = _prepare(fields, worker=False)
+        _, request, fingerprint = _prepare(fields, worker=False, pmic_only=self.pmic_only)
         with self._open() as db:
             return self._receipt(db, request, fingerprint) if db is not None else None
 
     def change(self, d: dict, *, revalidate=False, allow_peer_edit=False, author_name="", _db=None,
-               _ref_heads=None, _numbers=None):
+               _ref_heads=None, _numbers=None, _ref_history=None, _activation_tags=None,
+               _compacted_from=None, _compacted_ids=None, _merged_into_id=None, _conversion=None,
+               _provenance_tags=None, _projected_provenance=None):
         return self._change(d, worker=False, revalidate=revalidate,
                             allow_peer_edit=allow_peer_edit, author_name=author_name, _db=_db,
-                            _ref_heads=_ref_heads, _numbers=_numbers)
+                            _ref_heads=_ref_heads, _numbers=_numbers, _ref_history=_ref_history,
+                            _activation_tags=_activation_tags, _compacted_from=_compacted_from,
+                            _compacted_ids=_compacted_ids, _merged_into_id=_merged_into_id, _conversion=_conversion,
+                            _provenance_tags=_provenance_tags, _projected_provenance=_projected_provenance)
 
-    def candidate(self, d: dict):
+    def candidate(self, d: dict, *, _provenance_tags=None):
         """Trusted receipt adapter only. The browser change API cannot set a source key."""
-        return self._change(d, worker=True)
+        return self._change(d, worker=True, _provenance_tags=_provenance_tags)
 
     def _change(self, fields, worker, *, revalidate=False, allow_peer_edit=False, author_name="", _db=None,
-                _ref_heads=None, _numbers=None):
-        data, request, fingerprint = _prepare(fields, worker)
-        _need(_db is not None or (_ref_heads is None and _numbers is None), "批量写入须使用当前事务。")
+                _ref_heads=None, _numbers=None, _ref_history=None, _activation_tags=None,
+                _compacted_from=None, _compacted_ids=None, _merged_into_id=None, _conversion=None,
+                _provenance_tags=None, _projected_provenance=None):
+        data, request, fingerprint = _prepare(fields, worker, pmic_only=self.pmic_only)
+        visibility = ()
+        if _conversion is not None:
+            # The original request includes the source identity, before the
+            # service applies NDA and tag normalization based on live policy.
+            logical, visibility = _conversion
+            original, rid, fingerprint = _prepare(logical, worker=False, pmic_only=self.pmic_only)
+            _need(request == rid and original["convertFrom"] == data["convertFrom"], "原卡标识与转化请求不一致。")
+        _need(_db is not None or (_ref_heads is None and _numbers is None and _ref_history is None),
+              "批量写入须使用当前事务。")
         action = data["action"]
+        if _provenance_tags:
+            _need(self.pmic_only and action in ("capture", "revise", "activate", "retire"),
+                  "仅知识卡片写入可记录派生保密标记。")
+            markers = _visibility_markers(data.get("provenanceTags"), _provenance_tags)
+            if markers:
+                data["provenanceTags"] = markers
+        # These identities come only from the service's transaction. Browser
+        # capture/revise fields, shared payloads and card digests exclude them.
+        if _compacted_from is not None or _compacted_ids is not None:
+            _need(self.pmic_only and action == "capture" and "模块检查单" in data.get("tags", ()),
+                  "仅模块检查单可记录合并来源。")
+            pins = dict.fromkeys((_identifier(r["id"], "K"), _revision(r["rev"])) for r in (_compacted_from or ()))
+            ids = list(dict.fromkeys(_identifier(key, "K") for key in (_compacted_ids or ())))
+            _need(ids and set(ids) <= {key for key, _ in pins}, "合并来源缺少原卡版次。")
+            data.update(compactedFrom=[dict(id=key, rev=rev) for key, rev in pins], compactedIds=ids)
+        if _merged_into_id is not None:
+            _need(self.pmic_only and action == "retire" and _merged_into_id != data["id"],
+                  "仅合并撤回的原卡可记录归入的模块检查单。")
+            data["mergedIntoId"] = _identifier(_merged_into_id, "K")
+        if _activation_tags is not None:
+            # Server-derived marker, outside the public activation schema and
+            # the retry fingerprint, which describes only the original request.
+            _need(self.pmic_only and action == "activate" and "NDA:仅本机" in _activation_tags,
+                  "仅本机标记仅适用于待核卡启用。")
+            data["tags"] = _tags(_activation_tags)
         _need(not revalidate or action == "revise", "人工重验只能通过重验修订提交。")
         with (nullcontext(_db) if _db is not None else self._open(write=True)) as db:
             # Recheck under the write lock even if the service already looked up the request.
             if (prior := self._receipt(db, request, fingerprint)) is not None:
                 return prior
             project = data.get("projectId")
+            if "convertFrom" in data:
+                # Recheck under the writer lock. Never persist or publish the
+                # source identifier, its job key, or its private dependencies.
+                heads = _heads(db, project, full=True)
+                source = _conversion_card(data.pop("convertFrom"), heads.values())
+                pins = _dependency_history(db, project, heads)
+                _project_dependencies(heads, pins, self.worker_refs)
+                markers = _visibility_markers(source["tags"], source.get("provenanceTags"), visibility)
+                if markers:
+                    data["provenanceTags"] = markers
+                if source.get("localOnly") or "NDA:仅本机" in markers:
+                    target_shared = bool(data.get("shared"))
+                    if not target_shared and action == "revise":
+                        target_head = heads.get(data.get("id"))
+                        target_shared = bool(
+                            (target_head and target_head.get("shared"))
+                            or (db.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='collab_cards'"
+                            ).fetchone() and db.execute(
+                                "SELECT 1 FROM collab_cards WHERE project=? AND id=?", (project, data.get("id"))
+                            ).fetchone())
+                        )
+                    _need(action in ("capture", "revise") and not target_shared,
+                          "仅本机保密工艺资料禁止共享到团队协同。")
+                    data["tags"] = _nda_tags(data.get("tags", []))
             direct_card = self.collab and not worker and action in ("revise", "retire")
             if worker:
                 source = db.execute(
@@ -1901,7 +2510,9 @@ class CoreStore:
                     owner, key, rev, code = self._write_card(
                         db, project, data, worker, revalidate=revalidate,
                         allow_peer_edit=allow_peer_edit, author_name=author_name,
-                        _ref_heads=_ref_heads, _numbers=_numbers,
+                        _ref_heads=_ref_heads, _numbers=_numbers, _ref_history=_ref_history,
+                        pmic_only=self.pmic_only, worker_refs=self.worker_refs,
+                        projected_provenance=_projected_provenance or (),
                     )
                 db.execute("UPDATE projects SET version=version+1 WHERE id=?", (owner,))
             if action in ("project", "goal"):
@@ -1932,7 +2543,8 @@ class CoreStore:
 
     @staticmethod
     def _write_card(db, project, data, worker, *, revalidate, allow_peer_edit, author_name,
-                    _ref_heads=None, _numbers=None):
+                    _ref_heads=None, _numbers=None, pmic_only=False, worker_refs=None, _ref_history=None,
+                    approved_explicit=(), projected_provenance=()):
         action = data["action"]
         if action == "capture":
             if data.get("library") == "personal":
@@ -1989,9 +2601,68 @@ class CoreStore:
             card.update(state=old["state"], refs=json.loads(old["refs"]))
         if project == PERSONAL_PROJECT_ID:
             _need(not data.get("shared"), "本人知识仅保存在本机，如需团队共享请转入项目知识。")
+        promoted = False
+        if pmic_only:
+            explicit = set(data.get("explicitRefIds", ())) | set(approved_explicit)
+            refs_after = data.get("refs", card["refs"])
+            # The approving peer sees an ordinary shared card. Only the author
+            # has the worker receipt and can update its automatic pin set.
+            promoted = bool(approved_explicit and action == "revise")
+            _need(not explicit or ((card["origin"] == "worker" or "autoRefs" in card or promoted)
+                                    and explicit <= {r["id"] for r in refs_after}),
+                  "手动引用须对应本次保留的工作卡依据。")
+            if card["origin"] == "worker" or "autoRefs" in card:
+                lookup_heads = None
+                if action == "capture":
+                    auto = refs_after
+                else:
+                    # Once removed, a pin cannot regain automatic status. Migrate
+                    # an older worker at its first write, even after an empty r2.
+                    auto = card.get("autoRefs")
+                    if auto is None and _ref_heads is not None:
+                        auto = _ref_heads.get(key, {}).get("autoRefs")
+                    if auto is None and refs_after:
+                        first = card.get("sharedFromRev", 1) if card.get("peerReadOnly") else 1
+                        rows = db.execute(
+                            "SELECT refs,details FROM card_revisions WHERE project_id=? AND id=? AND rev>=? ORDER BY rev",
+                            (project, key, first),
+                        ).fetchall()
+                        parsed_rows = [(json.loads(r[0]), json.loads(r[1])) for r in rows]
+                        auto = _continuous_refs(
+                            refs_after, (dict(refs=r_refs) for r_refs, _ in parsed_rows), len(parsed_rows))
+                        if auto and not card.get("peerReadOnly"):
+                            lookup_heads = _ref_heads if _ref_heads is not None else _heads(db, project)
+                            hist_cited = set(_CARD_CODE_TOKEN_RE.findall("\n".join(
+                                str(det.get(f, "")) for _, det in parsed_rows for f in ("title", "scope", "body")
+                            )))
+                            if hist_cited:
+                                auto = [
+                                    r for r in auto
+                                    if lookup_heads.get(r["id"], {}).get("code", "") not in hist_cited
+                                ]
+                retained = [r for r in refs_after if r in (auto or ())]
+                cited_ids = set()
+                if retained and action in ("capture", "revise"):
+                    new_text = "\n".join(str(data.get(f, card.get(f, ""))) for f in ("title", "scope", "body"))
+                    cited_codes = set(_CARD_CODE_TOKEN_RE.findall(new_text))
+                    if card.get("peerReadOnly") and cited_codes:
+                        old_text = "\n".join(str(card.get(f, "")) for f in ("title", "scope", "body"))
+                        cited_codes -= set(_CARD_CODE_TOKEN_RE.findall(old_text))
+                    if cited_codes:
+                        if lookup_heads is None:
+                            lookup_heads = _ref_heads if _ref_heads is not None else _heads(db, project)
+                        for ref in retained:
+                            local_code = lookup_heads.get(ref["id"], {}).get("code", "")
+                            if local_code and local_code in cited_codes:
+                                cited_ids.add(ref["id"])
+                card["autoRefs"] = [r for r in retained if r["id"] not in explicit and r["id"] not in cited_ids]
+                promoted = promoted or len(retained) != len(card["autoRefs"])
+        pre_edit_refs = list(card.get("refs", ())) if action != "capture" else []
         if action == "activate":
             _match(card["state"] == "draft", "只有待核卡可以转为现行。")
             card["state"] = "active"
+            if pmic_only and "tags" in data:
+                card["tags"] = data["tags"]
         elif action == "retire":
             card["state"] = "retired"
         else:
@@ -2004,7 +2675,7 @@ class CoreStore:
                 card["revalidatedRev"] = rev
             elif action == "revise":
                 _need(
-                    any(card[k] != v for k, v in patch.items()),
+                    promoted or any(card[k] != v for k, v in patch.items()),
                     "请先修改卡片内容或重新绑定依据。",
                 )
             if any(field in patch and patch[field] != card.get(field) for field in ("body", "scope", "kind")):
@@ -2013,6 +2684,32 @@ class CoreStore:
             if not card["title"]:
                 card["title"] = card["body"].strip().splitlines()[0][:160]
         card["library"] = "personal" if project == PERSONAL_PROJECT_ID else "project"
+        if pmic_only:
+            for field in ("compactedFrom", "compactedIds", "mergedIntoId"):
+                if field in data:
+                    card[field] = data[field]
+        if "provenanceTags" in data:
+            card["provenanceTags"] = _visibility_markers(card.get("provenanceTags"), data["provenanceTags"])
+        if (not projected_provenance and pre_edit_refs and project != PERSONAL_PROJECT_ID
+                and card["refs"] != pre_edit_refs):
+            live_heads = _heads(db, project, full=True)
+            live_pins = _dependency_history(db, project, live_heads)
+            _mark_private_provenance(
+                live_heads, live_pins, checklist_index(live_heads.values()), _intrinsic_private,
+            )
+            projected_provenance = (live_heads.get(key) or {}).get("provenanceTags", ())
+        if projected_provenance:
+            covered_after = set()
+            if card["refs"] and project != PERSONAL_PROJECT_ID:
+                for r_row in _pinned_card_rows(db, project, card["refs"]):
+                    if r_row["project_id"] == project:
+                        r_card = _card(r_row, project)
+                        covered_after.update(
+                            _visibility_markers(r_card.get("tags"), r_card.get("provenanceTags"))
+                        )
+            residual = [m for m in _visibility_markers(projected_provenance) if m not in covered_after]
+            if residual:
+                card["provenanceTags"] = _visibility_markers(card.get("provenanceTags"), residual)
         if author_name:
             card["authorName"] = _text(author_name, 40, "作者姓名", required=True)
             if "remoteAuthor" in card:
@@ -2025,7 +2722,8 @@ class CoreStore:
         card["at"] = _now()
         refs, state = card.pop("refs"), card.pop("state")
         if state != "retired":
-            _validate_refs(db, project, key, refs, _ref_heads)
+            _validate_refs(db, project, key, refs, _ref_heads, pmic_only=pmic_only, worker_refs=worker_refs,
+                           card=card, history=_ref_history, worker_receipt=worker and bool(card.get("sourceKey")))
         db.execute(
             "INSERT INTO card_revisions VALUES(?,?,?,?,?,?)",
             (project, key, rev, state, _dump(refs), _dump(card)),
@@ -2038,10 +2736,16 @@ class CoreStore:
         return project, key, rev, card["code"]
 
     @staticmethod
-    def receive_card(db, project, payload, member, *, allow_approver=False):
+    def receive_card(db, project, payload, member, *, allow_approver=False, pmic_only=False):
         """Append the author's exact revision. A peer's private pre-publication history stays private."""
-        _need(type(payload) is dict and set(payload) == _CONTENT | {"id", "rev", "code", "reason", "at", "domain"},
+        optional = {"mergedIntoId", "compactedIds", "autoRefs", "explicitRefIds", "provenanceTags"}
+        _need(type(payload) is dict and set(payload) - optional == _CONTENT | {"id", "rev", "code", "reason", "at", "domain"},
               "共享知识卡字段不完整。")
+        if not pmic_only:
+            # Core uses the original strict graph and ignores PMIC-only hints, while
+            # preserving portable provenanceTags in mixed-edition rooms.
+            pmic_hints = optional - {"provenanceTags"}
+            payload = {k: v for k, v in payload.items() if k not in pmic_hints}
         key, rev = _identifier(payload["id"], "K"), _revision(payload["rev"])
         _need(payload["domain"] in ("circuit", "layout", "architecture", "verification"), "共享卡职责域无效。")
         state = payload["state"]
@@ -2052,6 +2756,19 @@ class CoreStore:
             {k: payload[k] for k in _CONTENT}, state="active", reason=payload["reason"],
             action="capture", requestId=uuid.uuid4().hex, projectId=project,
         ), False)
+        has_auto = pmic_only and "autoRefs" in payload
+        automatic = _refs(payload["autoRefs"]) if has_auto else None
+        if automatic:
+            _need(all(r in checked["refs"] for r in automatic), "共享自动引用须与公开依据及版次一致。")
+        shared_provenance = ()
+        if "provenanceTags" in payload:
+            raw_prov = payload["provenanceTags"]
+            _need(type(raw_prov) is list and len(raw_prov) <= 512 and all(type(t) is str for t in raw_prov),
+                  "共享保密标记格式无效。")
+            shared_provenance = _visibility_markers(t.strip() for t in raw_prov)
+            _need(len(shared_provenance) == len(set(t.strip() for t in raw_prov))
+                  and "NDA:仅本机" not in shared_provenance,
+                  "共享保密标记无效。")
         stamp = _text(payload["at"], 35, "共享时间")
         _need(re.fullmatch(r"[0-9TZ:+.\-]{10,35}", stamp) and datetime.fromisoformat(stamp).tzinfo is not None,
               "共享时间无效。")
@@ -2095,6 +2812,52 @@ class CoreStore:
             for field in ("localThroughRev", "origin", "sourceKey", "revalidatedRev"):
                 if field in old:
                     details[field] = old[field]
+            if has_auto:
+                legacy_peer = ("autoRefs" not in old and old.get("origin") == "human"
+                               and old.get("peerReadOnly") and all(r in old.get("refs", ()) for r in automatic))
+                _match(not old.get("revalidatedRev")
+                       and (legacy_peer or all(r in old.get("autoRefs", ()) for r in automatic)),
+                       "共享修订不能把手动引用改回自动引用。")
+                if legacy_peer:
+                    # Keep historical origin uniform for continuation export validation,
+                    # while attaching autoRefs (even []) so effective decoupling and provenance match.
+                    details["autoRefs"] = list(automatic)
+            # An omitted list on a PMIC revision is empty, including when the
+            # last automatic pin has just been promoted to a manual reference.
+            _inherit_card_provenance(old, details, checked["refs"], auto_refs=automatic or ())
+        elif has_auto:
+            details.update(origin="worker", autoRefs=automatic)
+        if shared_provenance:
+            details["provenanceTags"] = _visibility_markers(details.get("provenanceTags"), shared_provenance)
+        if "explicitRefIds" in payload:
+            _need(prior and state == "active", "只有共享卡修订可确认原引用。")
+            explicit = _explicit_ref_ids(payload["explicitRefIds"], checked["refs"])
+            _need(not any(r["id"] in explicit for r in (automatic or ())), "共享引用的手动和自动标记冲突。")
+            _need(all(r in old["refs"] for r in checked["refs"] if r["id"] in explicit),
+                  "手动确认的引用须为原卡已有版次。")
+            if details["origin"] == "worker" and "autoRefs" not in details:
+                rows = db.execute("SELECT refs FROM card_revisions WHERE project_id=? AND id=? ORDER BY rev",
+                                  (project, key))
+                details["autoRefs"] = _continuous_refs(
+                    checked["refs"], (dict(refs=json.loads(row[0])) for row in rows), rev - 1)
+            if "autoRefs" in details:
+                details["autoRefs"] = [r for r in details["autoRefs"] if r["id"] not in explicit]
+        if "mergedIntoId" in payload:
+            target = _identifier(payload["mergedIntoId"], "K")
+            _need(state == "retired" and target != key and _MERGED_CHECKLIST_RE.fullmatch(checked["reason"].strip()),
+                  "共享检查单的归入记录无效。")
+            details["mergedIntoId"] = target
+        if "compactedIds" in payload:
+            sources = payload["compactedIds"]
+            _need("模块检查单" in checked["tags"] and type(sources) is list and 1 <= len(sources) <= 24
+                  and all(_identifier(k, "K") != key for k in sources) and len(set(sources)) == len(sources),
+                  "共享检查单的原卡编号无效。")
+            # The peer may know only the public subset of a locally authored
+            # checklist. Keep any local-only identities through subsequent edits.
+            if prior:
+                _match(set(sources) <= set(details.get("compactedIds", ())), "共享检查单的原卡编号已变化。")
+            else:
+                details["compactedIds"] = sources
         db.execute("INSERT INTO card_revisions VALUES(?,?,?,?,?,?)",
                    (project, key, rev, state, _dump(checked["refs"]), _dump(details)))
         db.execute("""INSERT INTO card_heads VALUES(?,?,?)

@@ -20,7 +20,7 @@ import zlib
 
 import core_export
 import core_jobs
-from core_store import Conflict, _dump, _need, _text
+from core_store import Conflict, _dump, _need, _text, _visibility_markers
 from core_sysread import _CREDENTIAL, _QUOTED, _checked, normalized_for_scan
 
 
@@ -303,6 +303,171 @@ def _local():
                 continue
 
 
+_SKILL_VISIBILITY_PREFIX_RE = re.compile(r"NDA:仅本机|(?<![A-Za-z0-9-])PDK:", re.IGNORECASE)
+_CLEAN_SKILL_DIGESTS = set()
+_LEGACY_SKILL_PROV = {}
+_PROSE_PDK_HARD_STOPS = frozenset("\"`")
+_PROSE_PDK_SEPARATORS = frozenset(",;!?|'")
+_PDK_BRACKET_PAIRS = {")": "(", "]": "[", "}": "{", ">": "<"}
+
+
+def _iter_json_strings(node, out):
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, dict):
+        for val in node.values():
+            if isinstance(val, (str, dict, list)):
+                _iter_json_strings(val, out)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (str, dict, list)):
+                _iter_json_strings(item, out)
+
+
+def _extract_prose_pdk_codes(tail):
+    import core_demand
+
+    scanned = []
+    depth = {"(": 0, "[": 0, "{": 0, "<": 0}
+    raw_candidates = []
+    for idx, ch in enumerate(tail):
+        if len(scanned) >= 24:
+            break
+        if ch in _PROSE_PDK_HARD_STOPS or not (
+            "\u3400" <= ch <= "\u9fff" or ("!" <= ch <= "~" and ch not in ":/\\")
+        ):
+            break
+        if ch in _PROSE_PDK_SEPARATORS:
+            if scanned:
+                raw_candidates.append("".join(scanned))
+        elif ch in _PDK_BRACKET_PAIRS:
+            opener = _PDK_BRACKET_PAIRS[ch]
+            if depth[opener] <= 0:
+                if scanned:
+                    raw_candidates.append("".join(scanned))
+                break
+            depth[opener] -= 1
+        elif ch in depth:
+            depth[ch] += 1
+        elif ch == "." and scanned:
+            nxt = tail[idx + 1] if idx + 1 < len(tail) else ""
+            if (not nxt or nxt.isspace() or "\u3400" <= nxt <= "\u9fff"
+                    or nxt in _PROSE_PDK_HARD_STOPS or nxt in _PROSE_PDK_SEPARATORS
+                    or nxt in _PDK_BRACKET_PAIRS):
+                raw_candidates.append("".join(scanned))
+        scanned.append(ch)
+    if scanned:
+        full = "".join(scanned)
+        raw_candidates.append(full)
+        particle_match = re.match(r"^([\x21-\x7e]+)[的中下上内外里与和及或在为是]", full)
+        if particle_match:
+            raw_candidates.append(particle_match.group(1))
+    results = []
+    seen = set()
+    for candidate in raw_candidates:
+        cur = candidate
+        while cur:
+            if cur not in seen:
+                seen.add(cur)
+                try:
+                    results.append("PDK:" + core_demand._pdk_code(cur))
+                except ValueError:
+                    pass
+            stripped = cur.rstrip(".。,，;；!！?？'~|*_")
+            if stripped != cur:
+                cur = stripped
+                continue
+            last = cur[-1]
+            if last in _PDK_BRACKET_PAIRS and cur.count(last) > cur.count(_PDK_BRACKET_PAIRS[last]):
+                cur = cur[:-1]
+                continue
+            break
+    return results
+
+
+def _tolerant_json_markers(node, found):
+    if isinstance(node, dict):
+        if node.get("localOnly") is True:
+            found.append("NDA:仅本机")
+        for key in ("tags", "provenanceTags"):
+            vals = node.get(key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, str):
+                        s = item.strip()
+                        if s == "NDA:仅本机" or s[:4].casefold() == "pdk:":
+                            found.append(s)
+        for val in node.values():
+            if isinstance(val, (dict, list)):
+                _tolerant_json_markers(val, found)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _tolerant_json_markers(item, found)
+
+
+def _bundle_visibility(doc, refs, extra=(), *, tolerant=False):
+    import unicodedata
+    import core_capture
+    import core_demand
+
+    raw_found = list(extra or ())
+    if refs:
+        try:
+            raw_found.extend(core_capture._external_skill_visibility({"references": refs}))
+        except ValueError:
+            if not tolerant:
+                raise
+            for name, content in refs.items():
+                if isinstance(name, str) and name.casefold().endswith(".json") and isinstance(content, str):
+                    try:
+                        _tolerant_json_markers(json.loads(content.lstrip("\ufeff")), raw_found)
+                    except (json.JSONDecodeError, RecursionError):
+                        pass
+    normalized_found = []
+    for item in raw_found:
+        if not isinstance(item, str):
+            continue
+        s = item.strip()
+        if s == "NDA:仅本机":
+            normalized_found.append(s)
+        elif s[:4].casefold() == "pdk:":
+            try:
+                normalized_found.append("PDK:" + core_demand._pdk_code(s[4:]))
+            except ValueError:
+                if not tolerant:
+                    raise
+    ref_texts = []
+    for name, val in (refs or {}).items():
+        if isinstance(name, str) and name.casefold().endswith(".json") and isinstance(val, str):
+            try:
+                _iter_json_strings(json.loads(val.lstrip("\ufeff")), ref_texts)
+                continue
+            except (json.JSONDecodeError, RecursionError):
+                pass
+        ref_texts.append(str(val))
+    text = unicodedata.normalize("NFKC", "\n".join([
+        str((doc or {}).get("name", "")),
+        str((doc or {}).get("description", "")),
+        str((doc or {}).get("markdown", "")),
+        *ref_texts,
+    ]))
+    for match in _SKILL_VISIBILITY_PREFIX_RE.finditer(text):
+        raw = match.group(0)
+        if raw == "NDA:仅本机":
+            normalized_found.append(raw)
+        else:
+            start = match.start()
+            if start > 0 and text[start - 1] == "_":
+                u = start - 1
+                while u > 0 and text[u - 1] == "_":
+                    u -= 1
+                if u > 0 and (text[u - 1].isalnum() or "\u3400" <= text[u - 1] <= "\u9fff"):
+                    continue
+            normalized_found.extend(_extract_prose_pdk_codes(text[match.end():match.end() + 32]))
+    return _visibility_markers(normalized_found)
+
+
 class SkillLibrary:
     def __init__(self, root, protect, *, committed=None):
         self.root = Path(os.path.abspath(root))
@@ -323,11 +488,33 @@ class SkillLibrary:
             index = json.loads(_read(self.registry, MAX_INDEX))
         except FileNotFoundError:
             return dict(stamp=0, skills={}, digests={}, requests={})
+        retired = index.get("retiredProvenance", {})
         _need(type(index) is dict and type(index.get("stamp")) is int
               and all(type(index.get(k)) is dict for k in ("skills", "digests", "requests"))
+              and type(retired) is dict
+              and all(core_jobs.match(core_jobs.SKILL, sid) and type(tags) is list
+                      and all(type(t) is str for t in tags) for sid, tags in retired.items())
               and all(core_jobs.match(core_jobs.SKILL, sid) and type(s) is dict and sid == s.get("id")
                       for sid, s in index["skills"].items()), "技能索引无效。")
         return index
+
+    def _annotated_skill(self, index, skill):
+        if "provenanceTags" in skill:
+            return skill
+        sid = skill["id"]
+        digest = index["digests"].get(sid, "")
+        if digest and digest in _CLEAN_SKILL_DIGESTS:
+            return skill
+        markers = _LEGACY_SKILL_PROV.get(digest) if digest else None
+        if markers is None:
+            doc, refs = self._contents(index, sid)
+            markers = _bundle_visibility(doc, refs, tolerant=True)
+            if digest:
+                if markers:
+                    _LEGACY_SKILL_PROV[digest] = markers
+                else:
+                    _CLEAN_SKILL_DIGESTS.add(digest)
+        return dict(skill, provenanceTags=markers) if markers else skill
 
     @property
     def stamp(self):
@@ -336,14 +523,53 @@ class SkillLibrary:
 
     def summaries(self):
         with _LOCK:
-            return sorted(self._index()["skills"].values(), key=lambda s: s["name"].casefold())
+            index = self._index()
+            return sorted((self._annotated_skill(index, s) for s in index["skills"].values()),
+                          key=lambda s: s["name"].casefold())
 
-    def preload_snapshot(self, ids, roles, excluded=()):
+    def retired_provenance(self):
+        with _LOCK:
+            return {sid: _visibility_markers(tags)
+                    for sid, tags in self._index().get("retiredProvenance", {}).items()}
+
+    def has_unresolved_ids(self, sids):
+        targets = {sid for sid in (sids or ()) if type(sid) is str}
+        if not targets:
+            return False
+        with _LOCK:
+            index = self._index()
+            retired = index.get("retiredProvenance", {})
+            return any(sid not in index["skills"] and sid not in retired for sid in targets)
+
+    def provenance_for_ids(self, sids):
+        targets = {sid for sid in (sids or ()) if type(sid) is str}
+        if not targets:
+            return []
+        with _LOCK:
+            index = self._index()
+            retired = index.get("retiredProvenance", {})
+            found = []
+            for sid in targets:
+                if sid in index["skills"]:
+                    found.extend(self._annotated_skill(index, index["skills"][sid]).get("provenanceTags", ()))
+                elif sid in retired:
+                    found.extend(retired[sid])
+                else:
+                    found.append("NDA:仅本机")
+            return _visibility_markers(found)
+
+    def preload_snapshot(self, ids, roles, excluded=(), *, reject=None):
         """Bind role grants and preloaded bodies to one locked registry snapshot."""
         with _LOCK:
             index = self._index()
-            enabled = {sid: s for sid, s in index["skills"].items()
-                       if s["enabled"] and sid not in excluded}
+            enabled = {}
+            for sid, raw_skill in index["skills"].items():
+                if not raw_skill["enabled"] or sid in excluded:
+                    continue
+                skill = self._annotated_skill(index, raw_skill)
+                if reject and reject(skill):
+                    continue
+                enabled[sid] = skill
             remaining = dict.fromkeys(roles, core_jobs.PRELOAD_BUDGET)
             preloads = {role: [] for role in remaining}
             bodies = {}
@@ -555,19 +781,28 @@ class SkillLibrary:
                 self._protect(doc, refs)
             doc = _document({**doc, **edits})
         self._protect(doc, refs)
+        visibility = _bundle_visibility(doc, refs, tolerant=True)
         enabled = d.get("enabled", previous.get("enabled", True))
-        return self._record(index, previous, doc, refs, enabled, origin)
+        prev_annotated = self._annotated_skill(index, previous) if previous.get("id") in index.get("skills", {}) else previous
+        return self._record(index, prev_annotated, doc, refs, enabled, origin, visibility=visibility)
 
     @staticmethod
-    def _record(index, previous, doc, refs, enabled, origin):
+    def _record(index, previous, doc, refs, enabled, origin, *, visibility=()):
         _need(type(enabled) is bool, "技能启用状态必须是布尔值。")
         skill = dict(id=previous.get("id") or "S-" + uuid.uuid4().hex, name=doc["name"],
                      description=doc["description"], roles=doc["roles"], chars=len(doc["body"]),
                      refFiles=list(refs), enabled=enabled, origin=origin, rev=previous.get("rev", 0) + 1,
                      updatedAt=int(time.time() * 1000))
+        # Keep the policy with the locally hashed record across edits and
+        # toggles. It is never copied into the model-facing Markdown.
+        if markers := _visibility_markers(previous.get("provenanceTags"), visibility):
+            skill["provenanceTags"] = markers
         sid = skill["id"]
         index["skills"][sid] = skill
-        index["digests"][sid] = core_jobs.fingerprint([skill, doc["markdown"], refs])
+        digest = core_jobs.fingerprint([skill, doc["markdown"], refs])
+        index["digests"][sid] = digest
+        if "provenanceTags" not in skill:
+            _CLEAN_SKILL_DIGESTS.add(digest)
         return skill, (sid, {"SKILL.md": doc["markdown"], **refs}, bool(previous))
 
     def _replay_import(self, index, request, signature, count):
@@ -717,7 +952,8 @@ class SkillLibrary:
             for backup in backups:
                 shutil.rmtree(backup, ignore_errors=True)
 
-    def import_bundles(self, items, *, enabled=True, request_id=None, request_fingerprint=None, rollback=None):
+    def import_bundles(self, items, *, enabled=True, request_id=None, request_fingerprint=None, rollback=None,
+                       visibility=None):
         """Pass an outer ExitStack to hold the lock and backups until the card transaction commits."""
         _need(type(items) is list and 0 < len(items) <= 120 and all(type(d) is dict for d in items),
               "请选择 1 至 120 个技能包。")
@@ -735,7 +971,7 @@ class SkillLibrary:
                     return self._replay_import(index, req, signature, len(items))
             installed = {_slug(s["name"]): s for s in index["skills"].values()}
             saved, updates, seen = [], [], set()
-            for item in items:
+            for i, item in enumerate(items):
                 doc, refs, _ = self._external_bundle(item.get("markdown"), item.get("references", {}))
                 slug = _slug(doc["name"])
                 _need(slug not in seen, "同批技能重名，请只选择其中一个。")
@@ -751,7 +987,10 @@ class SkillLibrary:
                     _check_revision(previous, expected)
                 elif expected is not None and (type(expected) is not int or expected != 0):
                     raise Conflict(_CHANGED)
-                skill, update = self._record(index, previous, doc, refs, enabled, "folder")
+                prev_annotated = self._annotated_skill(index, previous) if previous.get("id") in index["skills"] else previous
+                bundle_vis = _bundle_visibility(doc, refs, visibility[i] if visibility is not None else ())
+                skill, update = self._record(index, prev_annotated, doc, refs, enabled, "folder",
+                                             visibility=bundle_vis)
                 saved.append(skill)
                 updates.append(update)
             index["stamp"] += 1
@@ -783,6 +1022,9 @@ class SkillLibrary:
                 previous = self._summary(index, d.get("id"), d.get("expectedRev"))
             if action == "deleteSkill":
                 sid = previous["id"]
+                annotated = self._annotated_skill(index, previous)
+                tomb_markers = _visibility_markers(annotated.get("provenanceTags"))
+                index.setdefault("retiredProvenance", {})[sid] = tomb_markers
                 del index["skills"][sid], index["digests"][sid]
                 update, rev = (sid, {}, True), 0
             else:

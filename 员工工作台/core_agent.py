@@ -259,7 +259,7 @@ def _search_dependencies(by_id):
     """Unlock a card only after all its exact forward pins have been validated."""
     pending, children = {}, defaultdict(list)
     for key, card in by_id.items():
-        refs = card.get("refs", ())
+        refs = card.get("effectiveRefs", card.get("refs", ()))
         pending[key] = len(refs)
         for ref in refs:
             target = by_id.get(ref["id"])
@@ -278,7 +278,7 @@ def _search_dependencies(by_id):
             if not pending[child]:
                 ready.append(child)
         if by_id[key]["kind"] == "counterexample":
-            for ref in by_id[key].get("refs", ()):
+            for ref in by_id[key].get("effectiveRefs", by_id[key].get("refs", ())):
                 reverse[ref["id"]].append(key)
     return pending, reverse
 
@@ -307,7 +307,7 @@ def _evidence_group(key, by_id, reverse, seen, remaining, chars, *, quota_seen, 
             if run_remaining < 0 or len(group) >= remaining or chars > MAX_SEARCH_CHARS:
                 return None
             group.append((card, banner))
-        queue.extend(ref["id"] for ref in card.get("refs", ()))
+        queue.extend(ref["id"] for ref in card.get("effectiveRefs", card.get("refs", ())))
         queue.extend(reverse.get(item, ()))
     return group, chars
 

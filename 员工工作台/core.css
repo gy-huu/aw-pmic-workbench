@@ -4205,11 +4205,16 @@ body.aw-core[data-edition="pmic"] .relay-card > .buttonbar {
 body.aw-core[data-edition="pmic"] .cockpit-actions {
   display: grid;
   width: 100%;
-  grid-template-columns: auto auto minmax(0, 1fr);
-  gap: 5px;
+  grid-template-columns: max-content max-content minmax(max-content, 1fr);
+  gap: 6px;
   align-items: center;
 }
-body.aw-core[data-edition="pmic"] .cockpit-actions button { padding: 7px 6px; font-size: 12px; }
+body.aw-core[data-edition="pmic"] .cockpit-actions button {
+  padding: 7px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
 body.aw-core[data-edition="pmic"] .cadence-context {
   display: flex;
   flex-wrap: wrap;
@@ -4273,13 +4278,16 @@ body.aw-core[data-edition="pmic"] .cadence-context b { color: var(--fg); }
 [data-edition=pmic] .relay-card h4 { grid-column: 1 / -1; font-size: 14px; font-weight: 600; margin: 0; }
 [data-edition=pmic] .relay-card p { font-size: 13px; color: var(--soft); margin: 0; white-space: pre-line; }
 [data-edition=pmic] .relay-card button { place-self: end; }
-@container cockpit-action (max-width: 420px) {
+@container cockpit-action (max-width: 465px) {
   [data-edition=pmic] .cockpit-action-panel .dash-heading h2 { flex-basis: 100%; }
-  body.aw-core[data-edition="pmic"] .cockpit-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  body.aw-core[data-edition="pmic"] .cockpit-actions { grid-template-columns: minmax(max-content, 1.25fr) minmax(max-content, 1fr); }
   body.aw-core[data-edition="pmic"] .cockpit-actions .primary { grid-column: 1 / -1; margin: 0; }
+}
+@container cockpit-action (max-width: 420px) {
   [data-edition=pmic] .relay-card { grid-template-columns: minmax(0, 1fr); }
 }
 @container cockpit-action (max-width: 335px) {
+  body.aw-core[data-edition="pmic"] .cockpit-actions { grid-template-columns: minmax(0, 1fr); }
   [data-edition=pmic] .cockpit-inbox .inbox-subject { grid-column: 1 / -1; }
   [data-edition=pmic] .cockpit-inbox .buttonbar { grid-area: 3 / 1 / auto / -1; max-width: 100%; }
 }

@@ -13,6 +13,7 @@ import re
 import unicodedata
 
 import core_intake
+import core_store
 from core_store import _match as fresh
 from team import ROLES
 
@@ -22,6 +23,7 @@ DEFAULT_BUDGET = 3200
 MAX_BUDGET = 32000
 MAX_PMIC_SPECIALIST_AUTO_CARDS = 6
 MAX_PMIC_MODULE_AUTO_CARDS = 3
+MAX_PMIC_REFS = 64
 _SPECIALIST_ROLES = frozenset({
     "architect", "design", "layout", "rd_interface", "rd_budget", "rd_floorplan", "rd_interconnect",
 })
@@ -179,9 +181,13 @@ def is_reference_inventory_card(card) -> bool:
     return "参考设计清单" in card.get("tags", ())
 
 
-def infer_pmic_modules(title="", body="", scope="", tags=()) -> list[str]:
+def infer_pmic_modules(title="", body="", scope="", tags=(), *, all_matches=False) -> list[str]:
     """Use explicit labels first, otherwise score distinct terms as in the PMIC UI."""
     tags = [unicodedata.normalize("NFKC", t).strip() for t in tags or ()]
+    if all_matches:
+        explicit = list(dict.fromkeys(t[3:].strip() for t in tags if t.startswith("模块:") and t[3:].strip()))
+        if explicit:
+            return explicit
     assigned = [name for name in PMIC_MODULE_DOMAINS if f"模块:{name}" in tags]
     if assigned:
         return assigned
@@ -194,7 +200,8 @@ def infer_pmic_modules(title="", body="", scope="", tags=()) -> list[str]:
     scores = {name: 3 * hits(primary, *terms) + hits(secondary, *terms)
               for name, terms in _MODULE_PATTERNS.items()}
     threshold = max(2, max(scores.values()) * 0.6)
-    return [name for name in sorted(scores, key=scores.get, reverse=True) if scores[name] >= threshold][:2]
+    matches = [name for name in sorted(scores, key=scores.get, reverse=True) if scores[name] >= threshold]
+    return matches if all_matches else matches[:2]
 
 
 def is_pmic_checklist_card(card) -> bool:
@@ -210,8 +217,10 @@ def _is_global_chip_redline(card):
 
 
 def is_local_only_card(card, local_only_codes=()) -> bool:
+    if card.get("localOnly"):
+        return True
     try:
-        tags = tuple(card.get("tags", ()))
+        tags = (*card.get("tags", ()), *card.get("provenanceTags", ()))
     except TypeError:
         return False  # _validate handles malformed snapshot tags.
     if "NDA:仅本机" in tags:
@@ -227,8 +236,17 @@ def filter_model_cards(cards, *, local_only_codes=(), target_pdk_code="") -> tup
     """Partition the snapshot. Banners belong to rendered text, never to stored bodies."""
     allowed, skipped = [], []
     local_only_codes = tuple(local_only_codes or ())
+    cards = list(cards)
+    # A caller can supply a store snapshot with a newer visibility policy.
+    # Recheck raw edges, including omitted inputs, without mutating the snapshot.
+    derived = set()
+    if any(c.get("compactedFrom") or (local_only_codes and "effectiveRefs" in c) for c in cards):
+        heads = {c["id"]: dict(c) for c in cards if "id" in c}
+        derived = core_store._mark_private_provenance(
+            heads, None, core_store.checklist_index(heads.values()),
+            lambda c: is_local_only_card(c, local_only_codes))
     for card in cards:
-        if is_local_only_card(card, local_only_codes):
+        if card.get("id") in derived or is_local_only_card(card, local_only_codes):
             skipped.append(card)
         else:
             allowed.append(card)
@@ -512,8 +530,8 @@ def _latest(view):
     return p, now, older, foreign
 
 
-def _refs(card, *, merged=False):
-    refs = card.get("refs", [])
+def _refs(card, *, merged=False, effective=False):
+    refs = card.get("effectiveRefs", card.get("refs", [])) if effective else card.get("refs", [])
     _need(type(refs) is list and (merged or len(refs) <= 64), "引用列表无效或超过 64 项")
     found = {}
     for r in refs:
@@ -529,14 +547,14 @@ def _refs(card, *, merged=False):
     return found
 
 
-def _edges(cards):
+def _edges(cards, *, pmic_only=True):
     reverse = defaultdict(set)
     for ident, card in cards.items():
         if card.get("state") == "retired":
             continue
         try:
             # Impact merges the task's inputs with the card's own revision pins.
-            for source in _refs(card, merged=True):
+            for source in _refs(card, merged=True, effective=pmic_only):
                 reverse[source].add(ident)
         except _Issue:
             # An invalid row will also be rejected by the forward traversal.
@@ -544,7 +562,7 @@ def _edges(cards):
     return {key: sorted(children, key=lambda k: _name(cards[k])) for key, children in reverse.items()}
 
 
-def impact(view, card_id):
+def impact(view, card_id, *, pmic_only=True):
     """Reverse reachability by stable ID, including stale and draft dependents.
 
     A revision change is precisely why older incoming revision pins matter.
@@ -557,7 +575,7 @@ def impact(view, card_id):
         return []
     if type(card_id) is not str or card_id not in cards:
         return []
-    reverse = _edges(cards)
+    reverse = _edges(cards, pmic_only=pmic_only)
     queue = deque([card_id])
     parent = {card_id: None}
     depth = {card_id: 0}
@@ -655,11 +673,12 @@ class _Picker:
     """All mutable state belongs to this single build, never to the input view."""
 
     def __init__(self, cards, role, task, notes, exclude, *, unselected_personal=(), pmic_only=False,
-                 target_pdk_code="", local_only=()):
+                 target_pdk_code="", local_only=(), run_ref_ids=()):
         self.cards = cards
         self.pmic_only = pmic_only
         self.target_pdk_code = target_pdk_code
         self.local_only = local_only
+        self.run_ref_ids = frozenset(run_ref_ids)
         self.cross_pdk = set()
         self.notes = set(notes)
         self.excluded = set(exclude)
@@ -678,7 +697,7 @@ class _Picker:
                 continue
             try:
                 _validate(c, key in self.notes)
-                self.refs[key] = _refs(c)
+                self.refs[key] = _refs(c, effective=pmic_only)
                 conflict = _conflict(c.get("scope", ""), role, conditions, skip_bounds=pmic_only)
                 if conflict:
                     self.conflicts[key] = conflict
@@ -699,7 +718,7 @@ class _Picker:
             if c.get("kind") != "counterexample" or c.get("state") != "active":
                 continue
             try:
-                refs = _refs(c)
+                refs = _refs(c, effective=pmic_only)
             except _Issue:
                 continue
             for source, rev in refs.items():
@@ -767,9 +786,7 @@ class _Picker:
             forward[key] = []
             for dep, rev in self.refs[key].items():
                 if dep in self.local_only:
-                    # Keep standing constraints usable. Optional groups must be complete.
-                    _need(remaining is None, "关联依据属于仅本机保密工艺，未自动附带")
-                    continue
+                    raise _Issue("关联依据属于仅本机保密工艺，禁止外发给模型")
                 target = self.cards.get(dep)
                 _need(target is not None, name + " 有缺失或不在本项目的依据，请重新关联")
                 _need(
@@ -811,6 +828,9 @@ class _Picker:
             part = self.bundle(key, reason, remaining=remaining)
         except _Issue as exc:
             self.omitted[key] = str(exc)
+            return 0
+        if self.pmic_only and len(self.run_ref_ids.union(self.selected, part)) > MAX_PMIC_REFS:
+            self.omitted[key] = "加入整组依据和反例将超过本轮 64 条引用上限，已略过"
             return 0
         self.selected.update(part)
         return self.size(part)
@@ -873,7 +893,7 @@ def _envelope(project, version, task, role):
 def build_context(
     view, *, task, role="custom", budget=DEFAULT_BUDGET, tags=None, include=None, include_revs=None,
     exclude=None, notes=None, auto=True, pmic_only=False, subtask="", architecture_contract="",
-    target_pdk_code="", local_only_codes=(), task_tier="",
+    target_pdk_code="", local_only_codes=(), task_tier="", run_ref_ids=(),
 ):
     """Build a bounded, auditable context. A blocked result never contains a partial prompt."""
     result = dict(
@@ -936,7 +956,8 @@ def build_context(
         if skipped_count:
             warnings.append(f"已按本机保密设置略过 {skipped_count} 张仅本机工艺卡，未外发模型。")
     picker = _Picker(cards, role, task, notes, exclude, unselected_personal=unselected_personal,
-                     pmic_only=pmic_only, target_pdk_code=target_pdk_code, local_only=local_only)
+                     pmic_only=pmic_only, target_pdk_code=target_pdk_code, local_only=local_only,
+                     run_ref_ids=run_ref_ids)
     scoped = pmic_only and task_tier in ("module", "subblock_opt")
     module_focus = None
     if scoped:
@@ -977,6 +998,8 @@ def build_context(
             picker.omitted[key] = str(exc)
     # A full-text rule may still depend on a card from another module.
     # Keep that dependency in full and skip its duplicate index entry.
+    if pmic_only and len(picker.selected) > MAX_PMIC_REFS:
+        blockers.append("单岗必选依据超过 64 条，请拆分任务。")
     directory = [
         f"{_name(c).split('@')[0]} {_quoted(c['title'][:34])[1:-1]}"
         for key, c in deferred_specs.items() if key not in picker.selected and key not in picker.excluded

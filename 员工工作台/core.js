@@ -211,7 +211,7 @@
     'teamProposalNew', 'teamProposalSupplement', 'teamProposalDecide', 'teamSeat', 'teamLeave', 'teamRetarget', 'teamTakeoverReq', 'teamTakeoverDecide',
     ...(pmic ? ['directDispatch', 'relayDesignModule', 'relayNextStep', 'relayArchRisk', 'relayFirstSandbox',
       'dismissRun', 'refreshRetryStep', 'openCompactChecklists', 'advanceMaturityRun', 'releaseRunDecision', 'returnRunFixes',
-      'newArchEvalFlow', 'adoptWinnerToSystemArch', 'reconcileArchFromModules', 'drillSubblockOpt',
+      'newArchEvalFlow', 'adoptWinnerToSystemArch', 'reconcileArchFromModules', 'reevaluateAllArchs', 'drillSubblockOpt',
       'adoptVerdictSandbox', 'continueWinnerRun', 'captureVerdictCounterexamples', 'promoteSandboxBaseline', 'switchSandboxToProposal',
       'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
   ]);
@@ -1323,7 +1323,7 @@
     found.aiRouteLabel = data.aiRouteLabel || '';
     // Each inspection starts at DOC-01. Renumber across batches and respect the combined request limits.
     let chars = found.sourceDocs.reduce((sum, doc) => sum + doc.chars, 0);
-    for (const { title, originFile, excerpt } of data.sourceDocs || []) {
+    for (const { title, originFile, excerpt, provenanceTags } of data.sourceDocs || []) {
       const length = [...excerpt].length;
       if (found.sourceDocs.length >= 24 || length > 4000 || chars + length > 48000) {
         found.skipped.push({ file: originFile, reason: '此摘录未参与归纳，每份最多 4000 字，单次上限为 24 份、48000 字。可分批选择文件。' });
@@ -1331,7 +1331,8 @@
       }
       chars += length;
       found.sourceDocs.push({ docId: 'DOC-' + String(found.sourceDocs.length + 1).padStart(2, '0'),
-        title, originFile, excerpt, chars: length });
+        title, originFile, excerpt, chars: length,
+        ...(provenanceTags?.length ? { provenanceTags: [...provenanceTags] } : {}) });
     }
   }
   function externalSkillSlug(skill) {
@@ -2669,6 +2670,7 @@
     const noiseName = /^\d+(?:[./~～-]\d+)?$|^[一二三四五六七八九十]+[、.．]|^第[一二三四五六七八九十\d]+[章节部分]|(?:验收表|对照表|一览表|统计表|职责矩阵|保护修订|模式检查|指标与保护)$|(?:→|⇒|->).*表$/;
     function external(block) {
       const id = block.id.toLowerCase(), name = block.name.trim(), desc = name + ' ' + (block.summary || '');
+      if (pmic && /^(?:电感\s*)?L\d+(?:\s*电感)?$/i.test(name)) return true;
       if (/外部电感|片外电感|^电感\s*L\b|输出电容|外部输出|片外电容|^COUT\b|外部反馈|外部分压|片外反馈|分压电阻网络|外部上拉|片外上拉|^RPU\b/i.test(name)) return true;
       const internal = /UVLO|LDO|钳位|保护/i;
       if (/输入电源与\s*CIN|外部输入|片外输入|输入去耦|^CIN\b/i.test(name) && !internal.test(name)) return true;
@@ -2681,6 +2683,10 @@
     const internal = blocks.filter((b) => !external(b));
     const noise = new Set(internal.filter((b) => noiseName.test(b.name.trim())).map((b) => b.id));
     let kept = internal.filter((b) => !noise.has(b.id));
+    if (pmic) {
+      const real = kept.filter((b) => !/(?:参考模块.*|职责与接口)待核/s.test(b.summary));
+      if (real.length) kept = real;
+    }
     if (kept.some((b) => b.id.toLowerCase() !== 'feedback' && /反馈|基准|控制|调节核心|误差|采样/.test(b.name)))
       kept = kept.filter((b) => b.id.toLowerCase() !== 'feedback' || !/前馈网络/.test(b.name));
     const ids = new Set(kept.map((b) => b.id));
@@ -5971,9 +5977,10 @@
     const changes = archChanges(a);
     if (!changes.length) return '';
     return `<aside class="hint arch-spec-update">
-      <div class="row"><b>依据有更新</b>${btn('refreshArchFromSpecs', '↻ 带入新版规格局部刷新架构', '', 'secondary mini')}</div>
+      <div class="row"><b>依据有更新</b>${btn('refreshArchFromSpecs', '↻ 带入新版规格局部刷新架构', '', 'secondary mini')}
+        ${btn('reevaluateAllArchs', '🏛 综合历版架构全量重评', String(a.rev), 'secondary mini')}</div>
       <div class="cardline">${changes.map((v) => tag(v, 'info')).join('')}</div>
-      <small>现有架构保留，仅复查受影响的模块和接口。待核、需复查或已撤回的条目不作为现行依据。</small>
+      <small>局部刷新只复查受影响的模块和接口。全量重评会对照历版架构，两种方式均保留原版。待核、需复查或已撤回的条目不作为现行依据。</small>
     </aside>`;
   }
   function archSectionMatcher(topology) {
@@ -6010,7 +6017,8 @@
   function reconciliationCards() {
     const restricted = restrictedJobIds();
     return state.cards.filter((c) => c.projectId === project() && !restricted.has(c.sourceJob) && isProjectExperience(c) &&
-      c.state === 'active' && !c.stale && !c.staleReasons?.length && !isRefInventoryCard(c) && !isLocalOnlyCard(c));
+      c.state === 'active' && !c.stale && !c.staleReasons?.length && !isRefInventoryCard(c) &&
+      !c.tags?.includes('器件选型表') && !isLocalOnlyCard(c));
   }
   function splitReconciliationClauses(text) {
     if (!text) return [];
@@ -6144,6 +6152,109 @@
       ...pmicContextualSubtasks('system', intro), include, task: [intro, ...evidence].join('\n'),
       accept: `以${source}为基线交付新版架构，逐项列出原配额、实算值、证据来源、差值和裕量。重调平四本系统总账，更新 Verilog-A 模型与 aw-topology 模块任务书，列明剩余挂账和复验条件。` });
   }
+  function architectureReviewTask(history, primary) {
+    const intro = '综合历版架构全量重评。对照现行规格与模块经验卡，逐版核实模块划分、配额和接口，剔除过期假设，逐项核销风险或列出复验条件。';
+    const line = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+    // short appends an ellipsis outside its limit. Reserve that unit, plus every revision and risk line.
+    const clip = (text, limit) => text.length <= limit ? text : short(text, limit - 1, limit - 1);
+    const riskLimit = Math.min(320, Math.floor(960 / history.length));
+    const rows = history.map(({ arch, blocks, placeholder }) => {
+      const title = clip(line(arch.title) || '未命名', 80);
+      const status = ({ needs_verify: '待验证架构', needs_decision: '待拍板架构' })[arch.status]
+        || archStatuses[arch.status] || '待复核架构';
+      const scope = placeholder ? '占位拓扑，核对是否仅为局部子模块小结'
+        : !blocks.length ? '缺少片内模块划分，需查原稿'
+        : blocks.length === 1 ? '单模块，按局部子模块小结核对' : `${blocks.length} 个片内模块`;
+      const head = `项目架构 V${arch.rev}《${title}》${arch === primary ? '（重评基线）' : ''} · ${status} · 目标 R${arch.goalRev || '?'} · ${scope}`;
+      const risks = (arch.openRisks || []).map(line).filter(Boolean);
+      const riskRoom = Math.max(12, Math.floor(riskLimit / (risks.length || 1)) - 1);
+      const tail = risks.length ? '\n待核销风险　' + clip(risks.map((r) => clip(r, riskRoom)).join('；'), riskLimit) : '';
+      return { head, blocks, tail };
+    });
+    // Share the remaining space in proportion to the number of real modules in each version.
+    const room = rows.reduce((n, r) => n - r.head.length - r.tail.length - 1, 3999 - intro.length);
+    const count = rows.reduce((n, r) => n + r.blocks.length, 0);
+    const perBlock = Math.floor(room / Math.max(1, count));
+    const describe = (block) => {
+      if (perBlock < 4) return '';
+      const fields = [['配额', block.targets], ['接口', block.interface]].filter(([, value]) => value);
+      let result = ' · ' + clip(line(block.name), Math.min(64, perBlock - 3));
+      fields.forEach(([label, value], i) => {
+        const budget = Math.floor((perBlock - result.length) / (fields.length - i)) - 3;
+        if (budget > 1) result += ' ' + label + reconciliationExcerpt(value, budget);
+      });
+      return result;
+    };
+    return [intro, ...rows.map(({ head, blocks, tail }) => head + blocks.map(describe).join('') + tail)].join('\n');
+  }
+  async function reevaluateAllArchitectures(expectedRev) {
+    const root = $('archPage'), a = root?.architecture;
+    if (!a || root?.getAttribute('aria-busy') === 'true' || (expectedRev && String(a.rev) !== String(expectedRev)))
+      return tell('架构已更新，请重新选择。');
+    const current = guardUI(true), pid = project();
+    const viewing = () => current() && project() === pid && $('archPage') === root &&
+      root.architecture === a && root.getAttribute('aria-busy') !== 'true';
+    const data = await get('architecture');
+    if (!viewing()) return;
+    if (data.projectId !== pid) throw Error(projectHint);
+    const versions = (data.versions || []).filter((v) => !v.localOnly)
+      .sort((x, y) => y.rev - x.rev).slice(0, 8).reverse();
+    const history = [];
+    for (const v of versions) {
+      const det = await get('architecture', { rev: v.rev });
+      if (!viewing()) return;
+      const arch = det.architecture;
+      if (det.projectId !== pid || !arch || arch.rev !== v.rev) throw Error(projectHint);
+      if (arch.localOnly) continue;
+      const all = cleanArchTopology(arch.topology).blocks;
+      const blocks = all.filter((b) => !/(?:参考模块.*|职责与接口)待核/s.test(b.summary));
+      history.push({ arch, blocks, placeholder: all.length > 0 && !blocks.length });
+    }
+    if (!history.length) return tell('历版架构均含限本机依据，请先核对允许外发的版次。');
+    const systems = history.filter((row) => row.blocks.length > 1);
+    const candidates = systems.length ? systems : history.filter((row) => row.blocks.length === 1);
+    const primary = (candidates.findLast(({ arch }) => arch.status === 'verified') || candidates.at(-1) || history.at(-1)).arch;
+    const task = architectureReviewTask(history, primary);
+    // Mirror the packet's required forward pins and reverse counterexamples.
+    const active = new Map(state.cards.filter((c) => c.projectId === pid && cardLibrary(c) === 'project' &&
+      c.state === 'active' && !c.stale && !c.staleReasons?.length && !isLocalOnlyCard(c)).map((c) => [c.id, c]));
+    const counterexamples = new Map();
+    for (const c of active.values()) {
+      if (c.kind !== 'counterexample') continue;
+      for (const ref of c.effectiveRefs || c.refs || []) {
+        if (active.get(ref.id)?.rev !== ref.rev) continue;
+        if (!counterexamples.has(ref.id)) counterexamples.set(ref.id, []);
+        counterexamples.get(ref.id).push(c.id);
+      }
+    }
+    const reserve = (id, ids) => {
+      const pending = [id];
+      while (pending.length) {
+        const key = pending.pop(), c = active.get(key);
+        if (!c || ids.has(key)) continue;
+        ids.add(key);
+        for (const ref of c.effectiveRefs || c.refs || []) pending.push(ref.id);
+        pending.push(...(counterexamples.get(key) || []));
+      }
+    };
+    let reserved = new Set();
+    for (const c of active.values()) {
+      if (c.kind === 'target' || fixedBasis(c) || c.tags?.includes('器件选型表')) reserve(c.id, reserved);
+    }
+    const include = [];
+    for (const id of reusableBasis(reconciliationCards().map((c) => c.id))) {
+      if (include.length >= 32 || reserved.size >= 60) break;
+      if (reserved.has(id)) continue;
+      const next = new Set(reserved);
+      reserve(id, next);
+      if (next.size > 60) continue;
+      reserved = next;
+      include.push(id);
+    }
+    return startFlow({ ...defaultTask('design'), deliveryTarget: 'architecture', sourceArchRev: Number(primary.rev),
+      ...pmicContextualSubtasks('system', task), activeTierPreset: 'system_4mod', include, task: short(task, 3999, 3999),
+      accept: '对照历版项目架构与现行规格、模块经验卡去伪存真，剔除误混入的局部草稿或过期假设，吸收各版有效模块划分、接口语义与实算修正。按四本系统总账净值重评并交付统一的新版项目架构、Spectre Verilog-A 行为级模型与 P1～P3 模块任务书。' });
+  }
   async function startArchTask(action, a, block, section) {
     if (action === 'designArchModule' && a.projected) {
       // State projections can omit charter fields and truncate signals. Join any in-flight diagram read.
@@ -6198,8 +6309,11 @@
     if (archEval) rows = preset('arch_route_eval');
     else if (tier === 'system') {
       rows = preset('system_4mod');
-      if ([...context.matchAll(PMIC_RECONCILIATION_RE)].some((match) => !match[1])) rows = reconciliationRows;
-      else if (PMIC_MULTI_RAIL_RE.test(context)) rows = [...rows, multiRailRow];
+      // A historical title can mention a previous bottom-up reconciliation.
+      if (!(pmic && context.trimStart().startsWith('综合历版架构全量重评。'))) {
+        if ([...context.matchAll(PMIC_RECONCILIATION_RE)].some((match) => !match[1])) rows = reconciliationRows;
+        else if (PMIC_MULTI_RAIL_RE.test(context)) rows = [...rows, multiRailRow];
+      }
     } else if (tier !== 'module') rows = preset(layout ? 'opt_3layout' : 'opt_3circuit');
     else if (layout) rows = [
       ['layout', '匹配共质心与 Dummy 保护环规划', '核对匹配单元的共质心、朝向、Dummy 与保护环边界，量化梯度误差及面积代价。'],
@@ -6308,6 +6422,7 @@
             ? btn('downloadArchVeriloga', '⬇ 下载 Verilog-A 模型 (.va)', String(a.rev), 'secondary') : ''}
           ${pmic && state.collab?.enabled && canEditGoal() ? btn('collabPublishArch', '🌐 同步信号流图给团队', String(a.rev), 'secondary') : ''}
           ${pmic ? `<span data-arch-reconcile>${archReconcileButton(a)}</span>` : ''}
+          ${pmic ? btn('reevaluateAllArchs', '🏛 综合历版架构全量重评', String(a.rev), 'secondary') : ''}
           ${btn('newArchEvalFlow', '🧭 架构路线重评', '', 'ghost')}
           ${btn('newArchFlow', '＋ 新一轮系统架构规划', '', 'ghost')}
         </div>
@@ -6319,6 +6434,8 @@
     ${sharedArchBanner(local)}
     ${pmic ? archUpdateNotice(a) : ''}
     ${risks.length ? `<aside class="hint attn arch-risks"><b>待验证项与风险边界</b>
+        ${pmic && !projectReadOnly() && (versions.length > 1 || a.status !== 'verified')
+          ? btn('reevaluateAllArchs', '🏛 综合历版架构全量重评', String(a.rev), 'secondary mini') : ''}
         <ul>${risks.map((risk) => '<li>' + h(risk) + '</li>').join('')}</ul></aside>` : ''}
     <section class="arch-schematic panel">
       ${hasTopology ? `
@@ -6585,11 +6702,15 @@
   const pendingAudit = (c) => c && c.state !== 'retired' && (c.state === 'draft' || c.stale);
   const batchReadOnly = (library) => library !== 'personal' && projectReadOnly();
   const canShareBatch = (library) => library === 'project' && state.collab?.enabled && canApproveKnowledge();
-  const batchPinSignature = (c) => JSON.stringify((c.refs || []).map(({ id, rev }) => {
-    const target = card(id);
-    return [id, rev, target?.rev, target?.state, !!target?.stale];
-  }));
-  const staleBatchPin = (c) => (c.refs || []).some((ref) => {
+  const effectiveCardRefs = (c) => (pmic && c?.effectiveRefs) || c?.refs || [];
+  const batchPinSignature = (c) => JSON.stringify([
+    (c?.refs || []).map(({ id, rev }) => [id, rev]),
+    effectiveCardRefs(c).map(({ id, rev }) => {
+      const target = card(id);
+      return [id, rev, target?.rev, target?.state, !!target?.stale];
+    }),
+  ]);
+  const staleBatchPin = (c) => effectiveCardRefs(c).some((ref) => {
     const target = card(ref.id);
     return !target || target.state !== 'active' || target.stale || target.rev !== ref.rev;
   });
@@ -6847,6 +6968,9 @@
     if (batchReadOnly(cardLibrary(sourceDraft))) return tell(readOnlyHint);
     if (item?.verdict !== 'merge' || !target) return tell(changed);
     if (!cardWritable(target) && !canProposeChange(target)) return tell('当前席位不能修订这条现行卡。');
+    if (pmic && isLocalOnlyCard(sourceDraft) &&
+        (target.shared || (cardLibrary(target) === 'project' && state.collab?.enabled && !canApproveKnowledge())))
+      return tell('待核卡含仅限本机保密资料，不能融合至共享知识或发起协同提案。');
     // The list contains excerpts. Load the full target so its original source and references survive the revision.
     const current = guardUI(true);
     const latest = (await get('history', { id: target.id })).history.at(-1);
@@ -7050,7 +7174,8 @@
   }
   function isLocalOnlyCard(c) {
     const local = localPdkTags();
-    return c.localOnly || c.tags?.some((t) => t === 'NDA:仅本机' || (isPdkTag(t) && local.has(pdkTagKey(t))));
+    const restricted = (t) => t === 'NDA:仅本机' || (isPdkTag(t) && local.has(pdkTagKey(t)));
+    return c.localOnly || c.tags?.some(restricted) || (pmic && c.provenanceTags?.some(restricted));
   }
   function filterProjectKnowledge(cards) {
     const roles = { '': '全部', mechanism: '通用设计知识', checklist: '模块注意事项' };
@@ -7299,11 +7424,12 @@
     if (shown.length > limit) target.insertAdjacentHTML('beforeend', btn('more', '再显示 32 条'));
   }
   function references(c) {
+    const refs = effectiveCardRefs(c);
     return state.cards
       .filter((x) => x.state === 'active' && !x.stale && x.id !== c?.id)
       .map((x) => {
-        const old = pmic && c?.stale && c.refs?.find((r) => r.id === x.id && r.rev !== x.rev);
-        const checked = (pmic || !c?.stale) && c?.refs?.some((r) => r.id === x.id && r.rev === x.rev) ? 'checked' : '';
+        const old = pmic && c?.stale && refs.find((r) => r.id === x.id && r.rev !== x.rev);
+        const checked = (pmic || !c?.stale) && refs.some((r) => r.id === x.id && r.rev === x.rev) ? 'checked' : '';
         return `<label class="check"><input type="checkbox" name="ref" value="${h(x.id)}" data-library="${h(cardLibrary(x))}" data-rev="${h(x.rev)}" ${checked}><span><span class="mono">${h(x.code)} · R${h(x.rev)}</span>　${h(short(x.title, 83))}${old ? `<small class="amber">（原引 R${h(old.rev)} 已更新，请复核后勾选）</small>` : ''}</span></label>`;
       })
       .join('');
@@ -7356,14 +7482,26 @@
     } else throw Error('查重结果不完整，请重新核验。');
     return `<div class="stack compact">${suggestions}${result}</div>`;
   }
-  function cardCommand(c, fd, refs, mergeTarget, spec) {
+  function cardCommand(c, fd, refs, mergeTarget, spec, original) {
     const active = fd.has('active'), reason = fd.get('reason').trim();
     const personal = (fd.get('library') || cardLibrary(c)) === 'personal';
     const target = mergeTarget || (c.id ? c : null), head = target && card(target.id);
+    // Read actual checkbox choices before restoring untouched automatic pins.
+    const explicitRefIds = pmic && (head?.origin === 'worker' || Array.isArray(head?.autoRefs))
+      ? refs.filter((r) => head.decoupledRefs?.some((a) => a.id === r.id && a.rev === r.rev)).map((r) => r.id)
+      : [];
     if (target && (!head || head.rev !== target.rev || head.state === 'retired' ||
         cardLibrary(head) !== (personal ? 'personal' : 'project') || (mergeTarget && head.stale) ||
         (c.id && !!head.shared !== !!c.shared)))
       throw Error('知识卡版本或归属已变化，请重新核对最新版。');
+    if (pmic && head) {
+      if (JSON.stringify(effectiveCardRefs(head)) !== JSON.stringify(effectiveCardRefs(target)))
+        throw Error('关联依据已变化，请重新打开知识卡核对。');
+      // Only the visible checklist is rebound. Keep unrelated worker inputs as provenance
+      // unless removed explicitly, replaced by a newer revision or undergoing revalidation.
+      if (!head.stale && head.decoupledRefs?.length && !fd.has('dropDecoupled'))
+        refs = [...refs, ...head.decoupledRefs.filter((r) => !refs.some((selected) => selected.id === r.id))];
+    }
     const fields = { ...cardFields(fd, spec), refs, pinned: fd.has('pinned') };
     const shared = Boolean(mergeTarget ? head?.shared : (head?.shared || c.shared));
     const teamProject = !personal && state.collab?.enabled;
@@ -7377,10 +7515,13 @@
         throw Error('项目提案只能引用或融合已共享的项目知识。请先联系负责人共享上游依据。');
       const op = mergeTarget ? 'merge' : shared ? 'revise' : 'create';
       return { action: 'proposeCard', op, ...(op === 'create' ? {} : { targetId: target.id, baseRev: target.rev }),
+        ...(op !== 'create' && explicitRefIds.length ? { explicitRefIds } : {}),
+        ...(pmic && original ? {convertFrom: {id: original.id, rev: original.rev}} : {}),
         card: fields, reason };
     }
     if (head && !cardWritable(head)) throw Error('知识归属或职责席位已变化，请重新核对。');
     const data = { action: target ? 'revise' : 'capture', ...fields, reason, state: active ? 'active' : 'draft' };
+    if (explicitRefIds.length) data.explicitRefIds = explicitRefIds;
     if (target) Object.assign(data, { id: target.id, rev: target.rev });
     if (spec) data.library = 'project';
     else if (personal) data.library = 'personal';
@@ -7395,7 +7536,7 @@
       if (!shared) data.shared = true;
       if (refs.some((ref) => !card(ref.id)?.shared)) data.autoShareRefs = true;
     }
-    return data;
+    return conversionFields(original, data);
   }
   const pendingChange = '已提交变更，等待主机在线确认后同步生效。';
   async function saveCard(data, rid, revealConflict) {
@@ -7415,6 +7556,29 @@
   function specEditor(c = {}, hint = {}, fromNote = false) {
     return cardEditor(c, { ...hint, spec: true }, fromNote);
   }
+  function conversionIsLocal(original) {
+    if (!pmic || !original) return false;
+    const latest = card(original.id);
+    return isLocalOnlyCard(original) || (latest && isLocalOnlyCard(latest));
+  }
+  function conversionTags(original, tags, opening = false) {
+    if (!conversionIsLocal(original) || tags.includes('NDA:仅本机')) return tags;
+    const copy = [...tags];
+    // Match the server's direct-copy rule when the source already has 24 tags.
+    // After opening, reject over-budget edits rather than removing a user's additions.
+    if (opening && copy.length === 24) {
+      const drop = copy.findLastIndex(t => !isPdkTag(t) && !/^模块[:：]/.test(t) &&
+        !['参考设计清单', '器件选型表'].includes(t));
+      copy.splice(drop, 1);
+    }
+    return [...copy, 'NDA:仅本机'];
+  }
+  function conversionFields(original, data) {
+    if (!pmic || !original) return data;
+    const tags = conversionTags(original, data.tags);
+    if (tags.length > 24) throw Error('含保密标记和工艺标签在内，知识卡最多填写 24 个标签。');
+    return { ...data, tags, convertFrom: { id: original.id, rev: original.rev } };
+  }
   async function copyDraft(original, copy, kind, form) {
     const rid = (form.dataset.convertRid ||= uid());
     if (!pmic || original.kind === kind)
@@ -7431,7 +7595,7 @@
     const { library, title, body, scope, source, tags } = copy;
     const data = { action: 'capture', library, kind, title, body, scope, source, tags, state: 'draft', shared: false, refs: [] };
     if ((original.origin === 'worker' && original.state === 'draft') || original.unverifiedWorkerDraft) data.origin = 'worker';
-    return mutation(data, rid);
+    return mutation(conversionFields(original, data), rid);
   }
   function showSavedLibrary(library) {
     if (!pmic || page !== 'memory' || libraryFilter === library) return;
@@ -7443,7 +7607,7 @@
     const draft = prefill && hint.sourceDraft;
     let mergeReason = '';
     if (prefill) {
-      c = { ...c, title: prefill.title, body: prefill.body, scope: prefill.scope, tags: prefill.tags };
+      c = { ...c, title: prefill.title, body: prefill.body, scope: prefill.scope, tags: conversionTags(draft, prefill.tags) };
       mergeReason = (prefill.summary || '融合待核卡') + '（源自待核 ' + draft.code + '）';
     }
     const id = c.id,
@@ -7459,6 +7623,8 @@
     const initialKind = c.kind || hint.kind;
     const selectedKind = Object.hasOwn(editorKinds, initialKind) ? initialKind : spec ? 'rule' : 'note';
     let mergeTarget = prefill ? c : null, preMergeSnapshot = null, audit = null, checking = false, needsReview = '', auditVersion = 0;
+    const mergeSource = () => draft || (mergeTarget && id && mergeTarget.id !== id ? c : null);
+    const activeSource = () => original || mergeSource();
     const warning = c.stale
       ? note(c.staleReasons.join(' / ') + ' 请重新核对依据并填写理由。保存后保留原卡号，形成经人工复核的新修订。勾选核实后生效，否则待核。', true)
       : '';
@@ -7466,13 +7632,17 @@
       ? `吸收后保留原项目卡 ${original.code}。请去除特定项目保密代号并核对跨项目通用条件；可直接存为本人待核草稿，或查重后与既有本人经验融合升版。`
       : `转入后保留 ${original.code} 本人知识原卡。请核对项目适用条件，查重前请去除私人信息。`);
     const ownership = spec ? '<div class="cardline">' + tag('本项目规格与边界', 'info') + '</div>' : libraryChoices(c, !!original || reviewExtraction);
-    const tags = c.tags || hint.tags || [];
+    const tags = conversionTags(original || draft, c.tags || hint.tags || []);
     const existingPdk = pmic && !spec && tags.find(isPdkTag);
     const targetCode = pmic && !spec && !id && !original && !existingPdk && state.projectProfile?.targetPdk?.code;
     const defaultPdk = targetCode ? 'PDK:' + targetCode : '';
     const tagInput = field('标签，以逗号分隔', 'tags', otherTags(tags, existingPdk).join('，'), 840, '例如 电源，启动，量测');
     const mergeNote = prefill ? note(`融合预览 · ${draft.code} → ${c.code}。核对内容与依据后保存升版，源卡不会自动撤回。保存后可撤回 ${draft.code}。`) : '';
-    const body = `${mergeNote}${conversion ? note(conversion) : ''}${hint.warning ? note(hint.warning, true) : ''}${ownership}
+    const privacy = conversionIsLocal(original || draft) ? note('原卡或其依据仅限本机，转化后保留「NDA:仅本机」标记，不能共享或融合至现行卡。', true) : '';
+    const retained = pmic && !c.stale && c.decoupledRefs?.length
+      ? check('dropDecoupled', '移除原交付保留的跨模块引用（不参与当前复查） ' +
+        c.decoupledRefs.map((r) => (card(r.id)?.code || '原卡') + ' · R' + r.rev).join('、')) : '';
+    const body = `${mergeNote}${conversion ? note(conversion) : ''}${privacy}${hint.warning ? note(hint.warning, true) : ''}${ownership}
  ${warning}${pmic && (id || original) && initialKind !== selectedKind ? note('原类型不再用于工程知识库。保存前请确认新的知识类型。', true) : ''}
  <div class="cols"><label class="form-group"><span>类型</span><select name="kind">${Object.entries(editorKinds)
       .map(([k, n]) => option(k, n, selectedKind)).join('')}</select></label>
@@ -7491,7 +7661,7 @@
    ${pmic ? `<div id="cardConflictOverride" hidden>${check('confirmConflict', '我已核对两卡分属不同电源轨/通道或适用前提，确认并存生效')}</div>` : ''}
    <div id="cardMerge" hidden></div>
  </section>
- <details ${c.stale ? 'open' : ''}><summary>关联依据 · ${spec ? '勾选现行依据或填写规格书页码与来源定位' : recheck ? '勾选现行依据卡，或在“依据与定位”写明核实后的外部依据' : '反例请勾选它要核对的结论'}</summary><div class="sourceList">${linked || '<p class="muted">还没有可引用的现行卡。</p>'}</div></details>
+ <details ${c.stale ? 'open' : ''}><summary>关联依据 · ${spec ? '勾选现行依据或填写规格书页码与来源定位' : recheck ? '勾选现行依据卡，或在“依据与定位”写明核实后的外部依据' : '反例请勾选它要核对的结论'}</summary><div class="sourceList">${linked || '<p class="muted">还没有可引用的现行卡。</p>'}${retained}</div></details>
  ${field(id ? '本次修订或采纳的理由' : '判断理由（可选）', 'reason', mergeReason, 1000, '说明为什么这样选，哪种情况需要推翻', 2, !!id)}
           ${check('pinned', spec ? '作为常驻依据。规格指标与硬边界规则生效后始终随附。' : pmic
     ? '固定此卡。项目经验核实后随附，固定本人知识不会自动授权外发。' : '作为常驻依据。工作规范生效后始终随附。', c.pinned)}
@@ -7519,10 +7689,22 @@
           fd.delete('active');
           fd.delete('shared');
         }
-        if (original && !mergeTarget) {
+        if (original && (!mergeTarget || pmic)) {
           const head = card(original.id);
           if (!head || head.rev !== original.rev || head.state === 'retired' || cardLibrary(head) === c.library)
             throw Error('原卡已变化，请重新打开最新版再转化。');
+          if (mergeTarget && conversionIsLocal(original)) throw Error('原卡仅限本机，请撤销融合并存为待核草稿。');
+        }
+        const ms = pmic && mergeSource();
+        if (ms) {
+          const msHead = card(ms.id);
+          if (!msHead || msHead.rev !== ms.rev || msHead.state === 'retired')
+            throw Error('待核卡或拟融合的现行卡已变化，请重新查重。');
+          if (conversionIsLocal(ms) &&
+              (mergeTarget?.shared || (!approver && state.collab?.enabled && library() === 'project')))
+            throw Error('待核卡含仅限本机保密资料，不能融合至共享知识或发起协同提案。');
+        }
+        if (original && !mergeTarget) {
           fd.delete('active');
           fd.delete('shared');
         }
@@ -7548,10 +7730,12 @@
         if (recheck && !fd.get('reason').trim()) throw new Error('请填写修订原因。');
         if (recheck && !refs.length && !fd.get('source').trim())
           throw new Error('重验修订须勾选现行依据卡，或写明核实后的外部依据与定位。');
-        const data = cardCommand(c, fd, refs, mergeTarget, spec);
+        const data = cardCommand(c, fd, refs, mergeTarget, spec, activeSource());
         if (reviewExtraction && data.action === 'capture') Object.assign(data, { origin: 'worker', library: 'project' });
         if (original?.origin === 'worker' && original.state === 'draft' && data.action === 'capture')
           data.origin = 'worker';
+        if (pmic && data.action === 'capture' && data.origin === 'worker' && refs.length)
+          data.explicitRefIds = refs.map((r) => r.id);
         if ((data.state === 'active' || data.action === 'proposeCard') && needsReview &&
             !(needsReview === 'conflict' && data.confirmConflict))
           throw Error('请先补充适用条件与例外，再重新核验。');
@@ -7588,7 +7772,9 @@
       fields.confirmConflict.checked = false;
     }
     const mayMerge = (target) => {
-      if (reviewExtraction) return false;
+      if (reviewExtraction || conversionIsLocal(original)) return false;
+      if (pmic && id && conversionIsLocal(c) && (target?.shared || (!canApproveKnowledge() && state.collab?.enabled && library() === 'project')))
+        return false;
       if (pmic && (!target || spec !== isSpecBaselineCard(target) || !Object.hasOwn(editorKinds, target.kind))) return false;
       return library() === 'personal' || canApproveKnowledge() || (target?.shared && canProposeKnowledge());
     };
@@ -7596,7 +7782,8 @@
     function syncShare() {
       if (!fields.shared) return;
       const localTags = pmic && localPdkTags();
-      const local = pmic && (fields.pdkTag?.selectedOptions[0]?.dataset.localOnly === '1' ||
+      const local = pmic && (conversionIsLocal(activeSource()) ||
+        fields.pdkTag?.selectedOptions[0]?.dataset.localOnly === '1' ||
         tags.includes('NDA:仅本机') || listText(fields.tags.value).some((t) =>
           t === 'NDA:仅本机' || (isPdkTag(t) && localTags.has(pdkTagKey(t)))));
       fields.shared.disabled = fields.active.disabled || !canApproveKnowledge() || local;
@@ -7621,7 +7808,7 @@
         $('convertKnowledgeCard').hidden = !draftOnly;
         $('convertKnowledgeCard').disabled = !draftOnly;
       }
-      trigger.textContent = personal ? '本机分析分类与查重校验' : 'AI 分析分类与查重校验';
+      trigger.textContent = personal || conversionIsLocal(activeSource()) ? '本机分析分类与查重校验' : 'AI 分析分类与查重校验';
       const shared = Boolean(mergeTarget ? mergeTarget.shared : c.shared);
       if (!state.collab?.enabled || personal) share.innerHTML = '';
       else if (!canApproveKnowledge()) share.innerHTML = note(canProposeKnowledge()
@@ -7669,7 +7856,8 @@
       $('panelError').textContent = '';
       box.textContent = '正在分析分类，核对' + libraries[library()] + '…';
       try {
-        const result = await post({ action: 'analyzeKnowledge', projectId: project(), ...cardFields(new FormData(f), spec),
+        const result = await post({ action: 'analyzeKnowledge', projectId: project(),
+          ...conversionFields(activeSource(), cardFields(new FormData(f), spec)),
           ...(pmic && library() === 'project' ? { pmicModule: spec ? 'specs' : 'memory' } : {}),
           ...(targetId ? { targetId } : {}), library: library() });
         if (!same() || version !== auditVersion) return;
@@ -7698,7 +7886,7 @@
           refreshReasons?.();
           if (mergeTarget) fields.active.checked = false;
         }
-        if (audit.suggestedTags) fields.tags.value = (pmic ? otherTags(reusableTags(audit.suggestedTags),
+        if (audit.suggestedTags) fields.tags.value = (pmic ? otherTags(conversionTags(activeSource(), reusableTags(audit.suggestedTags)),
           fields.pdkTag?.value) : audit.suggestedTags).join('，');
         if (pmic) syncShare();
         if (!spec && fields.library && !original && !reviewExtraction && !mergeTarget && library() !== 'personal' && Object.hasOwn(libraries, audit.suggestedLibrary) &&
@@ -7721,7 +7909,7 @@
           shared: fields.shared?.checked,
           unsaved: f.dataset.unsaved,
         };
-        mergeTarget = { id: target.id, code: target.code, rev: target.rev, shared: Boolean(target.shared) };
+        mergeTarget = pmic ? target : { id: target.id, code: target.code, rev: target.rev, shared: Boolean(target.shared) };
         fields.reason.required = Boolean(mergeTarget || id);
         fields.reason.labels[0].querySelector('span').textContent = '融合升版理由';
         fields.kind.value = target.kind;
@@ -7738,7 +7926,7 @@
         // PMIC requires fresh engineer verification. Core 1.3 retains its existing merge flow.
         fields.active.checked = !pmic;
         for (const ref of f.querySelectorAll('[name=ref]'))
-          if (target.refs?.some((r) => r.id === ref.value && r.rev === Number(ref.dataset.rev))) ref.checked = true;
+          if (effectiveCardRefs(target).some((r) => r.id === ref.value && r.rev === Number(ref.dataset.rev))) ref.checked = true;
         box.textContent = '';
         mergeBox.hidden = false;
         mergeBox.textContent = '已采用融合方案 · ' + target.code + ' R' + target.rev + '。请核对正文、依据和适用范围后升版。';
@@ -7839,14 +8027,14 @@
       if (scope.length > 2000) scope = short(scope, 1999, 1999);
       const source = conversionSource(c.source, provenanceProject(c));
       return cardEditor({ library: 'personal', title, kind, body, scope, source,
-        tags: pmic ? reusableTags(tags) : tags }, { original: c, warning });
+        tags: pmic ? conversionTags(c, reusableTags(tags), true) : tags }, { original: c, warning });
     }
     if (edit === 'promote' && cardLibrary(c) === 'personal' && c.state !== 'retired') {
       if (projectReadOnly()) return tell(readOnlyHint);
       const { title, kind, body, scope, tags, pinned } = c;
       const source = conversionSource(c.source, `源自本人知识 ${c.code}@r${c.rev}`);
       return cardEditor({ library: 'project', title, kind, body, scope, source, pinned,
-        tags: pmic ? reusableTags(tags) : tags }, { original: c, warning });
+        tags: pmic ? conversionTags(c, reusableTags(tags), true) : tags }, { original: c, warning });
     }
     const editor = pmic && isSpecBaselineCard(c) ? specEditor : cardEditor;
     if (edit === 'propose' && canProposeChange(c)) return editor(c);
@@ -8608,7 +8796,7 @@
     if ($('preview').disabled || $('directDispatch')?.disabled)
       return toast(pmic ? '请等工作包预览或派工结束后再整理方案。' : '请等工作包预览结束后再整理方案。');
     const epoch = projectEpoch, button = $('draftPlanBtn'), ideaBox = $('roughIdea'), tweakBox = $('planTweak');
-    const { flow, task, accept, researcher, workers, taskTier, subtasks, basis, include, includeRevs, exclude,
+    const { flow, task, accept, researcher, workers, taskTier, subtasks, basis, include, includeRevs, exclude, notes,
       sourceArchRev, sourceBlockId, sourceVerdict, sourceDrill } = getSpec();
     const sources = pmic ? { sourceArchRev, sourceBlockId, sourceVerdict, sourceDrill } : {};
     const hasCurrent = task.trim() || subtasks?.length || (pmic && (accept.trim() || flow === 'distill'));
@@ -8634,6 +8822,7 @@
         ...(includeRevs ? { includeRevs: Object.fromEntries(
           Object.entries(includeRevs).filter(([id]) => planInclude.includes(id))) } : {}),
         ...(exclude.length ? { exclude: pmic ? exclude.slice(0, 64) : exclude } : {}),
+        ...(pmic && notes?.length ? { notes: notes.slice(0, 64) } : {}),
         ...(hasCurrent ? { current: { flow, task, accept, researcher, workers, ...sources,
           ...(subtasks?.length ? { taskTier, subtasks } : {}) } } : {}),
       });
@@ -12087,6 +12276,9 @@
           ...pmicContextualSubtasks('subblock_opt', '', 'arch_eval'), activeTierPreset: 'arch_route_eval', tags: ['架构选型'],
           task: '围绕本项目目标规格与目标 PDK 器件能力，对 3 条候选系统架构路线开展同工况横向定量比选（控制环路与瞬态上限、静态电流 Iq 总账、功率损耗与面积大账、外围 BOM 与量产风险），给出推荐主架构路线。',
           accept: tierPresetAcceptance.arch_route_eval });
+      case 'reevaluateAllArchs':
+        if (!pmic) break;
+        return reevaluateAllArchitectures(key);
       case 'reconcileArchFromModules': {
         if (!pmic) break;
         const root = $('archPage');

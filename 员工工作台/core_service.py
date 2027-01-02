@@ -203,6 +203,8 @@ _AUDIT_CODE = re.compile(r"(?<![A-Za-z0-9_])[KM][0-9]{3,}(?![A-Za-z0-9_])")
 _BUDGET_OVERFLOW_RE = re.compile(r"^项目目标、任务及必选内容共需 (\d+) 字，预算为 (\d+) 字。")
 _PMIC_DEFAULT_BUDGET = 16000
 _LOCAL_SHARE_ERROR = "仅本机保密工艺资料禁止共享到团队协同。"
+_UNSHARED_CHECKLIST = core_collab._UNSHARED_CHECKLIST
+_PRIVATE_SOURCE = "所引依据或来源作业包含仅本机资料，须在本机核实。"
 _PMIC_PERSONAL_SPEC_ERR = (
     "单项目定量规格指标与立项待拍板项仅作为当前项目标尺，不可存入跨项目本人知识库；"
     "请提炼为通用设计经验、设计准则或失效反例后再沉淀。"
@@ -387,12 +389,27 @@ def _frozen_arch_source(task):
 
 def _arch_revisions(text, pin):
     revisions = [pin["coreArchRev"]] if pin else []
-    revisions.extend(int(v) if len(v) <= 16 else 0 for v in _ARCH_TASK_REV.findall(text))
+    # Structured rows establish order. Acceptance, branch goals, risks and
+    # appended instructions can independently cite other protected versions.
+    start = re.search(r"(?m)^[ \t]*综合历版架构全量重评。", text)
+    cited = []
+    if start:
+        cited.extend(v for v, _ in _reevaluation_rows(text[start.start():]))
+        # Keep the heading's own version, excluding only the title text.
+        # Even a structured row outside the review must be checked.
+        text = _REEVALUATION_HEADING.sub(r"项目架构 V\1 ", text)
+    cited.extend(_ARCH_TASK_REV.findall(text))
+    revisions.extend(int(v) if len(v) <= 16 else 0 for v in cited)
     return list(dict.fromkeys(revisions))
 
 
 def _arch_task_text(task):
     return "\n".join(task.get(k) or "" for k in ("mission", "coreAcceptance", "coreSubtask", "goal"))
+
+
+def _run_arch_text(members):
+    return "\n".join(dict.fromkeys(step.get(k) for step in members
+                                   for k in ("mission", "coreAcceptance", "coreSubtask", "goal") if step.get(k)))
 
 
 def _arch_pin(sources, task_tier=""):
@@ -573,17 +590,23 @@ def _external_module(key, name, summary=""):
             or (key in ("pullup", "pg_pullup") and "上拉" in name))
 
 
-def _onchip_blocks(blocks):
+_EXTERNAL_INDUCTOR = re.compile(r"(?:电感\s*)?L\d+(?:\s*电感)?", re.I)
+_PLACEHOLDER_MODULE = re.compile(r"(?:参考模块.*|职责与接口)待核", re.S)
+
+
+def _onchip_blocks(blocks, *, pmic_only=True):
     for block in blocks if isinstance(blocks, list) else ():
         if not isinstance(block, dict):
             continue
         key, name = _topology_text(block.get("id"), 48), _topology_text(block.get("name"))
-        if (key and name and not _external_module(key.lower(), name, _topology_text(block.get("summary"), 240))
-                and not re.fullmatch(r"(?:电感\s*)?L\d+(?:\s*电感)?", name, re.I)):
+        summary = _topology_text(block.get("summary"), 240)
+        if (key and name and not _external_module(key.lower(), name, summary)
+                and not _EXTERNAL_INDUCTOR.fullmatch(name)
+                and not (pmic_only and (_PLACEHOLDER_MODULE.search(summary) or _MODULE_NOISE.search(name)))):
             yield block
 
 
-def _reference_topology(text, project_name):
+def _reference_topology(text, project_name, *, include_blocks=True):
     # This graph represents a review template. No dimensions or ratings are assumed.
     switching = re.search(r"Buck|Boost|降压|升压|开关电源|开关频率|\b(?:SW|FSW|PWM)\b", text, re.I)
     pins = [
@@ -593,6 +616,11 @@ def _reference_topology(text, project_name):
         ("FB", "right", "sense", "输出反馈"), ("PG", "right", "status", "电源状态"),
         ("GND", "bottom", "ground", "地"),
     ]
+    result = dict(title=_topology_text(project_name, 64) or "PMIC",
+                  application={k: v or "待核" for k, v in _application_specs(text).items()},
+                  pins=[dict(name=n, side=s, kind=k, desc=d) for n, s, k, d in pins])
+    if not include_blocks:
+        return result
     roles = [
         ("pwr", "power", "功率通路与驱动", "功率|驱动|MOSFET|输出级|开关管|LDO|稳压器", ["VIN", pins[2][0]]),
         ("ref", "analog", "基准与偏置", "基准|偏置|带隙|bandgap|BGR", ["VREF"]),
@@ -622,9 +650,7 @@ def _reference_topology(text, project_name):
         ("pwr", "prot", "工况监测", "sense"), ("prot", "seq", "故障", "protect"),
         ("seq", "ctrl", "使能", "control"),
     ]
-    return dict(title=(_topology_text(project_name, 64) or "PMIC") + " 参考拓扑（待核）",
-                application={k: v or "待核" for k, v in _application_specs(text).items()},
-                pins=[dict(name=n, side=s, kind=k, desc=d) for n, s, k, d in pins],
+    return dict(result, title=result["title"] + " 参考拓扑（待核）",
                 blocks=list(blocks.values()),
                 flows=[{"from": a, "to": b, "label": label, "kind": k} for a, b, label, k in flows])
 
@@ -664,7 +690,7 @@ def _link_orphan_modules(blocks, flows):
         linked.update((start, end))
 
 
-def _clean_onchip_topology(topology):
+def _clean_onchip_topology(topology, *, pmic_only=True):
     """Project a saved graph onto the die without modifying its source or its application."""
     if not isinstance(topology, dict) or not isinstance(topology.get("blocks"), list):
         return topology
@@ -673,15 +699,20 @@ def _clean_onchip_topology(topology):
                for b in blocks):
         return topology
     internal = [b for b in blocks if not _external_module(
-        b["id"].lower(), b["name"].strip(), _topology_text(b.get("summary"), 240))]
+        b["id"].lower(), b["name"].strip(), _topology_text(b.get("summary"), 240))
+        and not (pmic_only and _EXTERNAL_INDUCTOR.fullmatch(b["name"].strip()))]
     noise = {b["id"] for b in internal if _MODULE_NOISE.search(b["name"].strip())}
     kept = [b for b in internal if b["id"] not in noise]
+    if pmic_only:
+        # Keep a wholly provisional diagram recognizable as a template. It has
+        # no dispatchable blocks and cannot outrank a real on-chip topology.
+        kept = [b for b in kept if not _PLACEHOLDER_MODULE.search(_topology_text(b.get("summary"), 240))] or kept
     if any(b["id"].lower() != "feedback" and re.search("反馈|基准|控制|调节核心|误差|采样", b["name"]) for b in kept):
         kept = [b for b in kept if b["id"].lower() != "feedback" or "前馈网络" not in b["name"]]
     ids = {b["id"] for b in kept}
     reference = (str(topology.get("title", "")).endswith("参考拓扑（待核）")
                  or {"ref", "fb", "ctrl", "pwr", "prot", "seq"} <= ids)
-    if len(ids) < 2 or (len(kept) == len(blocks) and not reference):
+    if (not pmic_only and len(ids) < 2) or (len(kept) == len(blocks) and not reference):
         if isinstance(topology.get("flows"), list) and len(topology["flows"]) > 96:
             return dict(topology, flows=topology["flows"][:96])
         return topology
@@ -732,7 +763,9 @@ def _sanitize_topology(raw, markdown, project_goal="", project_name="", *, pmic_
         raw = {}
     goal = project_goal if isinstance(project_goal, str) else ""
     text = goal + "\n" + core_store._TOPOLOGY_FENCE.sub("", markdown)
-    result = _reference_topology(text, project_name)
+    supplied = pmic_only and any(_topology_text(b.get("id"), 48) and _topology_text(b.get("name"))
+                                 for b in rows("blocks", 32))
+    result = _reference_topology(text, project_name, include_blocks=not supplied)
     result["title"] = _topology_text(raw.get("title"), 120) or result["title"]
     app = raw.get("application")
     if isinstance(app, dict):
@@ -766,7 +799,8 @@ def _sanitize_topology(raw, markdown, project_goal="", project_name="", *, pmic_
             if start in blocks and end in blocks and start != end:
                 result["flows"].append({"from": start, "to": end, "label": _topology_text(f.get("label")),
                                         "kind": enum(f.get("kind"), ("control", "power", "analog", "sense", "protect"))})
-    return _clean_onchip_topology(result)
+    # A synthesized review template retains its provisional rows for display.
+    return _clean_onchip_topology(result, pmic_only=pmic_only and bool(blocks))
 
 
 def parse_or_synthesize_topology(markdown, project_goal="", project_name="", *, fallback=None, pmic_only=True):
@@ -777,6 +811,9 @@ def parse_or_synthesize_topology(markdown, project_goal="", project_name="", *, 
         except (ValueError, RecursionError):
             continue
         if isinstance(raw, dict) and any(k in raw for k in ("title", "application", "pins", "blocks")):
+            if (pmic_only and isinstance(fallback, dict) and any(_onchip_blocks(fallback.get("blocks")))
+                    and not any(_onchip_blocks(raw.get("blocks")))):
+                raw = {**fallback, **raw, "blocks": fallback["blocks"], "flows": fallback.get("flows", [])}
             return _sanitize_topology(raw, markdown, project_goal, project_name, pmic_only=pmic_only)
     return _sanitize_topology(fallback, markdown, project_goal, project_name, pmic_only=pmic_only)
 
@@ -1225,7 +1262,7 @@ def _reusable_tags(tags):
     return [t for t in (tags or ()) if t not in _BASELINE_MARKERS]
 
 
-def _merged_module_checklist(dom, targets, cards, local_codes):
+def _merged_module_checklist(dom, targets, cards, local_codes, history=None):
     def concise(text, limit):
         text = " ".join(text.split())
         if len(text) <= limit:
@@ -1249,15 +1286,18 @@ def _merged_module_checklist(dom, targets, cards, local_codes):
         lines.append(prefix + concise(card["body"], 8000 // count - len(prefix) - 1))
 
     # Drop pins that would be invalidated directly or transitively by this very merge.
-    heads = {c["id"]: dict(c, state="retired") if c["id"] in source_ids else c for c in cards}
-    _, stale = core_store._staleness(heads)
+    heads = {c["id"]: dict(c, state="retired", reason="") if c["id"] in source_ids else c for c in cards}
+    by_code = core_store.checklist_index(heads.values())
+    _, stale = core_store._staleness(heads, by_code=by_code, worker_refs=_worker_refs, history=history)
     refs = {}
     for c in targets:
-        for ref in c["refs"]:
+        for ref in c.get("effectiveRefs", c["refs"]):
             parent = heads.get(ref["id"])
+            successor = core_store.pinned_successor(ref, parent, by_code)
+            parent = successor or parent
             if (parent and parent["library"] == "project" and parent["state"] == "active"
-                    and parent["rev"] == ref["rev"] and not parent["stale"] and ref["id"] not in stale):
-                refs[ref["id"]] = ref
+                    and (successor or parent["rev"] == ref["rev"]) and not parent["stale"] and parent["id"] not in stale):
+                refs[parent["id"]] = dict(id=parent["id"], rev=parent["rev"])
     active = all(c["state"] == "active" and not c["stale"] for c in targets)
     return dict(kind="rule", state="active" if active else "draft",
                 title=f"{dom} · 模块设计注意事项与核查清单（合并 {count} 项）"[:60],
@@ -1541,12 +1581,28 @@ def _batch_card(by_id, cid, module, library, rev=None):
     return card
 
 
+def _current_ref(ref, by_id, by_code, *, inherited=False):
+    target = by_id.get(ref.get("id"))
+    successor = core_store.pinned_successor(ref, target, by_code)
+    parent = successor or target
+    # A confidentiality-only hold can follow a retained pin into an NDA
+    # copy. A new reference or an engineering failure remains invalid.
+    return bool(parent and parent["state"] == "active"
+                and (not parent["stale"] or (inherited and parent.get("localOnly")
+                                             and parent.get("staleReasons") == [_PRIVATE_SOURCE]))
+                and (successor or parent["rev"] == ref.get("rev")))
+
+
 def _batch_refs_current(card, by_id):
-    for ref in card.get("refs", ()):
-        target = by_id.get(ref.get("id"))
-        if not target or target["state"] != "active" or target["stale"] or target["rev"] != ref.get("rev"):
+    by_code = core_store.checklist_index(by_id.values())
+    for ref in card.get("effectiveRefs", card.get("refs", ())):
+        if not _current_ref(ref, by_id, by_code, inherited=True):
             return False
     return True
+
+
+def _unshared_checklist(refs, heads, by_code):
+    return core_collab._unshared_checklist(refs, heads, by_code)
 
 
 _SPEC_CHECK_REASON = core_store.SPEC_CHECK_REASON
@@ -2156,14 +2212,25 @@ def _draft_tier(current):
     return tier, _architecture_routes(tier, workers)
 
 
+def _new_plan_idea(idea, old):
+    """Only newly entered text can switch a historical review's recipe."""
+    idea, old = _plan_source(idea), _plan_source(old)
+    if old:
+        idea = idea.removeprefix(old).removesuffix(old).strip()
+    return "" if _is_arch_reevaluation(idea) else idea
+
+
 def _infer_pmic_tier(idea, current=None, tweak=""):
     """仅用本轮意图定层，保留明确分工。空层级表示交由模型或本机默认方案选择。"""
     current = current or {}
-    old = current.get("task", "")
+    old = _plan_source(current.get("task", ""))
+    addition = _new_plan_idea(idea, old)
     change = (_TIER_CHANGE.search(_pmic_tier_query(tweak))
-              or _TIER_CHANGE.search(_pmic_tier_query(idea.removesuffix(old))))
+              or _TIER_CHANGE.search(_pmic_tier_query(addition)))
     if change:
         return ("subblock_opt", True) if change["routes"] else (change.lastgroup, False)
+    if _is_arch_reevaluation(old) or _is_arch_reevaluation(_plan_source(idea)):
+        return "system", False
     query = "\n".join(_pmic_tier_query(s) for s in (idea, tweak, old))
     if current.get("taskTier") in TASK_TIERS:
         tier, routes = _draft_tier(current)
@@ -2297,6 +2364,26 @@ def _reconciliation_rows(text):
     return tuple(line.strip() for line in text.splitlines() if line.lstrip().startswith("• "))
 
 
+def _is_arch_reevaluation(text):
+    return bool(text and text.lstrip().startswith("综合历版架构全量重评。"))
+
+
+_REEVALUATION_HEADING = re.compile(
+    r"^项目架构 V([0-9]+)《[^\r\n]+?》(（重评基线）)? · "
+    r"(?:已复核架构|待验证架构|待拍板架构|人工修订版|待复核架构|含待仿真验证项|含待拍板取舍) · 目标 R(?:[0-9]+|\?) · ",
+    re.M,
+)
+
+
+def _reevaluation_rows(text):
+    review = _plan_source(text).partition("\n【关联项目目标与参考基线】")[0].partition("\n补充修订要求 ")[0]
+    return _REEVALUATION_HEADING.findall(review)
+
+
+def _reevaluation_baselines(text):
+    return [rev for rev, marker in _reevaluation_rows(text) if marker]
+
+
 def _system_switch(tweak):
     """Only an explicit change of recipe may replace an edited L1 grouping."""
     request = _pmic_tier_query(tweak)
@@ -2312,20 +2399,82 @@ def _system_switch(tweak):
     return ""
 
 
-def _plan_result(data, cards, basis, source, engine, warning="", *, include=(), pmic_only=False, manual_accept=""):
+def _pmic_plan_includes(cards, explicit, suggested, target_pdk_code, *, selected_notes=()):
+    """Keep manual choices first. Charge each required evidence group once, as in a packet."""
+    limit = core_context.MAX_PMIC_REFS
+    selected = list(dict.fromkeys(explicit))
+    if not suggested or len(selected) >= limit:
+        return selected
+    note_ids = {c["id"] for c in selected_notes}
+    heads = {c["id"]: c for c in (*cards, *selected_notes)
+             if (c["id"] in note_ids or (c.get("state", "active") == "active" and not c.get("stale")))
+             and (c["id"] in selected or c["id"] in note_ids
+                  or (c.get("library") != "personal" and not c["code"].startswith("M")))}
+    edges, invalid = collections.defaultdict(set), set()
+    required = set(selected) | note_ids
+    target = (target_pdk_code or "").strip().casefold()
+    for key, card in heads.items():
+        tags = card.get("tags") or ()
+        # A standalone planner call without the binding reserves all supplied
+        # tables. The service passes the actual code (empty for no binding).
+        bound_table = "器件选型表" in tags and (
+            target_pdk_code is None or any(code.casefold() == target for code in core_context.extract_pdk_codes(tags))
+        )
+        if core_context.is_mandatory(card, pmic_only=True) or "规格基线" in tags or bound_table:
+            required.add(key)
+        for ref in card.get("effectiveRefs", card.get("refs", ())):
+            parent = ref["id"]
+            if parent not in heads or heads[parent]["rev"] != ref["rev"]:
+                invalid.add(key)
+                continue
+            edges[key].add(parent)
+            if card.get("kind") == "counterexample":
+                edges[parent].add(key)
+
+    def reserve(seeds, reserved):
+        pending = list(seeds)
+        while pending:
+            key = pending.pop()
+            if key in reserved:
+                continue
+            if key in invalid or key not in heads or len(reserved) >= limit:
+                return False
+            reserved.add(key)
+            pending.extend(edges.get(key, ()))
+        return True
+
+    reserved = set()
+    if not reserve(required, reserved):
+        return selected  # Preview diagnoses missing or excessive mandatory inputs.
+    for key in suggested:
+        if key in selected or key not in heads:
+            continue
+        trial = reserved.copy()
+        if reserve((key,), trial):
+            selected.append(key)
+            reserved = trial
+    return selected
+
+
+def _plan_result(data, cards, basis, source, engine, warning="", *, include=(), pmic_only=False,
+                 manual_accept="", target_pdk_code=None, selected_notes=()):
     need(type(data) is dict and PLAN_SCHEMA["properties"].keys() <= data.keys(), "规划内容不完整。")
     flow, researcher = data["flow"], data["researcher"]
     need(flow in PLAN_FLOWS and researcher in core_jobs.RESEARCH, "规划流程或岗位无效。")
     workers = _plan_workers(data["workers"], pmic_only=pmic_only)
     by_code = {c["code"]: c["id"] for c in cards}
-    suggested = [by_code[k] for k in _plan_items(data["includeCodes"], by_code, 64)]
-    # 模型输出仍受 schema 的 3800 字约束。本机保留原始反哺任务时使用完整的派工表单容量。
-    task_limit = 4000 if pmic_only and source == "template" and _reconciliation_rows(data["task"]) else 3800
+    suggested = [by_code[k] for k in _plan_items(data["includeCodes"], by_code, len(by_code) if pmic_only else 64)]
+    inclusions = (_pmic_plan_includes(cards, include, suggested, target_pdk_code, selected_notes=selected_notes)
+                  if pmic_only else _plan_items([*include, *suggested], set(by_code.values()), 64))
+    # 模型仍受 schema 的 3800 字约束。本机保留原始证据时使用完整的派工表单容量。
+    task_limit = 4000 if pmic_only and source == "template" and (
+        _is_arch_reevaluation(data["task"]) or _reconciliation_rows(data["task"])
+    ) else 3800
     plan = dict(
         flow=flow, researcher=researcher, workers=(workers or ["design"]) if flow == "design" else [],
         task=plain(data["task"][:task_limit], task_limit), accept=plain(data["accept"][:1400], 1400, False),
         tags=_plan_tags(data["tags"]), basis=basis,
-        include=_plan_items([*include, *suggested], set(by_code.values()), 64),
+        include=inclusions,
     )
     if manual_accept and manual_accept not in plan["accept"].replace("\r\n", "\n").replace("\r", "\n"):
         # 手写条件已在规划前校验长度。剩余预算只追加完整验收项，避免切断数值或单位。
@@ -2697,11 +2846,16 @@ def _module_subtasks(query, layout=False):
 
 def _template_subtasks(query, *, maturity_stage="", current=None, tweak=""):
     tier, routes = _infer_pmic_tier(query, current, tweak)
+    old = (current or {}).get("task", "")
+    review = _is_arch_reevaluation(_plan_source(query)) or _is_arch_reevaluation(_plan_source(old))
     switch = _system_switch(tweak) if tier == "system" else ""
-    if not switch and current and current.get("subtasks") and _draft_tier(current) == (tier, routes):
+    if review and tier == "system" and not switch:
+        switch = _system_switch(_new_plan_idea(query, old))
+    if (not switch and current and current.get("subtasks") and _draft_tier(current) == (tier, routes)
+            and (not review or tier != "system" or len(current["subtasks"]) == 4)):
         return tier, current["subtasks"]
-    if tier == "system" and not switch:
-        context = "\n".join((tweak, query, (current or {}).get("task", "")))
+    if tier == "system" and not switch and not review:
+        context = "\n".join((tweak, query, old))
         if _is_reconciliation_query(context):
             switch = "reconcile"
     if switch == "reconcile":
@@ -2733,7 +2887,7 @@ def _template_subtasks(query, *, maturity_stage="", current=None, tweak=""):
             dict(worker="rd_interface", title="保护监测与时序状态机架构", wave=2,
                  goal="用 SOA、tdrv 和 VREF 推导 UVLO/OVP/OCP/OTP 与状态机，验证 LEB 消隐加关断延迟小于 SOA 允许时间，填写 P1～P3 任务书 phase、targets、interface。"),
         ]
-        if switch == "multi" or _PMIC_MULTI_RAIL_RE.search(f"{tweak}\n{query}"):
+        if switch == "multi" or (not review and _PMIC_MULTI_RAIL_RE.search(f"{tweak}\n{query}")):
             parts.append(dict(worker="rd_interface", title="多轨序列仲裁与数字接口架构", wave=2,
                               goal="用供电带载上限和各轨启动电流安排上电、掉电与故障仲裁，核对数字接口时序、默认值及跨轨反灌风险。"))
         return tier, parts
@@ -2767,15 +2921,24 @@ def _plan_intent(idea, current, tweak, notes, *, pmic_only=True, flow=""):
     if pmic_only:
         idea = _plan_source(idea)
     intent = old if idea in old else "\n".join(filter(None, (idea, old)))
-    if pmic_only and (flow or current.get("flow") == "distill" or current.get("taskTier") in TASK_TIERS):
+    review = pmic_only and (_is_arch_reevaluation(old) or _is_arch_reevaluation(idea))
+    if review:
+        addition = _new_plan_idea(idea, old)
+        if _is_arch_reevaluation(old) and (addition or idea in old):
+            intent = old if idea in old else old + "\n" + addition
+        else:
+            intent = idea
+    if pmic_only and (review or flow or current.get("flow") == "distill" or current.get("taskTier") in TASK_TIERS):
         # “保留预研结论”“补充路线对比工况”等修订不应把现有设计或整理流程改为调研。
         change = _FLOW_CHANGE.search(_pmic_tier_query(tweak))
+        if review and not change:
+            change = _FLOW_CHANGE.search(_pmic_tier_query(addition))
         if change:
             kind = change[1].lower()
             if kind in ("整理意见", "distill"):
                 return intent, "distill"
             return intent, "design" if kind in ("设计", "design") else "technical"
-        return intent, flow or current.get("flow") or "design"
+        return intent, "design" if review else flow or current.get("flow") or "design"
     flow = (
         _template_flow(_pmic_tier_query(tweak) if pmic_only else tweak, notes)
         or flow
@@ -2788,15 +2951,19 @@ def _plan_intent(idea, current, tweak, notes, *, pmic_only=True, flow=""):
 
 def _check_pmic_plan_scope(plan, intent, flow, current, tweak, *, requested_flow=""):
     """错层或丢失指定来源时重建整份草案，避免只改标签却留下错层正文和验收条件。"""
-    if ((requested_flow and not _FLOW_CHANGE.search(_pmic_tier_query(tweak)))
+    review = _is_arch_reevaluation(_plan_source(intent))
+    if ((review and "flow" in plan) or (requested_flow and not _FLOW_CHANGE.search(_pmic_tier_query(tweak)))
             or _NEGATED_CHANGE.search(tweak) or _NEGATED_CHANGE.search(intent)):
         need(plan.get("flow") == flow, "规划模型误解了保留流程的要求。")
-    if rows := _reconciliation_rows(intent) or _reconciliation_rows(current.get("task", "")):
+    if not review and (rows := _reconciliation_rows(intent) or _reconciliation_rows(current.get("task", ""))):
         need(_reconciliation_rows(plan["task"]) == rows, "规划模型遗漏或改写了模块对账证据。")
-    source = _ARCH_TASK_REV.search(intent)
-    if source:
-        returned = _ARCH_TASK_REV.search(plan["task"])
-        need(returned and returned[1] == source[1], "规划模型未保留架构版次。")
+    if review:
+        sources = _reevaluation_rows(intent)
+        need(bool(sources) and _reevaluation_rows(plan["task"]) == sources, "规划模型未保留架构版次。")
+    elif sources := list(dict.fromkeys(_ARCH_TASK_REV.findall(intent))):
+        returned = _ARCH_TASK_REV.findall(plan["task"])
+        keep = returned and returned[0] == sources[0] and all(v in returned for v in sources)
+        need(keep, "规划模型未保留架构版次。")
     if flow != "design":
         return
     tier, routes = _infer_pmic_tier(intent, current, tweak)
@@ -2807,10 +2974,13 @@ def _check_pmic_plan_scope(plan, intent, flow, current, tweak, *, requested_flow
         returned = _MODULE_DESIGN.search(_pmic_task_heading(plan["task"]))
         need(returned and _MODULE_SUFFIX.sub("", returned[1].strip()) == _MODULE_SUFFIX.sub("", module[1].strip()),
              "规划模型改变了主设计模块。")
-    if tier == "system" and _system_switch(tweak):
+    if tier == "system" and (review or _system_switch(tweak)):
         _, expected = _template_subtasks(intent, current=current, tweak=tweak)
-        need([(s["worker"], s.get("wave", 1)) for s in plan["subtasks"]] ==
+        need([(s["worker"], s.get("wave", 1)) for s in plan.get("subtasks", ())] ==
              [(s["worker"], s.get("wave", 1)) for s in expected], "规划模型未按要求切换系统分工。")
+        if review:
+            need([s["title"] for s in plan["subtasks"]] == [s["title"] for s in expected],
+                 "规划模型改变了历版架构重评的系统分工。")
     elif current.get("subtasks") and _draft_tier(current) == (tier, routes):
         before, after = ([(s["worker"], s["title"], s.get("wave", 1)) for s in d["subtasks"]] for d in (current, plan))
         need(before == after, "规划模型改变了已有子任务分工。")
@@ -2896,7 +3066,15 @@ def _template_plan(project, cards, notes, rows, intent, flow, current, tweak, *,
     )
     room = 3800 - len(body) - len(_PLAN_HEADER)
     revision = "\n补充修订要求 " + tweak if tweak and "\n补充修订要求 " + tweak not in intent else ""
-    if pmic_only and _reconciliation_rows(intent) and len(intent) + len(revision) > room:
+    if pmic_only and _is_arch_reevaluation(intent) and len(intent) + len(revision) > room:
+        # 分工与验收各有独立字段。正文装不下模板时优先保留每一版及其风险行。
+        task = intent + revision
+        if len(task) > 4000:
+            task = intent if len(intent) <= 4000 else (
+                prior if _is_arch_reevaluation(prior) else intent.removesuffix("\n" + prior)
+            )
+            rationale += "正文已满，已保留历版架构原稿，请核对未写入正文的补充要求。"
+    elif pmic_only and _reconciliation_rows(intent) and len(intent) + len(revision) > room:
         # 32 个模块可能已占满派工正文。分工、验收有独立字段，先舍弃重复的模板段落。
         task = intent + revision
         if len(task) > 4000:
@@ -2972,15 +3150,7 @@ def _local_card(card, codes):
 
 
 def _nda_tags(tags):
-    if "NDA:仅本机" in tags:
-        return tags
-    tags = list(tags)
-    if len(tags) == 24:
-        # Reserve the marker without displacing the PDK or changing the card's module.
-        drop = next((i for i in reversed(range(len(tags))) if not tags[i].upper().startswith("PDK:")
-                     and tags[i] not in _BASELINE_MARKERS and tags[i] != "参考设计清单"), -1)
-        tags.pop(drop)
-    return [*tags, "NDA:仅本机"]
+    return core_store._nda_tags(tags, _BASELINE_MARKERS)
 
 
 def _bound_devices_first(cards, target):
@@ -3084,6 +3254,33 @@ def _step_context(view, options, *, expand_budget=False, arch_pin=None):
         del options["architecture_contract"]
         pack = core_context.build_context(view, **options)
     return pack
+
+
+def _build_packets(view, options, *, arch_pin=None, retained=(), expand_budget=False):
+    """Reserve distinct required pins across roles before filling any optional groups."""
+    def build(fields):
+        return _step_context(view, fields, arch_pin=arch_pin, expand_budget=expand_budget)
+
+    reserved = set(retained)
+    if (not options or not options[0].get("pmic_only")
+            or len(view["cards"]) + len(reserved) <= core_context.MAX_PMIC_REFS):
+        return [build(dict(fields)) for fields in options]
+
+    # Scoped roles can have different mandatory specs. Retries can also have
+    # different preserved opt-ins. Ordinary system packets share one required set.
+    if len(options) > 1 and (expand_budget or any(
+            fields.get("task_tier") in ("module", "subblock_opt")
+            or fields.get("include") != options[0].get("include")
+            or fields.get("notes") != options[0].get("notes") for fields in options)):
+        for fields in options:
+            required = build(dict(fields, auto=False))
+            reserved.update(c["id"] for c in required["selected"])
+    packets = []
+    for fields in options:
+        pack = build(dict(fields, run_ref_ids=reserved))
+        reserved.update(c["id"] for c in pack["selected"])
+        packets.append(pack)
+    return packets
 
 
 _PROFILE_REASON = "采纳项目工艺与参考档案"
@@ -3571,16 +3768,229 @@ def _snapshot_digest(card, digest_cache):
     return digest_cache[key]
 
 
-def _context_reason(t, view, lookup, *, guard=None, digest_cache=None):
+def _project_experience(card):
+    return (card.get("library", "project") == "project"
+            and not _is_pmic_spec_card(card) and not card.get("pinned")
+            and not {"器件选型表", "参考设计清单"}.intersection(card.get("tags") or ()))
+
+
+def _unrelated_experience_ref(card, ref_card, *, check_citation=True):
+    """A worker inherits ambiguous, named, pinned and overlapping sources conservatively."""
+    code = ref_card.get("code")
+    if (not code or not _project_experience(ref_card)
+            or (check_citation and re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])",
+                "\n".join(card.get(k, "") for k in ("title", "scope", "body"))))):
+        return False
+
+    def modules(c):
+        title, body = c.get("title", ""), c.get("body", "")
+        # The ledger fills an omitted title from the first line. Counting that
+        # line twice would turn a single incidental term into a module assignment.
+        if title == body.strip().partition("\n")[0][:160]:
+            title = ""
+        return core_context.infer_pmic_modules(title, body, c.get("scope", ""), c.get("tags", ()),
+                                               all_matches=True)
+
+    own, other = modules(card), modules(ref_card)
+    return len(own) == len(other) == 1 and own != other
+
+
+def _worker_refs(refs, card, lookup, history=None):
+    """Keep explicit pins. Only an unrelated input at BOTH revisions can be omitted."""
+    if card is None or card.get("revalidatedRev"):
+        return refs
+    history = history or {}
+    initial = (history.get((card.get("id"), 1))
+               or history.get((card.get("id"), card.get("sharedFromRev", 1))))
+    has_auto = "autoRefs" in card
+    card_refs = card.get("refs", ())
+    automatic = card.get("autoRefs", initial["refs"] if initial else ())
+    kept = []
+    for ref in refs:
+        head = lookup.get(ref["id"])
+        original = head if head and head["rev"] == ref["rev"] else history.get((ref["id"], ref["rev"]))
+        # The shared text names the author's short code. A receiver may
+        # already have assigned that display number to an unrelated card.
+        if card.get("remoteCode") and head and head.get("remoteCode"):
+            same = original is head
+            head = dict(head, code=head["remoteCode"])
+            if same:
+                original = head
+            elif original:
+                original = dict(original, code=original.get("remoteCode") or head["code"])
+        check_cit = not (has_auto and ref in card_refs)
+        if (not head or not original
+                or (ref in card_refs and (has_auto or card.get("rev", 1) > 1)
+                    and ref not in automatic)
+                or not _unrelated_experience_ref(card, head, check_citation=check_cit)
+                or (original is not head
+                    and not _unrelated_experience_ref(card, original, check_citation=check_cit))):
+            kept.append(ref)
+    return kept
+
+
+def _succession_digest_matches(expected, card, original, digest_cache):
+    if not expected:
+        return True
+    if original:
+        return expected == _snapshot_digest(original, digest_cache)
+    # Retirement changes only state in the digest. Do not overwrite the cached
+    # digest of the retired head with either possible pre-retirement digest.
+    key = card["id"], card["rev"], "before-retire"
+    if digest_cache is None:
+        digest_cache = {}
+    if key not in digest_cache:
+        digest_cache[key] = {core_store.card_digest(dict(card, state=state)) for state in ("active", "draft")}
+    return expected in digest_cache[key]
+
+
+def _run_pins(members):
+    """Use None for a contradictory revision so no live head can match it."""
+    pins = {}
+    for member in members:
+        for ref in (*core_jobs.refs(member), *core_jobs.question_refs(member)):
+            if pins.setdefault(ref["id"], ref["rev"]) != ref["rev"]:
+                pins[ref["id"]] = None
+    return pins
+
+
+def _requires_worker_delivery(card):
+    """Review receipts and manually revalidated revisions have their own baselines."""
+    source = card.get("sourceKey") or ""
+    return bool(card.get("origin") == "worker" and not card.get("revalidatedRev")
+                and source and not source.startswith("review|"))
+
+
+def _frozen_dependents(members, lookup, frozen, local_codes, digest_cache, *, by_code=None, worker_check=None):
+    """Prove the original static dependency closure without changing any live head or run pin."""
+    if not frozen:
+        return set()
+    static, excluded = {}, set()
+    for member in members:
+        excluded.update(r["id"] for r in (*member.get("coreDynamicRefs", ()), *core_jobs.question_refs(member)))
+        for ref in member.get("coreRefs", ()):
+            key = ref["id"]
+            proof = ref["rev"], member.get("coreRefDigests", {}).get(key)
+            if not proof[1] or static.setdefault(key, proof) != proof:
+                excluded.add(key)
+    # A displaced worker can itself be the only input. Its live head need
+    # not have a stale dependent to require the original delivery check.
+    displaced = {key for key, (rev, _) in static.items()
+                 if key in lookup and lookup[key]["rev"] > rev
+                 and _requires_worker_delivery(frozen.get((key, rev), {}))}
+    if not displaced and not any(key in lookup and lookup[key]["rev"] == rev and lookup[key]["stale"]
+                                 for key, (rev, _) in static.items()):
+        return set()
+
+    # Reproduce the same live diagnostics as the store, including a draft
+    # successor or an out-of-run prerequisite invalidating a new checklist.
+    if by_code is None:
+        by_code = core_store.checklist_index(lookup.values())
+    issues, _ = core_store._staleness(lookup, by_code=by_code, worker_refs=_worker_refs, history=frozen)
+    sealed, eligible, workers = {}, set(), set()
+    for key, (rev, expected) in static.items():
+        head = lookup.get(key)
+        if key in excluded or not head or head["rev"] < rev or _local_card(head, local_codes):
+            continue
+        original = head if head["rev"] == rev else frozen.get((key, rev))
+        if (not original or original["state"] != "active" or _local_card(original, local_codes)
+                or expected != _snapshot_digest(original, digest_cache)):
+            continue
+        if head["rev"] != rev:
+            if not (_project_experience(head) and _project_experience(original)):
+                continue
+            if key in displaced:
+                if not worker_check:
+                    continue
+                workers.add(key)
+                eligible.add(key)
+        elif head["stale"]:
+            if not _project_experience(head) or not issues.get(key):
+                continue
+            if set(head.get("staleReasons", ())) - set(issues[key]):
+                # A worker also checks its original job, which may have seen
+                # the same upstream revision change. Recheck that job too.
+                if not worker_check or head.get("origin") != "worker" or not head.get("sourceKey"):
+                    continue
+                workers.add(key)
+            eligible.add(key)
+        sealed[key] = dict(original, stale=False, staleReasons=[])
+    snapshot = {**lookup, **sealed}
+    if workers:
+        for key in workers:
+            if not worker_check(sealed[key], snapshot):
+                sealed.pop(key)
+                eligible.discard(key)
+    # Project the receipt's raw pins. A source sealed at dispatch wins over
+    # any later compaction. Only a checklist already in the verified packet
+    # can stand in for a source that had been retired before dispatch.
+    dispatch_index = core_store.checklist_index(snapshot.values())
+    graph = {}
+    for key, card in sealed.items():
+        refs = card["refs"]
+        if card.get("origin") == "worker":
+            refs = _worker_refs(refs, card, snapshot, frozen)
+        dependencies = []
+        for ref in refs:
+            if ref["id"] not in static and ref["id"] not in excluded:
+                source = lookup.get(ref["id"])
+                original = frozen.get((ref["id"], ref["rev"]))
+                chain = core_store.pinned_successor_chain(ref, source, dispatch_index)
+                if (chain and chain[-1]["id"] in sealed and not _local_card(source, local_codes)
+                        and not (original and _local_card(original, local_codes))
+                        and not any(_local_card(hop, local_codes) for hop in chain)):
+                    ref = dict(id=chain[-1]["id"], rev=chain[-1]["rev"])
+            dependencies.append(ref)
+        graph[key] = dict(card, refs=dependencies)
+    # No live heads can supply a missing proof or rescue a cyclic closure.
+    _, invalid = core_store._staleness(graph, by_code={})
+    return eligible.difference(invalid)
+
+
+def _context_reason(t, view, lookup, *, guard=None, digest_cache=None, by_code=None, refs=None,
+                    allow_stale_experience=False, frozen=None, local_codes=(), frozen_dependents=None):
     if t.get("coreProject") != view["project"]["id"]:
         return "项目归属已变化"
     if t.get("coreGoalRev") != view["project"]["rev"]:
         return "项目目标已修订"
     if guard is not None and t.get("coreGuard") != guard:
         return "常驻规则或固定依据已变化"
-    for ref in core_jobs.refs(t):
+    if refs is None:
+        refs = core_jobs.refs(t)
+    for ref in refs:
         card = lookup.get(ref["id"])
         expected = t.get("coreRefDigests", {}).get(ref["id"])
+        if card and by_code is not None:
+            original = (frozen or {}).get((ref["id"], ref["rev"]))
+            chain = core_store.pinned_successor_chain(ref, card, by_code)
+            provenance = chain or core_store.checklist_chain(card, by_code)
+            if (_local_card(card, local_codes) or (original and _local_card(original, local_codes))
+                    or any(hop["id"] not in lookup or _local_card(hop, local_codes) for hop in provenance)):
+                return "所引依据或归入的检查单仅限本机，禁止外发。"
+            # Neither an edit nor a new checklist replaces the source delivery
+            # and drawing that backed an already-dispatched worker revision.
+            static = allow_stale_experience and ref in t.get("coreRefs", ()) and ref not in t.get("coreDynamicRefs", ())
+            if (static and card["rev"] > ref["rev"] and original and _requires_worker_delivery(original)
+                    and card["id"] not in (frozen_dependents or ())):
+                return card["code"] + " 的来源工作或依据已变化，请重新复核。"
+            if chain:
+                if not _succession_digest_matches(expected, card, original, digest_cache):
+                    return card["code"] + " 的依据已被替换"
+                if chain[-1]["state"] == "active" and not chain[-1]["stale"]:
+                    continue
+            # The seal still describes the dispatched revision. A same-revision
+            # replacement, a private pin or a changed mandatory input stays strict.
+            if static and expected and _project_experience(card):
+                if (card["rev"] > ref["rev"] and original and _project_experience(original)
+                        and expected == _snapshot_digest(original, digest_cache)):
+                    continue
+                if card["rev"] == ref["rev"] and card["state"] == "active" and card["stale"]:
+                    if frozen_dependents is None:
+                        frozen_dependents = _frozen_dependents([t], lookup, frozen, local_codes, digest_cache,
+                                                              by_code=by_code)
+                    if card["id"] in frozen_dependents:
+                        continue
         if (not card or card["rev"] != ref["rev"] or card["state"] == "retired" or card["stale"]
                 or (expected and expected != _snapshot_digest(card, digest_cache))):
             code = card["code"] if card else "所引资料"
@@ -3623,18 +4033,30 @@ class _CardCollaboration(core_collab.Collaboration):
         if kind == "card.published":
             need(not self.core.is_local_only_card(project, payload), _LOCAL_SHARE_ERROR)
         elif kind in ("card.proposed", "card.supplemented"):
-            need(not self.core.is_local_only_card(project, payload["card"]), _LOCAL_SHARE_ERROR)
+            prop_card = (
+                dict(payload["card"], provenanceTags=payload["provenanceTags"])
+                if payload.get("provenanceTags") else payload["card"]
+            )
+            need(not self.core.is_local_only_card(project, prop_card), _LOCAL_SHARE_ERROR)
         return super()._emit(db, project, kind, payload, *args, **kwargs)
 
 
 class CoreService:
     """Cross-store coordination uses desk.lock first. Planning runs outside the lock."""
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "pmic_only":
+            store = self.__dict__.get("store")
+            if store is not None and hasattr(store, "pmic_only"):
+                store.pmic_only = bool(value)
+
     def __init__(self, desk, root=None, *, allow_loopback=False, pmic_only=False, recover=True):
         self.desk = desk
         self.pmic_only = bool(pmic_only)
         self.desk.slim_prior = bool(self.pmic_only)
-        self.store = CoreStore(Path(root) if root else desk.root / "core")
+        self.store = CoreStore(Path(root) if root else desk.root / "core", pmic_only=self.pmic_only,
+                               worker_refs=_worker_refs)
         self.router = model_router.Router(self.store.root, team.ROLES)
         desk.core_router = self.router
         self.failures = {}
@@ -3693,7 +4115,18 @@ class CoreService:
             return code, codes
 
     def is_local_only_card(self, pid, card):
-        return bool(self.pmic_only and _local_card(card, self._project_pdk_guard(pid)[1]))
+        if not self.pmic_only:
+            return False
+        _, codes = self._project_pdk_guard(pid)
+        if _local_card(card, codes):
+            return True
+        # Collaboration can pass a raw ledger revision before serializing it.
+        # The outgoing payload no longer has the worker's source key.
+        if "effectiveRefs" not in card:
+            refs = [*card.get("refs", ()), *card.get("compactedFrom", ()), *self._origin_pins(card, pid)]
+            if refs and self._private_references(pid, refs, codes):
+                return True
+        return False
 
     def _project_arch_paths(self, pid):
         if not self.pmic_only:
@@ -3723,25 +4156,42 @@ class CoreService:
             result.setdefault("pdkRegistry", self.pmic_assist.get_registry())
         return {**result, "ok": True}
 
-    def _private_references(self, pid, refs, codes, cards=None, *, sources=None, heads=None, history=None):
+    def _private_references(self, pid, refs, codes, cards=None, *, sources=None, heads=None, history=None,
+                            by_code=None):
         if not self.pmic_only or not refs:
             return False
         if heads is None:
-            heads = {c["id"]: c for c in (cards if cards is not None else self.store.view(pid)["cards"])}
-        if history is None:
-            pins = {(r["id"], r["rev"]) for r in refs
-                    if r["id"] in heads and heads[r["id"]]["rev"] != r["rev"]}
-            history = self.store.batch_card_revisions(pid, pins, heads=heads) if pins else {}
-        for ref in refs:
-            card = heads.get(ref["id"])
-            if not card or _local_card(card, codes):
-                return True
-            if card["rev"] != ref["rev"]:
-                card = history.get((ref["id"], ref["rev"]))
-                if not card or _local_card(card, codes):
+            heads = {c["id"]: c for c in (cards if cards is not None else self.view(pid)["cards"])}
+        # Scan provenance separately from evidence returned to a model. A
+        # retired input can lead back to the very checklist that recorded it.
+        pending, seen = list(refs), set()
+        while pending:
+            history = self._pin_history(pid, pending, heads, history)
+            following = {}
+            for ref in pending:
+                pair = ref["id"], ref["rev"]
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                head = heads.get(ref["id"])
+                if not head:
                     return True
-            if sources is not None:
-                sources.append(card)
+                original = head if head["rev"] == ref["rev"] else history.get(pair)
+                if not original:
+                    return True
+                if head["state"] == "retired" and by_code is None:
+                    by_code = core_store.checklist_index(heads.values())
+                for card in (head, original, *core_store.checklist_chain(head, by_code)):
+                    if _local_card(card, codes):
+                        return True
+                    for pin in card.get("compactedFrom", ()):
+                        key = pin["id"], pin["rev"]
+                        if key not in seen:
+                            following[key] = pin
+                if sources is not None:
+                    sources.append(original)
+            pending = list(following.values())
+            sources = None
         return False
 
     def _cited_runs(self, pid, text, *, drill=None, check_materials=False):
@@ -3769,8 +4219,24 @@ class CoreService:
                         cited.append(run_id)
         return (cited, bad_material) if check_materials else cited
 
-    def _run_citation_closure(self, pid, run_id):
+    def _goal_citations(self, pid, view=None):
+        # A poll already has projectHistory. Share its immutable revision map
+        # across runs and never substitute the live goal for a missing revision.
+        if view is not None and "projectHistory" in view:
+            goals = {row["rev"]: row["goal"] for row in view["projectHistory"]}
+        else:
+            goals = self.store.goal_history_map(pid)
+
+        @cache
+        def citations(rev):
+            return tuple(_arch_revisions(goals.get(rev, ""), {}))
+
+        return citations
+
+    def _run_citation_closure(self, pid, run_id, *, goal_citations=None):
         """Traverse coreSourceDrill and copied run/material citations with cycle protection."""
+        if goal_citations is None:
+            goal_citations = self._goal_citations(pid)
         visited, parents, refs = [], set(), []
         invalid = False
         queue = [run_id] if run_id else []
@@ -3793,6 +4259,7 @@ class CoreService:
                 refs.extend(core_jobs.question_refs(step))
                 text = _arch_task_text(step)
                 parents.update(_arch_revisions(text, _frozen_arch_source(step)))
+                parents.update(goal_citations(step.get("coreGoalRev")))
                 drill = step.get("coreSourceDrill")
                 if drill:
                     required.add(drill["runId"])
@@ -3805,9 +4272,9 @@ class CoreService:
                         queue.append(nxt)
         return visited, parents, refs, invalid
 
-    def _run_arch_revs(self, pid, run_id):
+    def _run_arch_revs(self, pid, run_id, *, view=None):
         """Gather the frozen parent and all transitively cited versions."""
-        return self._run_citation_closure(pid, run_id)[1]
+        return self._run_citation_closure(pid, run_id, goal_citations=self._goal_citations(pid, view))[1]
 
     def _restricted_arch_revs(self, view, versions, codes):
         """A card can have one direct revision per version. Its older pins live on the parents."""
@@ -3815,8 +4282,9 @@ class CoreService:
             return set()
         pid = view["project"]["id"]
         heads = {c["id"]: c for c in view["cards"]}
+        goal_citations = self._goal_citations(pid, view)
         closures = {
-            rid: self._run_citation_closure(pid, rid)
+            rid: self._run_citation_closure(pid, rid, goal_citations=goal_citations)
             for rid in {v["runId"] for v in versions if v.get("runId")}
         }
         all_refs = [r for v in versions for r in v["refs"]]
@@ -3825,37 +4293,53 @@ class CoreService:
         pins = {(r["id"], r["rev"]) for r in all_refs
                 if r["id"] in heads and heads[r["id"]]["rev"] != r["rev"]}
         history = self.store.batch_card_revisions(pid, pins, heads=heads) if pins else {}
+        by_code = core_store.checklist_index(heads.values())
         restricted = set()
         for v in versions:
-            _, _, run_refs, invalid = closures.get(v.get("runId"), ((), (), (), False))
+            visited_runs, _, run_refs, invalid = closures.get(v.get("runId"), ((), (), (), False))
             if (invalid
-                    or self._private_references(pid, v["refs"], codes, heads=heads, history=history)
-                    or self._private_references(pid, run_refs, codes, heads=heads, history=history)):
+                    or _local_card(dict(provenanceTags=self._runs_skill_provenance(visited_runs)), codes)
+                    or self._private_references(pid, v["refs"], codes, heads=heads, history=history, by_code=by_code)
+                    or self._private_references(pid, run_refs, codes, heads=heads, history=history, by_code=by_code)):
                 restricted.add(v["rev"])
         if not restricted:
             return restricted
         # Manual edits store their exact base in the private source key. Keep user reasons,
         # public topology and the existing run publication/replay keys unchanged.
         with self.store._open() as db:
-            bases = {row["rev"]: int(row["source_key"].split("|")[1]) for row in db.execute(
-                "SELECT rev,source_key FROM project_architectures WHERE project_id=? AND source_key GLOB ?",
-                (pid, _MANUAL_ARCH_BASE + "[0-9]*|*"))}
+            arch_rows = list(db.execute(
+                "SELECT rev,source_key,title,markdown FROM project_architectures WHERE project_id=?",
+                (pid,),
+            ))
+        bases = {
+            row["rev"]: int(row["source_key"].split("|")[1])
+            for row in arch_rows if row["source_key"].startswith(_MANUAL_ARCH_BASE)
+            and row["source_key"].split("|")[1].isdigit()
+        }
+        doc_citations = {
+            row["rev"]: tuple(_arch_revisions(f"{row['title']}\n{row['markdown']}", {}))
+            for row in arch_rows
+        }
         # Versions are append-only. Parents are always older, so one forward pass covers
         # arbitrary depth and cannot create cycles from references to future revisions.
         for version in sorted(versions, key=lambda v: v["rev"]):
             rev, run_id = version["rev"], version["runId"]
             if rev in restricted:
                 continue
-            if bases.get(rev) in restricted:
-                restricted.add(rev)
-            elif run_id and any(parent < rev and parent in restricted for parent in closures[run_id][1]):
+            adopted = (version.get("reason") or "").startswith("采纳团队共享信号流图 ")
+            parents = chain(
+                closures[run_id][1] if run_id else (),
+                goal_citations(version.get("goalRev")) if (run_id or adopted) else (),
+                doc_citations.get(rev, ()),
+            )
+            if bases.get(rev) in restricted or any(parent < rev and parent in restricted for parent in parents):
                 restricted.add(rev)
         return restricted
 
     def _architecture_receipt_visibility(self, pid, receipt):
         if self.pmic_only:
             versions = self.store.list_architectures(pid, include_refs=True)
-            restricted = self._restricted_arch_revs(self.store.view(pid), versions, self._project_pdk_guard(pid)[1])
+            restricted = self._restricted_arch_revs(self.view(pid), versions, self._project_pdk_guard(pid)[1])
             if receipt["rev"] in restricted:
                 receipt["architecture"]["localOnly"] = True
         return self._protect_material(receipt)
@@ -3920,12 +4404,12 @@ class CoreService:
              "协同项目中仅主机或知识审批负责人可切换项目工艺与参考基线。")
         return member
 
-    def _store_change(self, fields, *, db, request, slot, existing, member):
+    def _store_change(self, fields, *, db, request, slot, existing, member, **ledger_fields):
         peer = bool(member and existing and fields["action"] in ("revise", "retire")
                     and self.collab.can_edit_shared_card(fields["projectId"], existing))
         step = uuid.uuid5(uuid.UUID(request), fields["action"] + ":" + slot).hex
-        answer = self.store.change(dict(fields, requestId=step),
-                                   _db=db, allow_peer_edit=peer, author_name=member["name"] if peer else "")
+        answer = self.store.change(dict(fields, requestId=step), _db=db, allow_peer_edit=peer,
+                                   author_name=member["name"] if peer else "", **ledger_fields)
         fresh(not answer.get("pending"), _PROFILE_PENDING)
         return answer
 
@@ -4064,24 +4548,40 @@ class CoreService:
         if self.pmic_only:
             need(kind not in _PMIC_SPEC_ONLY_KINDS, _PMIC_PERSONAL_SPEC_ERR)
 
-    def _prepare_pmic_card(self, d, existing):
+    def _conversion_private(self, pid, source, cards):
+        card = core_store._conversion_card(core_store._conversion_pin(source, pid), cards)
+        return self.is_local_only_card(pid, card)
+
+    def _prepare_pmic_card(self, d, existing, *, heads=None, by_code=None):
         tags = core_store._tags(d["tags"]) if "tags" in d else (existing or {}).get("tags", [])
         if d.get("library") == "personal" or (existing and existing.get("library") == "personal"):
             self._check_personal_kind(d.get("kind", (existing or {}).get("kind", "note")))
             if "tags" in d or (d["action"] == "revise" and _BASELINE_MARKERS.intersection(tags)):
                 d["tags"] = tags = _reusable_tags(tags)
-        if self.is_local_only_card(d["projectId"], dict(tags=tags)):
-            need(not d.get("shared") and not (existing and existing.get("shared")), _LOCAL_SHARE_ERROR)
+        pid = d["projectId"]
+        _, codes = self._project_pdk_guard(pid)
+        refs = [*d.get("refs", (existing or {}).get("refs", ())), *self._origin_pins(existing or {}, pid)]
+        if refs and heads is None:
+            heads = {c["id"]: c for c in self.view(pid)["cards"]}
+            by_code = core_store.checklist_index(heads.values())
+        shared = d.get("shared") or (existing and existing.get("shared"))
+        if (_local_card(dict(tags=tags), codes) or (existing and _local_card(existing, codes))
+                or self._private_references(pid, refs, codes, heads=heads, by_code=by_code)):
+            need(not shared, _LOCAL_SHARE_ERROR)
             d["shared"] = False
             if d["action"] in ("capture", "revise"):
                 d["tags"] = _nda_tags(tags)
+            else:
+                return _nda_tags(tags)
+        elif shared and pid in self.collab.rooms:
+            fresh(not _unshared_checklist(refs, heads, by_code), _UNSHARED_CHECKLIST)
 
     def _card_receipt(self, fields):
         # Look up the original request first, including legacy Core captures with markers.
         try:
             return self.store.receipt(fields)
         except Conflict:
-            if not self.pmic_only or fields["action"] == "retire":
+            if not self.pmic_only or fields["action"] == "retire" or "convertFrom" in fields:
                 raise
             # The store fingerprints normalized tags and sharing flags. Use the requested
             # revision, not today's head, to reproduce implicit fields on retries.
@@ -4129,9 +4629,16 @@ class CoreService:
                 not self.pmic_only or c.get("library") != "personal" or c["id"] in initial
             )]
             step_bound = {r["id"] for r in (*core_jobs.refs(actual), *core_jobs.question_refs(actual))}
-            run_bound = {r["id"] for member in self.desk.members(actual) for r in core_jobs.refs(member)} | step_bound
+            members = self.desk.members(actual)
+            run_bound = {r["id"] for member in members for r in core_jobs.refs(member)} | step_bound
             options = {}
             if self.pmic_only:
+                pins = _run_pins(members)
+                run_bound = set(pins) | step_bound
+                # Missing heads keep all indirect dependents locked in _search_dependencies.
+                view["cards"] = [c for c in view["cards"] if pins.get(c["id"], c["rev"]) == c["rev"]
+                                 and all(pins.get(r["id"], r["rev"]) == r["rev"]
+                                         for r in c.get("effectiveRefs", c["refs"]))]
                 target, local_codes = self._project_pdk_guard(actual["coreProject"])
                 options = _context_options(target, local_codes)
                 if not options:
@@ -4149,11 +4656,12 @@ class CoreService:
         with self.desk.lock:
             return self._live_view(pid)[0]
 
-    def _live_view(self, pid, *, allow_unreadable=False, digest_cache=None):
+    def _live_view(self, pid, *, allow_unreadable=False, digest_cache=None, history_out=None):
         """Share the same drawing snapshot across source cards and runs under the desk lock."""
-        data = self.store.view(pid)
+        history = history_out if history_out is not None else {}
+        data = self.store.view(pid, history_out=history) if self.pmic_only else self.store.view(pid)
         check_basis = self._basis_check(data["project"]["id"]) if data["project"] else None
-        self._annotate_sources(data, check_basis, digest_cache=digest_cache)
+        self._annotate_sources(data, check_basis, digest_cache=digest_cache, history=history)
         # Local status must still diagnose a broken vault. The HTTP boundary,
         # export, and model calls independently require a complete key check.
         self.router.protect(data, allow_unreadable=allow_unreadable)
@@ -4213,35 +4721,218 @@ class CoreService:
 
         return check
 
-    def _annotate_sources(self, data, check_basis=None, *, digest_cache=None):
+    def _origin_pins(self, card, pid, *, arch_closures=None):
+        """Origin survives a human revalidation and omission of unrelated worker inputs."""
+        pins = []
+        run_ids = set()
+        for key in {card.get("sourceJob"), _card_source_job(card)} - {None, ""}:
+            task = self.desk.rows.get(key)
+            if not task and key in self.desk._core_groups:
+                task = next((self.desk.rows[k] for k in self.desk._core_groups[key] if k in self.desk.rows), None)
+            if task and task.get("coreProject") == pid:
+                if task.get("coreRun"):
+                    run_ids.add(task["coreRun"])
+                for member in self.desk.members(task):
+                    pins.extend(core_jobs.refs(member))
+                    pins.extend(core_jobs.question_refs(member))
+        if self.pmic_only and run_ids:
+            pins.extend(self._architecture_closure_refs(pid, run_ids=run_ids, closures=arch_closures))
+        return pins
+
+    def _architecture_closure_refs(self, pid, *, arch_revs=(), run_ids=(), closures=None, view=None):
+        """Collect card pins across cited architectures, parent manual bases, and goal revisions."""
+        if not self.pmic_only or (not arch_revs and not run_ids):
+            return []
+        versions = self.store.list_architectures(pid, include_refs=True)
+        by_rev = {v["rev"]: v for v in versions}
+        goal_citations = self._goal_citations(pid, view)
+        if closures is None:
+            closures = {}
+
+        def closure(rid):
+            if rid not in closures:
+                closures[rid] = self._run_citation_closure(pid, rid, goal_citations=goal_citations)
+            return closures[rid]
+
+        bases = {}
+        doc_citations = {}
+        if versions:
+            with self.store._open() as db:
+                if db is not None and core_store._architectures_exist(db):
+                    for row in db.execute(
+                        "SELECT rev,source_key,title,markdown FROM project_architectures WHERE project_id=?",
+                        (pid,),
+                    ):
+                        if row["source_key"].startswith(_MANUAL_ARCH_BASE) and row["source_key"].split("|")[1].isdigit():
+                            bases[row["rev"]] = int(row["source_key"].split("|")[1])
+                        doc_citations[row["rev"]] = tuple(_arch_revisions(f"{row['title']}\n{row['markdown']}", {}))
+        refs = []
+        seen_revs = set()
+        pending_revs = list(arch_revs)
+        for rid in run_ids:
+            _, parent_revs, run_refs, _ = closure(rid)
+            refs.extend(run_refs)
+            pending_revs.extend(parent_revs)
+        while pending_revs:
+            rev = pending_revs.pop()
+            if rev in seen_revs or rev not in by_rev:
+                continue
+            seen_revs.add(rev)
+            ver = by_rev[rev]
+            refs.extend(ver["refs"])
+            if (base := bases.get(rev)) and base < rev and base not in seen_revs:
+                pending_revs.append(base)
+            for d_rev in doc_citations.get(rev, ()):
+                if d_rev < rev and d_rev not in seen_revs:
+                    pending_revs.append(d_rev)
+            rid = ver.get("runId")
+            adopted = (ver.get("reason") or "").startswith("采纳团队共享信号流图 ")
+            if rid or adopted:
+                for g_rev in goal_citations(ver.get("goalRev")):
+                    if g_rev < rev and g_rev not in seen_revs:
+                        pending_revs.append(g_rev)
+            if rid:
+                _, parent_revs, run_refs, _ = closure(rid)
+                refs.extend(run_refs)
+                for p_rev in parent_revs:
+                    if p_rev < rev and p_rev not in seen_revs:
+                        pending_revs.append(p_rev)
+        return refs
+
+    def _provenance_markers_for_refs(self, pid, refs, *, view=None):
+        if not self.pmic_only or not refs:
+            return []
+        cards = (view or self.view(pid))["cards"]
+        heads = {c["id"]: c for c in cards}
+        by_code = core_store.checklist_index(cards)
+        markers = set()
+        pending, seen = list(refs), set()
+        history = {}
+        while pending:
+            history = self._pin_history(pid, pending, heads, history)
+            following = {}
+            for ref in pending:
+                pair = ref["id"], ref["rev"]
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                head = heads.get(ref["id"])
+                if not head:
+                    continue
+                original = head if head["rev"] == ref["rev"] else history.get(pair)
+                for item in filter(None, (head, original, *core_store.checklist_chain(head, by_code))):
+                    markers.update(core_store._visibility_markers(item.get("tags"), item.get("provenanceTags")))
+                    for pin in item.get("compactedFrom", ()):
+                        key = pin["id"], pin["rev"]
+                        if key not in seen:
+                            following[key] = pin
+                    for cid in item.get("compactedIds", ()):
+                        if c_head := heads.get(cid):
+                            key = cid, c_head["rev"]
+                            if key not in seen:
+                                following[key] = dict(id=cid, rev=c_head["rev"])
+            pending = list(following.values())
+        return sorted(markers)
+
+    def _pin_history(self, pid, refs, lookup, history=None, *, include_dependencies=False):
+        history = history if history is not None else {}
+        pins = {(r["id"], r["rev"]) for r in refs
+                if r["id"] in lookup and lookup[r["id"]]["rev"] != r["rev"]
+                and (r["id"], r["rev"]) not in history}
+        if pins:
+            options = {"history_out": history} if include_dependencies else {}
+            history.update(self.store.batch_card_revisions(pid, pins, heads=lookup, **options))
+        return history
+
+    def _check_model_visibility(self, pid, latest, selected):
+        """Recheck the exact prompt inputs after waiting for a model slot."""
+        if self.pmic_only and pid:
+            _, codes = self._project_pdk_guard(pid)
+            fresh(all(c["id"] in latest and c["rev"] == latest[c["id"]]["rev"]
+                      and not _local_card(latest[c["id"]], codes) for c in selected),
+                  "所选材料已换版或改为仅本机，请重新核对。")
+
+    def _worker_delivery(self, card, project):
+        fields = card["sourceKey"].split("|")
+        task = self.desk.rows.get(fields[1]) if len(fields) == 5 and fields[0] == "job" else None
+        if task and same_project(task, project) and _matches_delivery(task, fields[2], fields[3]):
+            return task
+        return None
+
+    def _annotate_sources(self, data, check_basis=None, *, digest_cache=None, history=None):
         """Overlay live work-card validity on a store snapshot under the desk lock."""
         project = data["project"]
         if not project:
             return data
         cards = data["cards"]
         lookup = {c["id"]: c for c in cards}
+        by_code = core_store.checklist_index(cards) if self.pmic_only else None
+        visible = lookup
+        codes = ()
+        if self.pmic_only and any(c.get("sourceKey") or c.get("sourceJob") or c["refs"] or c.get("compactedFrom")
+                                  or c.get("compactedIds") or c.get("provenanceTags") or "autoRefs" in c
+                                  or c["origin"] == "worker" for c in cards):
+            pid = project["id"]
+            _, codes = self._project_pdk_guard(pid)
+            arch_closures = {}
+            origins = {c["id"]: self._origin_pins(c, pid, arch_closures=arch_closures) for c in cards}
+            for c in cards:
+                if c.get("sourceKey") or c.get("sourceJob"):
+                    src_job = self.desk.rows.get(c.get("sourceJob") or _card_source_job(c))
+                    if src_job and same_project(src_job, project):
+                        s_prov = self._run_closure_skill_provenance(
+                            pid, src_job.get("coreRun"), fallback_steps=self.desk.members(src_job)
+                        )
+                        if s_prov:
+                            c["provenanceTags"] = core_store._visibility_markers(c.get("provenanceTags"), s_prov)
+                if c["origin"] == "worker" or "autoRefs" in c:
+                    for rev_num in {1, c.get("sharedFromRev", 1)}:
+                        if initial := (history or {}).get((c["id"], rev_num)):
+                            origins[c["id"]].extend(initial["refs"])
+            pins = [r for c in cards for r in (*c["refs"], *c.get("compactedFrom", ()), *origins[c["id"]])]
+            pins.extend(dict(id=c["id"], rev=rev_num) for c in cards if (c["origin"] == "worker" or "autoRefs" in c)
+                        for rev_num in {1, c.get("sharedFromRev", 1)})
+            history = self._pin_history(pid, pins, lookup, history)
+            derived = core_store._mark_private_provenance(
+                lookup, history, by_code, lambda c: _local_card(c, codes), origins)
+            for key in derived:
+                card = lookup[key]
+                if "NDA:仅本机" not in card["tags"]:
+                    card["stale"] = True
+                    card["staleReasons"] = list(dict.fromkeys([*card["staleReasons"], _PRIVATE_SOURCE]))
+            visible = {k: c for k, c in lookup.items() if not _local_card(c, codes)}
         check_basis = check_basis or self._basis_check(project["id"])
         children = collections.defaultdict(set)
+
+        def link(refs, child):
+            for ref in refs:
+                successor = core_store.pinned_successor(ref, lookup.get(ref["id"]), by_code)
+                parent = successor["id"] if successor and successor["state"] == "active" else ref["id"]
+                children[parent].add(child)
+
         for c in cards:
-            for ref in c["refs"]:
-                children[ref["id"]].add(c["id"])
-            source = c.get("sourceKey", "")
-            if not source or c["origin"] != "worker" or c.get("revalidatedRev"):
+            worker = c if self.pmic_only and c["origin"] == "worker" else None
+            link(c.get("effectiveRefs", c["refs"]) if self.pmic_only else c["refs"], c["id"])
+            if not _requires_worker_delivery(c):
                 continue
-            if source.startswith("review|"):
-                continue
-            fields = source.split("|")
-            t = self.desk.rows.get(fields[1]) if len(fields) == 5 and fields[0] == "job" else None
+            t = self._worker_delivery(c, project)
             why = ""
-            if not t or not same_project(t, project) or not _matches_delivery(t, fields[2], fields[3]):
+            if not t:
                 why = "来源工作已变化，需核实原交付版本。"
             elif t.get("coreProject"):
                 for member in self.desk.members(t):
-                    why = _context_reason(member, data, lookup, digest_cache=digest_cache) or check_basis(member)
+                    refs = _worker_refs(core_jobs.refs(member), worker, lookup, history)
+                    if self.pmic_only and c.get("localOnly"):
+                        # Privacy is already recorded independently. A local adoption
+                        # still has to satisfy the goal, drawing and all other pins.
+                        refs = [ref for ref in refs if not self._private_references(
+                            project["id"], [ref], codes, heads=lookup, history=history, by_code=by_code)]
+                    why = _context_reason(member, data, visible, digest_cache=digest_cache,
+                                          by_code=by_code, refs=refs, frozen=history,
+                                          local_codes=codes) or check_basis(member)
                     if why:
                         break
-                    for ref in core_jobs.refs(member):
-                        children[ref["id"]].add(c["id"])
+                    link(refs, c["id"])
             if why:
                 c["stale"] = True
                 c["staleReasons"] = list(dict.fromkeys([*c.get("staleReasons", []), why]))
@@ -4294,11 +4985,19 @@ class CoreService:
         # Upstream and parallel work can discover new inputs after dispatch.
         # A downstream card may use their results only while every pin is valid.
         task = self.desk.rows[meta["id"]]
+        members = self.desk.members(task)
         if self.pmic_only:
+            bound_skills = {s["id"] for step in members for s in step.get("coreSkills", ())}
+            unresolved_fn = getattr(self.skills, "has_unresolved_ids", None)
+            if bound_skills and (
+                bound_skills.intersection(self._restricted_skill_ids(local_codes))
+                or (unresolved_fn is not None and unresolved_fn(bound_skills))
+            ):
+                return "作业引用的技能含仅本机工艺资料，请重新预览。"
             # A PDK or project card may have become local-only while the run was queued.
             paths = self._project_arch_paths(meta["coreProject"])
             blockers = []
-            self._module_architecture(view, task.get("coreFlow"), "", local_codes, _arch_task_text(task),
+            self._module_architecture(view, task.get("coreFlow"), "", local_codes, _run_arch_text(members),
                                       blockers=blockers, pin=_frozen_arch_source(task), extra_paths=paths,
                                       drill=task.get("coreSourceDrill"))
             if blockers:
@@ -4309,8 +5008,63 @@ class CoreService:
         delivered = (task["state"] in TERMINALS | {"review"} or task.get("mode") == "ask"
                      or core_jobs.followup(task))
         guard = None if delivered else mandatory(view, pmic_only=self.pmic_only, local_only_codes=local_codes)
-        for member in self.desk.members(task):
-            if reason := _context_reason(member, view, lookup, guard=guard if _generating_delivery(member) else None):
+        by_code = (core_store.checklist_index(view["cards"])
+                   if self.pmic_only and task.get("mode") != "ask" else None)
+        in_flight = self.pmic_only and not delivered and task["state"] in ("queued", "running")
+        frozen = {}
+        if self.pmic_only:
+            revisions = _run_pins(members)
+            if None in revisions.values():
+                return "同一作业引用了同一知识卡的不同版次，请刷新依据。"
+            # A changed head can have dropped the original PDK or spec tags.
+            # Check displaced revisions together without mutating the sealed run.
+            refs = [dict(id=key, rev=rev) for key, rev in revisions.items()]
+            heads = {c["id"]: c for c in view["cards"]}
+            history_pins = list(refs)
+            if in_flight:
+                for key in {r["id"] for m in members for r in m.get("coreRefs", ())}:
+                    card = heads.get(key)
+                    if card and (card.get("origin") == "worker" or "autoRefs" in card):
+                        for rev_num in {1, card.get("sharedFromRev", 1)}:
+                            if card["rev"] == rev_num:
+                                frozen[key, rev_num] = card
+                            else:
+                                history_pins.append(dict(id=key, rev=rev_num))
+            try:
+                frozen = self._pin_history(meta["coreProject"], history_pins, heads, frozen,
+                                           include_dependencies=in_flight)
+            except core_store.StorageError as exc:
+                raise core_jobs.GuardUnavailable("项目存储暂不可用，请稍后重试。") from exc
+            if self._private_references(meta["coreProject"], refs, local_codes, heads=heads, history=frozen,
+                                        by_code=by_code):
+                return "所引资料仅限本机或不可用，禁止外发。"
+        cache = {} if in_flight else None
+        check_basis = self._basis_check(meta["coreProject"]) if in_flight else None
+
+        def worker_check(card, snapshot):
+            source = self._worker_delivery(card, view["project"])
+            if not source:
+                return False
+            if not source.get("coreProject"):
+                return True
+            snapshot_index = core_store.checklist_index(snapshot.values())
+            for step in self.desk.members(source):
+                refs = _worker_refs(core_jobs.refs(step), card, snapshot, frozen)
+                if check_basis(step) or _context_reason(step, view, snapshot, refs=refs, by_code=snapshot_index,
+                                                        frozen=frozen, local_codes=local_codes):
+                    return False
+            return True
+
+        try:
+            dependents = (_frozen_dependents(members, lookup, frozen, local_codes, cache,
+                                             by_code=by_code, worker_check=worker_check)
+                          if in_flight else set())
+        except (core_store.StorageError, design_gate.StorageError) as exc:
+            raise core_jobs.GuardUnavailable("项目存储暂不可用，请稍后重试。") from exc
+        for member in members:
+            if reason := _context_reason(member, view, lookup, guard=guard if _generating_delivery(member) else None,
+                                         by_code=by_code, allow_stale_experience=in_flight, frozen=frozen,
+                                         local_codes=local_codes, digest_cache=cache, frozen_dependents=dependents):
                 return reason
         for ref in core_jobs.question_refs(task):
             card = lookup.get(ref["id"])
@@ -4349,10 +5103,8 @@ class CoreService:
             if not key or not name:
                 continue
             summary = safe(b.get("summary"))
-            # The full graph keeps ambiguous, very small diagrams intact.
-            # Off-chip components still cannot be dispatched as IC modules.
             if (_external_module(key.lower(), name.strip(), summary)
-                    or re.fullmatch(r"(?:电感\s*)?L\d+(?:\s*电感)?", name.strip(), re.I)):
+                    or _EXTERNAL_INDUCTOR.fullmatch(name.strip())):
                 continue
             signals = b.get("signals")
             charter = _block_charter({k: safe(b.get(k)) for k in ("phase", "targets", "interface")})
@@ -4808,6 +5560,7 @@ class CoreService:
         else:
             local_codes = ()
         guard = mandatory(view, pmic_only=self.pmic_only, local_only_codes=local_codes) if groups else None
+        by_code = core_store.checklist_index(view["cards"]) if self.pmic_only and groups else None
         if self.pmic_only:
             card_counts = collections.Counter(
                 c.get("sourceJob") or _card_source_job(c) for c in view["cards"]
@@ -4817,7 +5570,8 @@ class CoreService:
         restricted_runs = set()
         if self.pmic_only and groups:
             full_heads = {c["id"]: c for c in view["cards"]}
-            closures = {key: self._run_citation_closure(pid, key) for key in groups}
+            goal_citations = self._goal_citations(pid, view)
+            closures = {key: self._run_citation_closure(pid, key, goal_citations=goal_citations) for key in groups}
             all_refs = [r for _, _, run_refs, _ in closures.values() for r in run_refs]
             pins = {(r["id"], r["rev"]) for r in all_refs
                     if r["id"] in full_heads and full_heads[r["id"]]["rev"] != r["rev"]}
@@ -4825,7 +5579,8 @@ class CoreService:
             for key, (_, parent_revs, run_refs, invalid) in closures.items():
                 if (invalid
                         or any(rev in restricted_revs for rev in parent_revs)
-                        or self._private_references(pid, run_refs, local_codes, heads=full_heads, history=history)):
+                        or self._private_references(pid, run_refs, local_codes, heads=full_heads, history=history,
+                                                    by_code=by_code)):
                     restricted_runs.add(key)
         out = []
         for key, rows in groups.items():
@@ -4847,7 +5602,8 @@ class CoreService:
                 task = self.desk.rows[row["id"]]
                 check_guard = _generating_delivery(task) or (self.pmic_only and task["state"] in ("failed", "stopped"))
                 why = _context_reason(task, view, lookup, guard=guard if check_guard else None,
-                                      digest_cache=digest_cache) or check_basis(row)
+                                      digest_cache=digest_cache, by_code=by_code, local_codes=local_codes,
+                                      frozen=history if self.pmic_only else None) or check_basis(row)
                 if (pid in self.collab.rooms and row["coreProject"] == pid and type(row.get("coreGoalRev")) is int
                         and row["coreGoalRev"] < view["project"]["rev"]):
                     # A binding can adopt the team's name. Keep the original job and seal
@@ -4988,11 +5744,17 @@ class CoreService:
              for r in runs],
         ]
 
-    @staticmethod
-    def _architecture_updates(view, versions, architecture=None, *, runs=(), check_basis=None, digest_cache=None):
+    def _architecture_updates(self, view, versions, architecture=None, *, runs=(), check_basis=None, digest_cache=None,
+                              local_codes=()):
         """Compare immutable pins to one live snapshot, keeping summary rows compact."""
         goal_rev = view["project"]["rev"] if view["project"] else 0
         cards = {c["id"]: c for c in view["cards"]}
+        by_code = core_store.checklist_index(view["cards"]) if self.pmic_only else None
+        history = {}
+        if self.pmic_only and view["project"]:
+            history = self._pin_history(view["project"]["id"], (ref for v in versions for ref in v["refs"]), cards)
+            if digest_cache is None:
+                digest_cache = {}
         linked = {version["runId"] for version in versions if version["runId"]}
         stale_drawings = {run["id"] for run in runs if run["id"] in linked
                           and any(check_basis(step) for step in run["steps"])}
@@ -5006,9 +5768,19 @@ class CoreService:
                 count += bool(check_basis(dict(coreBasis=basis, coreRun="")))
             for ref in version.pop("refs"):
                 card = cards.get(ref["id"])
-                replaced = bool(card and ref.get("digest") and ref["digest"] != _snapshot_digest(card, digest_cache))
+                chain = core_store.pinned_successor_chain(ref, card, by_code)
+                original = history.get((ref["id"], ref["rev"]))
+                if chain:
+                    replaced = not _succession_digest_matches(ref.get("digest"), card, original, digest_cache)
+                    if (not replaced and chain[-1]["state"] == "active" and not chain[-1]["stale"]
+                            and not _local_card(card, local_codes)
+                            and not (original and _local_card(original, local_codes))
+                            and not any(_local_card(hop, local_codes) for hop in chain)):
+                        continue
+                else:
+                    replaced = bool(card and ref.get("digest") and ref["digest"] != _snapshot_digest(card, digest_cache))
                 if (card and card["rev"] == ref["rev"] and card["state"] == "active" and not card["stale"]
-                        and not replaced):
+                        and not replaced and not (self.pmic_only and _local_card(card, local_codes))):
                     continue
                 count += 1
                 if selected:
@@ -5016,7 +5788,7 @@ class CoreService:
                         id=ref["id"], code=card["code"] if card else ref["id"],
                         title=card["title"] if card else "引用卡已缺失", pinnedRev=ref["rev"],
                         currentRev=card["rev"] if card else 0, state=card["state"] if card else "missing",
-                        stale=bool(not card or card["stale"] or (replaced and card["rev"] == ref["rev"])),
+                        stale=bool(not card or card["stale"] or (replaced and (chain or card["rev"] == ref["rev"]))),
                     ))
             version["staleRefCount"] = count
             if selected:
@@ -5159,7 +5931,8 @@ class CoreService:
                     version["localOnly"] = True
             if data["architectures"]:
                 self._architecture_updates(data, data["architectures"], runs=runs, check_basis=check_basis,
-                                           digest_cache=digest_cache)
+                                           digest_cache=digest_cache,
+                                           local_codes=pdk_guard_cache[selected][1] if self.pmic_only else ())
             snapshot = [models, collaboration]
             if self.pmic_only:
                 if data["architectures"]:
@@ -5335,14 +6108,29 @@ class CoreService:
             def clean(value):
                 return core_demand.public_text(self._protect_material(value), binding, env)
 
-            cards, ignored, docs = core_capture.inspect_knowledge_entries(entries, claimed_paths=claimed,
-                                                                          public_cleaner=clean)
+            _, local_codes = self._project_pdk_guard(pid)
+            cards, ignored, docs = core_capture.inspect_knowledge_entries(
+                entries, claimed_paths=claimed, public_cleaner=clean, local_only_codes=local_codes)
+            for card in cards:
+                if _local_card(card, local_codes):
+                    card["localOnly"] = True
+            available = []
+            for skill in skills:
+                try:
+                    markers = core_capture._external_skill_visibility(skill)
+                    if markers:
+                        skill["provenanceTags"] = markers
+                    need(not _local_card(skill, local_codes), "技能参考文件受限。")
+                except ValueError:
+                    omitted.append(dict(file=skill["relativeRoot"], reason="技能含仅本机资料或保密标记无效。"))
+                    continue
+                available.append(skill)
             try:
                 route = None if self.desk.custom_executor else self._external_profile()
                 route_label = model_router.label(route) if route else ""
             except (ValueError, OSError, KeyError):
                 route_label = ""
-            return self._protect_material(dict(ok=True, folderLabel=clean(label), skills=skills, cards=cards,
+            return self._protect_material(dict(ok=True, folderLabel=clean(label), skills=available, cards=cards,
                                                sourceDocs=docs, aiReady=bool(route_label), aiRouteLabel=route_label,
                                                skipped=skipped + omitted + ignored))
         finally:
@@ -5371,13 +6159,15 @@ class CoreService:
 
         # File labels and installed names are local provenance only. The model gets no paths or library index.
         existing = {core_skills._slug(checked(plain(name, 64))) for name in names}
-        docs, origins = {}, {}
+        docs, origins, visibility = {}, {}, {}
         remaining = core_capture.EXTERNAL_TOTAL_CHARS
         for row in raw:
-            need(type(row) is dict and set(row) <= {"docId", "title", "originFile", "chars", "excerpt"},
+            need(type(row) is dict and set(row) <= {"docId", "title", "originFile", "chars", "excerpt",
+                                                  "provenanceTags"},
                  "摘录字段无效。")
             key = checked(plain(row.get("docId"), 6))
             need(re.fullmatch(r"DOC-(?:0[1-9]|1[0-9]|2[0-4])", key) and key not in docs, "摘录编号无效或重复。")
+            visibility[key] = [checked(t) for t in core_capture._external_visibility(row)]
             origin = plain(row.get("originFile"), 1024)
             need(all(_external_part(checked(part)) for part in origin.split("/"))
                  and not core_export._private_material(origin), "摘录来源必须是库内相对文件名。")
@@ -5387,11 +6177,20 @@ class CoreService:
             remaining -= len(excerpt)
             need(remaining >= 0, "摘录累计不能超过 48000 字。")
             docs[key] = dict(docId=key, title=title, excerpt=excerpt)
+
+        def check_visibility():
+            # Selection can outlive the inspection policy or wait for a model slot.
+            _, local_codes = self._project_pdk_guard(pid)
+            fresh(not any(_local_card(dict(provenanceTags=tags), local_codes) for tags in visibility.values()),
+                  "摘录含仅本机工艺资料，请重新识别外部库。")
+
+        check_visibility()
         core_capture.check_spec_text("\n".join(doc["excerpt"] for doc in docs.values()))
         schema = _induction_schema(docs, pmic_only=self.pmic_only)
         installed = {core_skills._slug(s["name"]): s for s in self.skills.summaries()}
 
         def preview(data, source, label):
+            check_visibility()
             _check_audit_fields(data, schema)
             self._protect_material(data)
             skills, cards, skipped, seen = [], [], [], set(existing)
@@ -5414,13 +6213,19 @@ class CoreService:
                     if slug in seen or slug == "pmic-workbench":
                         skipped.append(dict(file=origin, reason=f"技能名称重复或保留，已跳过「{row['name']}」。"))
                         continue
-                    skills.append(self.skills.synthesize_bundle(dict(row, originFile=origin),
-                                                                 installed_by_slug=installed, protector=checked))
+                    skill = self.skills.synthesize_bundle(dict(row, originFile=origin),
+                                                          installed_by_slug=installed, protector=checked)
+                    if visibility[key]:
+                        skill["provenanceTags"] = visibility[key]
+                    skills.append(skill)
                     seen.add(slug)
                 else:
                     marker = "AI 归纳 · " if source == "ai" else "本机规则归纳 · "
                     card = core_capture._external_card(row, origin, lambda s: checked(s.strip()) if s else "")
                     need(card, "归纳知识卡无效。")
+                    if visibility[key]:
+                        card["provenanceTags"] = core_store._visibility_markers(
+                            visibility[key], card.get("provenanceTags"))
                     card.update(index=len(cards), source=marker + origin, aiGenerated=True)
                     cards.append(card)
             self._tag_drafts(cards, pdk_tags)
@@ -5440,6 +6245,8 @@ class CoreService:
                     "同一内容不重复归类，无依据的类别返回空数组。所有结果均待工程师核实。\n"
                     + core_basis.wire(dict(sourceDocs=[dict(docId=k, excerpt=doc["excerpt"]) for k, doc in docs.items()])))
                 options = {"allow_custom": False} if self.desk.custom_executor else {}
+                if any(visibility.values()):
+                    options["before_send"] = check_visibility
                 data, label = self._advisory_json(profile, warning + prompt, schema, timeout=95, **options)
                 return preview(data, "ai", label)
         except Exception:
@@ -5469,6 +6276,9 @@ class CoreService:
             scope = (scope[:1999 - len(marker)] + " " + marker).strip()
         fields = dict(kind=kind, title=plain(card.get("title"), 160), body=plain(card.get("body"), 32000),
                       scope=scope, source=plain(card.get("source", ""), 2000, False) or "外部库导入", tags=tags)
+        markers = core_capture._external_visibility(card)
+        if markers:
+            fields["provenanceTags"] = markers
         need(type(card.get("aiGenerated", False)) is bool, "请核对外部知识来源。")
         if card.get("aiGenerated") or card.get("origin") == "worker":
             fields["origin"] = "worker"
@@ -5481,10 +6291,10 @@ class CoreService:
             marker, _, origin = fields["source"].partition(" · ")
             if origin == card.get("originFile") and all(_external_part(p) for p in origin.split("/")):
                 fields["source"] = marker + " · " + origin.rsplit("/", 1)[-1]
-        core_capture.check_spec_text("\n".join([fields["title"], fields["body"], scope, fields["source"], *tags]))
+        core_capture.check_spec_text("\n".join([fields["title"], fields["body"], scope, fields["source"], *tags, *markers]))
         need(not core_export._private_material(fields) and all(
             core_demand.public_text(value) == value
-            for value in (fields["title"], fields["body"], scope, fields["source"], *tags)
+            for value in (fields["title"], fields["body"], scope, fields["source"], *tags, *markers)
         ), "外部知识含本机路径或私有资料，请先脱敏。")
         return fields
 
@@ -5522,11 +6332,20 @@ class CoreService:
                         self.skills.verify_import(request, fingerprint, prior["skills"])
                     return self._protect_material(prior)
                 owner = core_store.PERSONAL_PROJECT_ID if library == "personal" else pid
+                _, local_codes = self._project_pdk_guard(pid)
+                visibility = [
+                    core_store._visibility_markers(core_capture._external_skill_visibility(skill), pdk_tags)
+                    for skill in skills
+                ]
+                fresh(not any(_local_card(dict(provenanceTags=tags), local_codes) for tags in visibility),
+                      "待导入技能含仅本机工艺资料，请重新识别外部库。")
                 numbers = {}
                 for card in drafts:
+                    if _local_card(card, local_codes):
+                        card["tags"] = _nda_tags(card["tags"])
                     # Same private draft path used by restoreArchivedCard, also valid before the first project.
                     self.store._copy_draft(db, dict(card, source=""), owner, library, card["source"], _numbers=numbers)
-                saved = self.skills.import_bundles(skills, enabled=enabled, request_id=request,
+                saved = self.skills.import_bundles(skills, enabled=enabled, request_id=request, visibility=visibility,
                                                    request_fingerprint=fingerprint, rollback=rollback) if skills else []
                 result = self._protect_material(dict(ok=True, importedSkillCount=len(saved),
                                                      updatedSkillCount=sum(s["rev"] > 1 for s in saved),
@@ -5826,7 +6645,7 @@ class CoreService:
                     slot = "ref_lib:" + result["referenceLibId"]
                     entry = result["projectProfile"]["materializedCards"].get(slot)
                     if entry:
-                        card = next((c for c in self.store.view(pid)["cards"] if c["id"] == entry["cardId"]), None)
+                        card = next((c for c in self.view(pid)["cards"] if c["id"] == entry["cardId"]), None)
                         if card and card["state"] == "active" and not self.is_local_only_card(pid, card):
                             result["presetSpec"]["include"] = [card["id"]]
             if inherit:
@@ -6048,8 +6867,12 @@ class CoreService:
                 self._ensure_open(pid)
                 check_membership()
                 fresh(assist.thread_generation(pid) == gen, "对话或绑定已变化，请重新提问。")
-                if include_ids:
-                    _check_include_revisions({c["id"]: c for c in self.view(pid)["cards"]}, d)
+                if include_ids or (self.pmic_only and pid):
+                    latest = {c["id"]: c for c in self.view(pid)["cards"]}
+                    _check_include_revisions(latest, d)
+                    self._check_model_visibility(pid, latest, visible)
+                    fresh(not any(c.get("localOnly") and c["id"] not in private_ids for c in latest.values()),
+                          "咨询材料的保密范围已变化，请重新核对。")
 
         consulting = reply is None
         if consulting:
@@ -6327,6 +7150,8 @@ class CoreService:
         need(core_jobs.match(core_jobs.PROJECT, pid), "请选择知识项目。")
         fields = {k: v for k, v in d.items() if k not in ("action", "projectId")}
         pmic_module = fields.pop("pmicModule", None)
+        conversion = self.pmic_only and "convertFrom" in fields
+        source = fields.pop("convertFrom") if conversion else None
         if set(fields) == {"candidate"}:
             fields = fields["candidate"]
             if isinstance(fields, dict) and "pmicModule" in fields:
@@ -6338,6 +7163,12 @@ class CoreService:
             need(self.pmic_only and pmic_module in ("specs", "memory"), "不支持此知识分区。")
         candidate = core_intake.validate_candidate(fields)
         view = self.view(pid)
+        conversion_prov = ()
+        if conversion:
+            src_card = core_store._conversion_card(core_store._conversion_pin(source, pid), view["cards"])
+            conversion_prov = core_store._visibility_markers(src_card.get("tags"), src_card.get("provenanceTags"))
+            if self.is_local_only_card(pid, src_card):
+                candidate["tags"] = _nda_tags(candidate.get("tags", []))
         target = candidate.get("targetId")
         target_lib = candidate.get("library", "project")
         pool = view["cards"]
@@ -6358,11 +7189,15 @@ class CoreService:
         if self.pmic_only:
             pdk, codes = self._project_pdk_guard(pid)
             merge_id = (baseline.get("combined") or {}).get("targetId")
-            if _local_card(candidate, codes) or any(
+            cand_with_prov = (
+                dict(candidate, provenanceTags=conversion_prov) if conversion_prov else candidate
+            )
+            if _local_card(cand_with_prov, codes) or any(
                 c["id"] in (target, merge_id) and _local_card(c, codes) for c in pool
             ):
                 return self._protect_material(local)
-            prompt_candidate, = _model_cards([candidate], pdk, codes, annotate=True)
+            prompt_candidate, = _model_cards([cand_with_prov], pdk, codes, annotate=True)
+            prompt_candidate.pop("provenanceTags", None)
             prompt_pool = _model_cards(pool, pdk, codes, annotate=True)
         try:
             if profile := self._advisory_profile():
@@ -6371,7 +7206,13 @@ class CoreService:
                     return self._protect_material(local)
                 if core_export._private_material((candidate, cards)):
                     return self._protect_material(local)
-                data, engine = self._advisory_json(profile, prompt, KNOWLEDGE_AUDIT_SCHEMA, timeout=95)
+                def check_conversion():
+                    with self.desk.lock:
+                        fresh(not self._conversion_private(pid, source, self.view(pid)["cards"]),
+                              _LOCAL_SHARE_ERROR)
+
+                data, engine = self._advisory_json(profile, prompt, KNOWLEDGE_AUDIT_SCHEMA, timeout=95,
+                                                   **({"before_send": check_conversion} if conversion else {}))
                 audit = _audit_result(data, cards, baseline, candidate)
                 result = dict(ok=True, source="ai", engine=plain(engine, 180), **audit)
                 self.router.protect(result)
@@ -6515,7 +7356,9 @@ class CoreService:
                 if not dry and (prior := self.store._receipt(db, request, fingerprint)) is not None:
                     return result_for(db, prior)
                 # Read heads and source-job validity under the same locks as capture and retirement.
-                cards = self._annotate_sources(self.store._snapshot(pid, _db=db))["cards"]
+                history = {}
+                cards = self._annotate_sources(self.store._snapshot(pid, _db=db, history_out=history),
+                                               history=history)["cards"]
                 self.router.protect(cards)
                 targets = []
                 for c in cards:
@@ -6539,18 +7382,28 @@ class CoreService:
                      else "一次最多合并 24 条，请分批选择。")
                 codes = [c["code"] for c in targets]
                 _, local_codes = self._project_pdk_guard(pid)
-                merged = _merged_module_checklist(dom, targets, cards, local_codes)
+                merged = _merged_module_checklist(dom, targets, cards, local_codes, history)
                 if dry:
                     return self._protect_material(dict(ok=True, dryRun=True, moduleDomain=dom, sourceCount=count,
                                                        sourceCodes=codes, sourceIds=list(revs), expectedRevs=revs,
                                                        mergedCard=merged))
                 capture = dict(merged, action="capture", projectId=pid, origin="human", shared=False,
                                reason=f"合并同模块注意事项：{', '.join(codes)}")
-                result = self._store_change(capture, db=db, request=request, slot=dom, existing=None, member=member)
+                # Provenance is not a set of live prerequisites. Keep every original
+                # revision, including displaced and module-independent worker inputs.
+                provenance = {}
+                for c in targets:
+                    initial = history.get((c["id"], 1)) if c["origin"] == "worker" else None
+                    for pin in (c, *c.get("compactedFrom", ()), *c["refs"],
+                                *(initial or {}).get("refs", ()), *self._origin_pins(c, pid)):
+                        provenance[pin["id"], pin["rev"]] = dict(id=pin["id"], rev=pin["rev"])
+                result = self._store_change(capture, db=db, request=request, slot=dom, existing=None, member=member,
+                                            _compacted_from=list(provenance.values()), _compacted_ids=list(revs))
                 for c in targets:
                     retire = dict(action="retire", projectId=pid, id=c["id"], rev=c["rev"],
                                   reason=f"已合并归入模块检查单 {result['code']}")
-                    self._store_change(retire, db=db, request=request, slot=c["id"], existing=c, member=member)
+                    self._store_change(retire, db=db, request=request, slot=c["id"], existing=c, member=member,
+                                       _merged_into_id=result["id"])
                 receipt = dict(id=result["id"], rev=result["rev"], retiredIds=list(revs))
                 db.execute("INSERT INTO requests VALUES(?,?,?)", (request, fingerprint, core_store._dump(receipt)))
                 return result_for(db, receipt)
@@ -6597,9 +7450,11 @@ class CoreService:
                 member = self.collab.identity(pid)
                 need(core_collab.can_approve_knowledge(member),
                      "团队协同下批量采纳项目知识需负责人或架构席位权限，请打开单卡提报知识提案。")
-        view = self._annotate_sources(self.store._snapshot(pid, _db=db))
+        history = {}
+        view = self._annotate_sources(self.store._snapshot(pid, _db=db, history_out=history), history=history)
         self.router.protect(view)
         by_id = {c["id"]: c for c in view["cards"]}
+        by_code = core_store.checklist_index(view["cards"])
         pool = [c for c in view["cards"] if c.get("library", "project") == library
                 and (library == "personal" or _is_pmic_spec_card(c) == (module == "specs"))]
         _, local_codes = self._project_pdk_guard(pid)
@@ -6612,13 +7467,20 @@ class CoreService:
             fresh(_batch_refs_current(card, by_id), "选中的依据已经变化，请单卡重验修订。")
             kind, tags = _batch_classification(card, entry, module)
             # Receipt rows omit tags. Check both heads before classification can truncate a marker.
-            local = _local_card(card, local_codes) or _local_card(dict(tags=tags), local_codes)
+            refs = [*card["refs"], *self._origin_pins(card, pid)]
+            local = (_local_card(card, local_codes) or _local_card(dict(tags=tags), local_codes)
+                     or self._private_references(pid, refs, local_codes, heads=by_id,
+                                                 history=history, by_code=by_code))
+            unshared = pid in self.collab.rooms and _unshared_checklist(refs, by_id, by_code)
             if local:
                 need(not card.get("shared"), _LOCAL_SHARE_ERROR)
                 tags = _nda_tags(tags)
+            elif unshared:
+                fresh(not card.get("shared"), _UNSHARED_CHECKLIST)
             if library == "personal":
                 self._check_personal_kind(kind)
-            revalidate = bool(card["stale"] and card["origin"] == "worker")
+            revalidate = bool(card["stale"] and card["origin"] == "worker"
+                              and card["staleReasons"] != [_PRIVATE_SOURCE])
             if revalidate:
                 validate_revalidation(dict(source=card["source"], refs=card["refs"], reason=reason), card["source"])
             candidate = _batch_candidate(dict(card, kind=kind, tags=tags), library, revising=card["state"] == "active")
@@ -6634,14 +7496,21 @@ class CoreService:
                           requestId=uuid.uuid5(request, f"item-{idx}").hex)
             if card["stale"] or card.get("peerReadOnly") or kind != card["kind"] or tags != card["tags"]:
                 change.update(action="revise", kind=kind, tags=tags, refs=card["refs"], state="active")
+            batch_prov = (
+                {"_projected_provenance": card["provenanceTags"]}
+                if self.pmic_only and card.get("provenanceTags")
+                and "_projected_provenance" in inspect.signature(self.store.change).parameters
+                else {}
+            )
             ans = self.store.change(change, revalidate=revalidate, allow_peer_edit=allow_peer_edit,
-                                    author_name=member["name"] if allow_peer_edit else "", _db=db, _ref_heads=by_id)
+                                    author_name=member["name"] if allow_peer_edit else "", _db=db,
+                                    _ref_heads=by_id, _ref_history=history, **batch_prov)
             fresh(not ans.get("pending"), "共享卡修订需主机确认，请打开单卡提报知识提案。")
             # The pool and by_id share this snapshot head. Later rows must see the new revision.
             card.update(rev=ans["rev"], kind=kind, tags=tags, state="active", stale=False, staleReasons=[])
             adopted.append(dict(id=card["id"], code=card["code"], rev=ans["rev"], kind=kind,
                                 state="active", library=library))
-            if not local:
+            if not local and not unshared:
                 public.append(adopted[-1])
         return public
 
@@ -6649,7 +7518,7 @@ class CoreService:
         fields = {"action", "projectId", "idea", "tweak", "basis", "current", "include", "includeRevs",
                   "includeCardRevs", "exclude"}
         if self.pmic_only:
-            fields.update(("maturityStage", "flow"))
+            fields.update(("maturityStage", "flow", "notes"))
             fields.update(_SOURCE_FIELDS)
         need(set(d) <= fields, "规划参数有误。")
         sources = _task_sources(d) if self.pmic_only else {}
@@ -6659,7 +7528,7 @@ class CoreService:
         need(type(requested_flow) is str and (not requested_flow or requested_flow in PLAN_FLOWS), "规划流程无效。")
         stage = d.get("maturityStage", "")
         need(type(stage) is str and (not stage or stage in core_jobs.MATURITY_STAGES), "迭代阶段设置无效。")
-        for key in ("include", "exclude"):
+        for key in ("include", "exclude", *(("notes",) if self.pmic_only else ())):
             items = d.get(key, [])
             need(type(items) is list and len(items) <= 64 and all(core_jobs.match(core_jobs.ENTRY, k) for k in items),
                  "规划清单应为最多 64 个知识卡编号。")
@@ -6720,6 +7589,11 @@ class CoreService:
         inputs = dict(project=project, cards=cards, notes=notes, current=current, tweak=tweak,
                       pmic_only=self.pmic_only, maturity_stage=stage)
         result_options = dict(include=include, pmic_only=self.pmic_only, manual_accept=manual_accept)
+        if self.pmic_only:
+            note_lookup = {c["id"]: c for c in notes}
+            selected_note_ids = _plan_items(d.get("notes", []), note_lookup, 64)
+            result_options["target_pdk_code"] = pdk_guard[0]
+            result_options["selected_notes"] = [note_lookup[k] for k in selected_note_ids]
         warning = "规划模型未启用或未配置，已使用本机工程模板。"
         result = None
 
@@ -6738,8 +7612,9 @@ class CoreService:
             with self.desk.lock:
                 self._ensure_task_access(pid)
                 latest = self.view(pid)
-                _check_include_revisions({c["id"]: c for c in latest["cards"]}, d,
-                                         require_personal=self.pmic_only)
+                latest_cards = {c["id"]: c for c in latest["cards"]}
+                _check_include_revisions(latest_cards, d, require_personal=self.pmic_only)
+                self._check_model_visibility(pid, latest_cards, [*visible, *notes])
                 if problems := source_blockers(latest):
                     raise Conflict(problems[0])
                 if self.pmic_only and core_collab.private_arch_text(prompt, self._project_arch_paths(pid)):
@@ -6784,12 +7659,16 @@ class CoreService:
             proposal = _template_plan(rows=rows, intent=intent, flow=flow, **inputs)
             result = _plan_result(proposal, cards, basis, "template", "本机工程模板",
                                   warning, **result_options)
+            if self.pmic_only and _is_arch_reevaluation(intent):
+                _check_pmic_plan_scope(result["plan"], intent, flow, current, tweak, requested_flow=requested_flow)
             self._protect_material(result)
         if self.pmic_only:
             plan = result["plan"]
             plan.update(sources)
             draft = d.get("current")
             target = draft.get("deliveryTarget") if isinstance(draft, dict) else None
+            if _is_arch_reevaluation(intent) and plan.get("taskTier") == "system":
+                target = "architecture"
             intent = "\n".join(_pmic_tier_query(s) for s in (idea, tweak, current.get("task", ""), plan["task"]))
             if plan["flow"] == "distill":
                 target = "cards"
@@ -6893,6 +7772,119 @@ class CoreService:
         need(d.get("flow") != "distill", "整理意见不读取工程目录。")
         return core_sysread.authorize(d["systemRoots"], protected=(self.desk.root, self.store.root))
 
+    def _restricted_skill_ids(self, codes):
+        if not self.pmic_only:
+            return set()
+        restricted = {s["id"] for s in self.skills.summaries() if _local_card(s, codes)}
+        retired_fn = getattr(self.skills, "retired_provenance", None)
+        if retired_fn is not None:
+            restricted.update(
+                sid for sid, tags in retired_fn().items()
+                if _local_card(dict(provenanceTags=tags), codes)
+            )
+        return restricted
+
+    def _steps_skill_provenance(self, steps):
+        if not self.pmic_only:
+            return []
+        sids = set()
+        inline_docs = []
+        for step in (steps or ()):
+            for s in step.get("coreSkills", ()):
+                if isinstance(s, dict):
+                    if s.get("id"):
+                        sids.add(s["id"])
+                    inline_docs.append(str(s.get("name", "")))
+                    inline_docs.append(str(s.get("description", "")))
+            for p in step.get("corePreloads", ()):
+                if isinstance(p, dict):
+                    inline_docs.append(str(p.get("name", "")))
+                    inline_docs.append(str(p.get("body", "")))
+        found = []
+        if inline_docs and hasattr(core_skills, "_bundle_visibility"):
+            found.extend(core_skills._bundle_visibility({"markdown": "\n".join(inline_docs)}, {}, tolerant=True))
+        if sids:
+            prov_fn = getattr(self.skills, "provenance_for_ids", None)
+            if prov_fn is not None:
+                found.extend(prov_fn(sids))
+            else:
+                found.extend(
+                    t for s in self.skills.summaries() if s["id"] in sids for t in s.get("provenanceTags", ())
+                )
+        return core_store._visibility_markers(found)
+
+    def _runs_skill_provenance(self, run_ids):
+        if not self.pmic_only:
+            return []
+        steps = [
+            self.desk.rows[tid]
+            for rid in (run_ids or ())
+            for tid in self.desk._core_groups.get(rid, ())
+            if tid in self.desk.rows
+        ]
+        return self._steps_skill_provenance(steps)
+
+    def _run_closure_skill_provenance(self, pid, run_id, *, fallback_steps=()):
+        if not self.pmic_only:
+            return []
+        if run_id:
+            visited, parent_revs, _, _ = self._run_citation_closure(pid, run_id)
+            return core_store._visibility_markers(
+                self._runs_skill_provenance(visited),
+                self._arch_skill_provenance(pid, parent_revs),
+            )
+        return self._steps_skill_provenance(fallback_steps)
+
+    def _arch_skill_provenance(self, pid, arch_revs, *, versions=None):
+        if not self.pmic_only or not arch_revs:
+            return []
+        if versions is None:
+            with self.store._open() as db:
+                if not core_store._architectures_exist(db):
+                    return []
+            versions = self.store.list_architectures(pid, include_refs=True)
+        if not versions:
+            return []
+        with self.store._open() as db:
+            arch_rows = list(db.execute(
+                "SELECT rev,source_key,title,markdown FROM project_architectures WHERE project_id=?",
+                (pid,),
+            )) if core_store._architectures_exist(db) else []
+        by_rev = {v["rev"]: v for v in versions}
+        bases = {
+            row["rev"]: int(row["source_key"].split("|")[1])
+            for row in arch_rows if row["source_key"].startswith(_MANUAL_ARCH_BASE)
+            and row["source_key"].split("|")[1].isdigit()
+        }
+        doc_citations = {
+            row["rev"]: tuple(_arch_revisions(f"{row['title']}\n{row['markdown']}", {}))
+            for row in arch_rows
+        }
+        goal_citations = self._goal_citations(pid)
+        queue = [r for r in arch_revs if r in by_rev]
+        seen = set(queue)
+        run_ids = set()
+        while queue:
+            cur = queue.pop(0)
+            v = by_rev[cur]
+            if v.get("runId"):
+                visited, p_revs, _, _ = self._run_citation_closure(pid, v["runId"], goal_citations=goal_citations)
+                run_ids.update(visited)
+                parents = list(p_revs)
+            else:
+                parents = []
+            adopted = (v.get("reason") or "").startswith("采纳团队共享信号流图 ")
+            if v.get("runId") or adopted:
+                parents.extend(goal_citations(v.get("goalRev")))
+            parents.extend(doc_citations.get(cur, ()))
+            if cur in bases:
+                parents.append(bases[cur])
+            for p in parents:
+                if p < cur and p in by_rev and p not in seen:
+                    seen.add(p)
+                    queue.append(p)
+        return self._runs_skill_provenance(run_ids)
+
     def _load_skill(self, task, name, ref=""):
         with self.desk.lock:
             actual = self.desk.rows.get(task["id"])
@@ -6900,14 +7892,30 @@ class CoreService:
                   "技能读取任务已经变化。")
             self._ensure_task_access(actual["coreProject"])
             skill = core_agent.frozen_skill(actual, name, ref)
+            if self.pmic_only:
+                _, codes = self._project_pdk_guard(actual["coreProject"])
+                unresolved_fn = getattr(self.skills, "has_unresolved_ids", None)
+                fresh(
+                    skill["id"] not in self._restricted_skill_ids(codes)
+                    and not (unresolved_fn is not None and unresolved_fn((skill["id"],))),
+                    "技能含仅本机工艺资料，禁止外发。",
+                )
             text = self.skills.load(skill["id"], skill["rev"], ref)
         return self._protect_material(text)[:core_agent.MAX_SKILL_CHARS]
 
-    def _skill_bindings(self, spec, roles):
+    def _skill_bindings(self, spec, roles, *, local_codes=None):
         if spec.get("flow") == "distill":
             return {}
         excluded = set(spec.get("excludeSkills", []))
-        enabled, preloads = self.skills.preload_snapshot(spec.get("preloadSkills", []), roles, excluded)
+        kwargs = {}
+        if self.pmic_only:
+            if local_codes is None:
+                _, local_codes = self._project_pdk_guard(spec.get("projectId", ""))
+            if "reject" in inspect.signature(self.skills.preload_snapshot).parameters:
+                kwargs["reject"] = lambda s: _local_card(s, local_codes)
+            else:
+                excluded.update(self._restricted_skill_ids(local_codes))
+        enabled, preloads = self.skills.preload_snapshot(spec.get("preloadSkills", []), roles, excluded, **kwargs)
         bindings = {}
         for worker in roles:
             available = [{k: s[k] for k in ("id", "name", "rev", "description", "refFiles")}
@@ -6943,7 +7951,7 @@ class CoreService:
             task += "\n" + subtask_text
         blocks, matches, by_signal, fallback = {}, [], [], []
         signal_owners = collections.defaultdict(set)
-        for block in _onchip_blocks(topology.get("blocks")):
+        for block in _onchip_blocks(topology.get("blocks"), pmic_only=self.pmic_only):
             key, name = _topology_text(block.get("id"), 48), _topology_text(block.get("name"))
             summary = _topology_text(block.get("summary"), 240)
             blocks[key] = name
@@ -7053,6 +8061,8 @@ class CoreService:
             return
         scoped = flow == "design" and (task_tier in ("module", "subblock_opt")
                                        or (not task_tier and bool((pin or {}).get("coreBlockId"))))
+        if re.search(r"(?m)^[ \t]*综合历版架构全量重评。", task_text):
+            task_text += "\n" + view["project"].get("goal", "")
         revisions = _arch_revisions(task_text, pin)
         if blockers is None:
             blockers = []
@@ -7070,6 +8080,7 @@ class CoreService:
             blockers.append("反哺经验卡仅限本机，请重新核对交付。")
             return
         cited_runs, bad_material = self._cited_runs(pid, task_text, drill=drill, check_materials=True)
+        goal_citations = self._goal_citations(pid, view) if cited_runs else None
         seen_runs = set(cited_runs)
         required_drills = {drill["runId"]} if drill else set()
         for run_id in cited_runs:
@@ -7080,15 +8091,18 @@ class CoreService:
                     return
                 continue
             first = self.desk.rows[ids[0]]
-            refs = [ref for key in ids
-                    for ref in (*core_jobs.refs(self.desk.rows[key]), *core_jobs.question_refs(self.desk.rows[key]))]
-            if first["coreProject"] != pid or self._private_references(pid, refs, local_codes, view["cards"]):
+            steps = [self.desk.rows[key] for key in ids]
+            refs = [ref for step in steps for ref in (*core_jobs.refs(step), *core_jobs.question_refs(step))]
+            if (first["coreProject"] != pid
+                    or self._private_references(pid, refs, local_codes, view["cards"])
+                    or _local_card(dict(provenanceTags=self._steps_skill_provenance(steps)), local_codes)):
                 blockers.append("反哺作业含仅限本机或不可用的依据，请重新核对交付。")
                 return
             parent_drill = first.get("coreSourceDrill")
             if parent_drill:
                 required_drills.add(parent_drill["runId"])
-            for sub_id, sub_bad in [self._cited_runs(pid, _arch_task_text(first), drill=parent_drill,
+            cited_text = _run_arch_text(steps)
+            for sub_id, sub_bad in [self._cited_runs(pid, cited_text, drill=parent_drill,
                                                      check_materials=True)]:
                 if sub_bad:
                     bad_material = True
@@ -7096,13 +8110,20 @@ class CoreService:
                     if next_run not in seen_runs:
                         seen_runs.add(next_run)
                         cited_runs.append(next_run)
-            for rev in _arch_revisions(_arch_task_text(first), _frozen_arch_source(first)):
+            for rev in _arch_revisions(cited_text, _frozen_arch_source(first)):
                 if rev not in revisions:
                     revisions.append(rev)
+            for step in steps:
+                for rev in goal_citations(step.get("coreGoalRev")):
+                    if rev not in revisions:
+                        revisions.append(rev)
         if bad_material:
             blockers.append("反哺图纸或沙盒含仅限本机或不可核验的依据，请重新核对交付。")
             return
-        if not scoped and not revisions:
+        # The project goal accompanies ordinary packets too. Its citations
+        # must not override an explicit pin or choose a module's baseline.
+        goal_revs = _arch_revisions(view["project"].get("goal", ""), {})
+        if not scoped and not revisions and not goal_revs:
             return
         versions = self.store.list_architectures(pid, include_refs=True)
         if not versions and (not revisions or (flow == "technical" and not pin)):
@@ -7110,6 +8131,12 @@ class CoreService:
             return
         available = {v["rev"] for v in versions}
         restricted = self._restricted_arch_revs(view, versions, local_codes)
+        for rev in goal_revs:
+            if rev in restricted:
+                blockers.append(f"项目目标引用的项目架构 V{rev} 仅限本机，禁止外发。请核对项目目标。")
+                return
+        if not scoped and not revisions:
+            return
         selected = None
         for rev in revisions or [versions[0]["rev"]]:
             if rev not in available:
@@ -7170,16 +8197,15 @@ class CoreService:
         with self.desk.lock:
             self._ensure_task_access(pid)
             view = self._live_view(pid, allow_unreadable=True)[0]
-            skills = self._skill_bindings(d, roles)
             target, local_codes = self._project_pdk_guard(pid)
+            skills = self._skill_bindings(d, roles, local_codes=local_codes)
             pdk_options = _context_options(target, local_codes) if self.pmic_only else {}
             blockers = []
             sources = _task_sources(d) if self.pmic_only else {}
             pin = _arch_pin(sources, task_tier)
             drill = sources.get("sourceDrill")
             paths = self._project_arch_paths(pid)
-            text = "\n".join([task, accept, *(s[k] for s in planned[1:] if s["phase"] == "work" and "subtask" in s
-                                              for k in ("subtask", "goal"))])
+            text = "\n".join([task, accept, *(s[k] for s in planned for k in ("subtask", "goal") if s.get(k))])
             bound_arch = self._module_architecture(view, flow, task_tier, local_codes, text, blockers=blockers,
                                                     pin=pin, drill=drill, extra_paths=paths)
             warnings, digests = [], {}
@@ -7273,6 +8299,7 @@ class CoreService:
         models = self.router.snapshot(synthetic=self.desk.custom_executor)
         if models["error"]:
             blockers.append(models["error"])
+        packet_options = []
         for i, step in enumerate(planned):
             worker, stage, goal = step["worker"], step["phase"], step["goal"]
             step_subtask = step.get("subtask", "")
@@ -7303,7 +8330,11 @@ class CoreService:
                         bound_arch, task, subtask, pin=pin, extra_paths=paths)
                 if contracts[subtask]:
                     context_options["architecture_contract"] = contracts[subtask]
-            pack = _step_context(view, context_options, arch_pin=pin)
+            packet_options.append(context_options)
+        packets = _build_packets(view, packet_options, arch_pin=pin)
+        for step, pack in zip(planned, packets, strict=True):
+            worker, stage, goal = step["worker"], step["phase"], step["goal"]
+            step_subtask = step.get("subtask", "")
             if self.pmic_only and core_collab.private_arch_text(pack["text"], paths):
                 blockers.append(_ARCH_PRIVATE)
                 pack["text"] = ""
@@ -7659,14 +8690,14 @@ class CoreService:
         pin = _frozen_arch_source(t)
         paths = self._project_arch_paths(pid)
         arch = self._module_architecture(view, t.get("coreFlow"), t.get("coreTaskTier"), local_codes,
-                                         _arch_task_text(t), blockers=blockers, pin=pin, extra_paths=paths,
+                                         _run_arch_text(members), blockers=blockers, pin=pin, extra_paths=paths,
                                          drill=t.get("coreSourceDrill"))
         if blockers:
             raise Conflict(blockers[0])
         drawing = self._describe_basis(self._drawing(pid, t["coreBasis"]))[0] if t.get("coreBasis") else ""
         system_contract = (_system_architecture_contract(arch, pin)
                            if arch and t.get("coreTaskTier") == "system" else "")
-        rebuilt = {}
+        rebuilt, requests = {}, []
         for i, m in enumerate(members):
             if m["id"] not in affected:
                 continue
@@ -7720,12 +8751,18 @@ class CoreService:
             )
             if contract:
                 options["architecture_contract"] = contract
-            pack = _step_context(view, options, expand_budget=True, arch_pin=pin)
-            need(not _private_arch_material([task, subtask, m["goal"], pack["text"]], paths), _ARCH_PRIVATE)
+            requests.append((m, options))
+        retained = {r["id"] for m in members if m["id"] not in affected
+                    for r in (*core_jobs.refs(m), *core_jobs.question_refs(m))}
+        packets = _build_packets(view, [options for _, options in requests], expand_budget=True,
+                                 arch_pin=pin, retained=retained)
+        for (m, options), pack in zip(requests, packets, strict=True):
+            need(not _private_arch_material([options["task"], options["subtask"], m["goal"], pack["text"]], paths),
+                 _ARCH_PRIVATE)
             need(not pack["blockers"], pack["blockers"][0] if pack["blockers"] else "")
             rebuilt[m["id"]] = self._protect_material(pack)
         selected = {c["id"] for pack in rebuilt.values() for c in pack["selected"]}
-        selected.update(r["id"] for m in members if m["id"] not in affected for r in core_jobs.refs(m))
+        selected.update(retained)
         need(len(selected) <= 64, "本轮涉及超过 64 个知识条目，请按交付物拆分。")
         return rebuilt
 
@@ -7793,9 +8830,13 @@ class CoreService:
             # must never be silently re-pinned to a goal or card version it did not use.
             if len(affected) != len(members):
                 visible = {key: c for key, c in lookup.items() if not _local_card(c, local_codes)}
+                by_code = core_store.checklist_index(view["cards"])
+                history = self._pin_history(pid, (r for m in members if m["id"] not in affected
+                                                  for r in core_jobs.refs(m)), lookup)
                 for m in members:
                     if m["id"] not in affected:
-                        if reason := _context_reason(m, view, visible):
+                        if reason := _context_reason(m, view, visible, by_code=by_code, frozen=history,
+                                                     local_codes=local_codes):
                             raise Conflict(f"第 {m['coreStep']} 步的交付不能复用，{reason}。请按最新依据重新派工。")
             rebuilt = self._refresh_contexts(t, members, affected, view, lookup, target, local_codes)
 
@@ -7840,32 +8881,56 @@ class CoreService:
 
             return dict(ok=True, ids=self.desk.change(commit, receipt=receipt))
 
-    def _refs_for(self, t, view, check_basis=None):
+    def _refs_for(self, t, view, check_basis=None, *, card=None):
         if not t.get("coreProject"):
             return []
         lookup = {c["id"]: c for c in view["cards"]}
+        by_code = core_store.checklist_index(view["cards"]) if self.pmic_only else None
+        members = self.desk.members(t)
+        codes, history = (), {}
+        if self.pmic_only:
+            pid = t["coreProject"]
+            _, codes = self._project_pdk_guard(pid)
+            all_pins = [r for m in members for r in (*core_jobs.refs(m), *core_jobs.question_refs(m))]
+            history = self._pin_history(pid, all_pins, lookup)
+            fresh(not self._private_references(pid, all_pins, codes, heads=lookup, history=history,
+                                               by_code=by_code), "来源任务的依据仅限本机或不可用，请先复核。")
+            fresh(None not in _run_pins(members).values(), "来源任务引用了互相冲突的版次，请先复核。")
         check_basis = check_basis or self._basis_check(view["project"]["id"])
         refs = {}
-        for member in self.desk.members(t):
-            reason = _context_reason(member, view, lookup) or check_basis(member)
+        for member in members:
+            pins = core_jobs.refs(member)
+            if self.pmic_only and card is not None:
+                # Preserve every current input in the receipt, even if the worker
+                # can later operate independently of an unrelated module.
+                pins.extend(core_jobs.question_refs(member))
+                relevant = _worker_refs(pins, card, lookup, history)
+                pins = [r for r in pins if r in relevant or lookup[r["id"]]["rev"] == r["rev"]
+                        or ((final := core_store.pinned_successor(r, lookup[r["id"]], by_code))
+                            and final["state"] == "active" and not final["stale"])]
+            reason = _context_reason(member, view, lookup, by_code=by_code, refs=pins,
+                                     frozen=history, local_codes=codes) or check_basis(member)
             fresh(not reason, "来源任务的依据已变化。请先按当前版本复核。")
-            for r in core_jobs.refs(member):
-                card = lookup[r["id"]]
+            for r in pins:
+                source = lookup[r["id"]]
                 # 手动随包授权仅限本轮。仍须核对本人卡版次，但不让项目草稿继承私人依赖。
-                if self.pmic_only and (card["library"] != "project" or card["projectId"] != t["coreProject"]):
+                if self.pmic_only and (source["library"] != "project" or source["projectId"] != t["coreProject"]):
                     continue
-                if card["state"] == "active":
-                    refs[r["id"]] = r
+                successor = core_store.pinned_successor(r, source, by_code)
+                if source["state"] == "active" or (successor and successor["state"] == "active"):
+                    refs[r["id"]] = dict(id=r["id"], rev=r["rev"])
         return list(refs.values())
 
     def get_architecture(self, pid, rev=None):
         with self.desk.lock:
             data = self.store.get_architecture(pid, rev, include_refs=True, include_blocks=self.pmic_only)
             if data["architecture"]:
-                data["architecture"]["topology"] = _clean_onchip_topology(data["architecture"]["topology"])
+                data["architecture"]["topology"] = _clean_onchip_topology(
+                    data["architecture"]["topology"], pmic_only=self.pmic_only)
                 view = self.view(pid)
                 check_basis = self._basis_check(pid)
-                restricted = (self._restricted_arch_revs(view, data["versions"], self._project_pdk_guard(pid)[1])
+                _, local_codes = self._project_pdk_guard(pid)
+                restricted = (self._restricted_arch_revs(view, data["versions"], local_codes)
                               if self.pmic_only else set())
                 runs = (self._runs(view, check_basis, restricted_revs=restricted)
                         if any(v["runId"] for v in data["versions"]) else ())
@@ -7875,7 +8940,7 @@ class CoreService:
                 if data["architecture"]["rev"] in restricted:
                     data["architecture"]["localOnly"] = True
                 self._architecture_updates(view, data["versions"], data["architecture"],
-                                           runs=runs, check_basis=check_basis)
+                                           runs=runs, check_basis=check_basis, local_codes=local_codes)
                 if self.pmic_only:
                     self._mark_engineering_verified(view, data["versions"], data["architecture"], runs=runs)
             return self._protect_material(dict(ok=True, **data))
@@ -7894,7 +8959,7 @@ class CoreService:
             fresh(shared and at and str(shared.get("at", "")) == at, "团队架构已更新，请重新核对。")
             project = self.store.view(pid)["project"]
             markdown = core_store._text(shared["markdown"], 512000, "架构正文", required=True, keep=True)
-            topology = _clean_onchip_topology(shared["topology"])
+            topology = _clean_onchip_topology(shared["topology"], pmic_only=self.pmic_only)
             core_collab._check_shared_topology(topology, pmic_only=self.pmic_only)
             risks = list(shared.get("openRisks") or [])
             reason = f"采纳团队共享信号流图 V{shared['rev']} · {shared.get('authorName') or '团队成员'} · 待复核"
@@ -7917,6 +8982,7 @@ class CoreService:
             goal = project["goal"]
             fields = ["saveArchitecture", pid, d.get("title"), markdown, d.get("topology"), d.get("reason", "")]
             inherited = {}
+            fallback = d.get("topology")
             base_rev = d.get("baseRev")
             if base_rev not in (None, ""):
                 core_store._revision(base_rev)
@@ -7927,12 +8993,15 @@ class CoreService:
                 inherited = dict(goal_rev=base["goalRev"], refs=pins, open_risks=base["openRisks"],
                                  run_id=base.get("runId") or "")
                 if self.pmic_only:
+                    if not any(_onchip_blocks((fallback or {}).get("blocks"))) and any(
+                            _onchip_blocks(base["topology"].get("blocks"))):
+                        fallback = base["topology"]
                     # The request UUID keeps separate edits of the same base distinct.
                     inherited["source_key"] = f"{_MANUAL_ARCH_BASE}{base_rev}|{core_store._request_id(d.get('requestId'))}"
                 goal = _goal_at_revision(view, base["goalRev"])
                 fields.append(base_rev)
             topology = parse_or_synthesize_topology(markdown, goal, project["name"],
-                                                    fallback=d.get("topology"), pmic_only=self.pmic_only)
+                                                    fallback=fallback, pmic_only=self.pmic_only)
             if base_rev not in (None, "") and base.get("drawingBasis"):
                 topology["drawingBasis"] = base["drawingBasis"]
             self._check_arch_material(pid, [d.get("title"), markdown, topology, d.get("reason")])
@@ -7984,15 +9053,23 @@ class CoreService:
         refs = {}
         stale_reasons = []
         risks = []
-        if self.pmic_only and (parents := self._run_arch_revs(pid, run_id)):
+        if self.pmic_only and (parents := self._run_arch_revs(pid, run_id, view=view)):
             # Preserve the original digest for inherited pins. A newer direct revision
             # can supersede a pin below without removing the parent edge on the run.
             for origin in reversed(self.store.list_architectures(pid, include_refs=True)):
                 if origin["rev"] in parents:
                     refs.update((r["id"], r) for r in origin["refs"]
                                 if lookup.get(r["id"], {}).get("projectId") == pid)
+        by_code = core_store.checklist_index(view["cards"]) if self.pmic_only else None
+        visible = lookup
+        codes, history = (), {}
+        if self.pmic_only:
+            _, codes = self._project_pdk_guard(pid)
+            history = self._pin_history(pid, (r for m in members for r in core_jobs.refs(m)), lookup)
+            visible = {k: c for k, c in lookup.items() if not _local_card(c, codes)}
         for m in members:
-            for why in (_context_reason(m, view, lookup), check_basis(m)):
+            for why in (_context_reason(m, view, visible, by_code=by_code, frozen=history,
+                                        local_codes=codes), check_basis(m)):
                 if why:
                     stale_reasons.append(why)
             if m.get("staleSource"):
@@ -8123,29 +9200,46 @@ class CoreService:
                 arch = self.store.get_architecture(pid, rev)["architecture"]
                 rev = arch["rev"]
                 origins.add(rev)
+                if self.pmic_only:
+                    origins.update(r for r in _arch_revisions(f"{arch['title']}\n{arch['markdown']}", {}) if r <= rev)
                 refs.extend(arch.get("refs", ()))
+            if self.pmic_only:
+                origins.update(_arch_revisions(f"{label}\n{text}", {}))
             invalid_run = False
+            skill_prov = []
             if job_id:
                 task = self.desk.rows.get(job_id)
                 need(task and task.get("coreProject") == pid, "只能选取本项目的工作成果。")
                 if self.pmic_only and task.get("coreRun"):
-                    _, parent_revs, closure_refs, invalid_run = self._run_citation_closure(pid, task["coreRun"])
+                    visited_runs, parent_revs, closure_refs, invalid_run = self._run_citation_closure(pid, task["coreRun"])
                     origins.update(parent_revs)
                     refs.extend(closure_refs)
+                    skill_prov.extend(self._runs_skill_provenance(visited_runs))
                 else:
-                    for member in self.desk.members(task) if self.pmic_only else [task]:
+                    steps_for_job = self.desk.members(task) if self.pmic_only else [task]
+                    for member in steps_for_job:
                         refs.extend(core_jobs.refs(member))
                         refs.extend(core_jobs.question_refs(member))
+                    skill_prov.extend(self._steps_skill_provenance(steps_for_job))
                 if job_version is not None:
                     history = self.desk.detail(job_id)["history"]
                     need(any(e.get("kind") == "result" and e.get("version") == job_version for e in history),
                          "未找到所选工作卡的交付版本，请重新核对。")
+            if self.pmic_only and origins:
+                skill_prov.extend(self._arch_skill_provenance(pid, origins))
+            skill_prov = core_store._visibility_markers(skill_prov)
             sources = []
             offline = (invalid_run or target.upper() in codes
+                       or (self.pmic_only and _local_card(dict(provenanceTags=skill_prov), codes))
                        or self._private_references(pid, refs, codes, sources=sources))
             if self.pmic_only and origins and not offline:
+                live_view = self.view(pid)
                 versions = self.store.list_architectures(pid, include_refs=True)
-                offline = bool(origins & self._restricted_arch_revs(self.store.view(pid), versions, codes))
+                closure_refs = self._architecture_closure_refs(pid, arch_revs=origins, view=live_view)
+                offline = (
+                    bool(origins & self._restricted_arch_revs(live_view, versions, codes))
+                    or self._private_references(pid, closure_refs, codes, cards=live_view["cards"])
+                )
             pending = self._inflight_distill.get(key)
             if pending is None:
                 ready = threading.Event()
@@ -8170,9 +9264,18 @@ class CoreService:
             with self.desk.lock:
                 self._ensure_task_access(pid)
                 self._protect_material([drafts, engine])
+                provenance_markers = list(skill_prov)
+                if self.pmic_only and (origins or refs):
+                    live = self.view(pid)
+                    closure_refs = [*refs, *self._architecture_closure_refs(pid, arch_revs=origins, view=live)]
+                    provenance_markers = core_store._visibility_markers(
+                        provenance_markers,
+                        self._provenance_markers_for_refs(pid, closure_refs, view=live),
+                    )
                 return self._protect_material(self.store.batch_capture_drafts(
                     pid, drafts, request,
                     distillation=dict(fingerprint=fingerprint, source=source, engine=engine),
+                    **({"_provenance_tags": provenance_markers} if provenance_markers else {}),
                 ))
         finally:
             with self.desk.lock:
@@ -8231,13 +9334,20 @@ class CoreService:
             self._protect_material(cards)
             need(not core_export._private_material(cards), "知识卡片中含私有资料。")
             view, check_basis = self._live_view(pid)
-            refs = self._refs_for(task, view, check_basis)
-            for key, card in missing:
+            prepared = [(key, card, self._refs_for(task, view, check_basis, card=card)) for key, card in missing]
+            arch_markers = []
+            if self.pmic_only and task.get("coreRun"):
+                arch_refs = self._architecture_closure_refs(pid, run_ids=(task["coreRun"],), view=view)
+                arch_markers = core_store._visibility_markers(
+                    self._provenance_markers_for_refs(pid, arch_refs, view=view),
+                    self._run_closure_skill_provenance(pid, task["coreRun"], fallback_steps=self.desk.members(task)),
+                )
+            for key, card, refs in prepared:
                 request = uuid.uuid5(uuid.NAMESPACE_URL, f"aw.local.core.draft.{pid}.{key}")
                 receipts.append(self.store.candidate(dict(
                     card, projectId=pid, requestId=request.hex, refs=refs, sourceKey=key,
                     source=f"工作卡 {tid} · 成果 V{ver} · 小型知识卡片（待核）\n完整结果 SHA-256 {sha}",
-                )))
+                ), **({"_provenance_tags": arch_markers} if arch_markers else {})))
         self.failures.get(pid, {}).pop(tid, None)
         return receipts
 
@@ -8262,11 +9372,19 @@ class CoreService:
                 receipts = self._collect_cards(t)
                 return dict(receipts[0], count=len(receipts), cards=receipts)
             candidate = self.normalizer(detail, version=version, excerpt=excerpt)
-            refs = self._refs_for(t, data, check_basis)
+            refs = self._refs_for(t, data, check_basis, card=candidate)
+            arch_markers = []
+            if self.pmic_only and t.get("coreRun"):
+                arch_refs = self._architecture_closure_refs(pid, run_ids=(t["coreRun"],), view=data)
+                arch_markers = core_store._visibility_markers(
+                    self._provenance_markers_for_refs(pid, arch_refs, view=data),
+                    self._run_closure_skill_provenance(pid, t["coreRun"], fallback_steps=self.desk.members(t)),
+                )
             request = uuid.uuid5(
                 uuid.NAMESPACE_URL, "aw.local.core.draft." + pid + "." + candidate["sourceKey"]
             )
-            result = self.store.candidate(dict(candidate, projectId=pid, requestId=str(request), refs=refs))
+            result = self.store.candidate(dict(candidate, projectId=pid, requestId=str(request), refs=refs),
+                                          **({"_provenance_tags": arch_markers} if arch_markers else {}))
             self.failures.get(pid, {}).pop(tid, None)
             return result
 
@@ -8463,14 +9581,37 @@ class CoreService:
 
     def history(self, pid, key):
         with self.desk.lock:
-            data, check_basis = self._live_view(pid)
+            history = {}
+            data, check_basis = self._live_view(pid, history_out=history)
             old = self.store.history(pid, key)
             latest = next(c for c in data["cards"] if c["id"] == key)
             old[-1] = copy.deepcopy(latest)
             # Non-authoritative notes can feed a derived proposal without becoming approved references.
             graph = copy.deepcopy(data)
+            heads = {c["id"]: c for c in data["cards"]}
+            by_code = core_store.checklist_index(heads.values()) if self.pmic_only else None
+            workers = collections.defaultdict(list)
+
+            def impacted_pins(refs, worker=None):
+                for ref in _worker_refs(refs, worker, heads, history):
+                    successor = core_store.pinned_successor(ref, heads.get(ref["id"]), by_code)
+                    if successor and successor["state"] == "active":
+                        yield dict(id=successor["id"], rev=successor["rev"])
+                    else:
+                        yield ref
+
             for c in graph["cards"]:
                 if c["origin"] != "worker" or c.get("revalidatedRev"):
+                    continue
+                if self.pmic_only:
+                    job = c.get("sourceJob") or _card_source_job(c)
+                    run_id = self.desk.rows.get(job, {}).get("coreRun", job)
+                    if run_id and c["state"] != "retired":
+                        workers[run_id].append(c)
+                    effective = {r["id"]: r for r in c.get("effectiveRefs", c["refs"])}
+                    for ref in impacted_pins(self._origin_pins(c, pid), c):
+                        effective.setdefault(ref["id"], ref)
+                    c["effectiveRefs"] = list(effective.values())
                     continue
                 origin = c.get("sourceKey", "").split("|")
                 t = self.desk.rows.get(origin[1]) if len(origin) == 5 else None
@@ -8481,11 +9622,15 @@ class CoreService:
                             if ref["id"] not in seen:
                                 c["refs"].append(ref)
                                 seen.add(ref["id"])
-            routes = core_context.impact(graph, key)
+            routes = core_context.impact(graph, key, pmic_only=self.pmic_only)
             derived = {row["id"] for row in routes}
             affected = []
             for run in self._runs(data, check_basis):
-                found = [c for step in run["steps"] for c in core_jobs.refs(step) if c["id"] in derived | {key}]
+                refs = [r for step in run["steps"] for r in core_jobs.refs(step)]
+                if self.pmic_only:
+                    scopes = workers.get(run["id"], [None]) if run.get("deliveryTarget") == "cards" else [None]
+                    refs = [r for worker in scopes for r in impacted_pins(refs, worker)]
+                found = [c for c in refs if c["id"] in derived | {key}]
                 if found:
                     affected.append(
                         dict(
@@ -8728,6 +9873,8 @@ class CoreService:
                     receipt = self.store.archive_and_delete_project(
                         pid, **fields, extra_stats=counts, stale_ids=stale, guard=freeze if note else self._protect_material,
                         strip_tags=_BASELINE_MARKERS if self.pmic_only else (),
+                        _local_ids={c["id"] for c in data["cards"] if c.get("localOnly")},
+                        _visibility={c["id"]: c["provenanceTags"] for c in data["cards"] if c.get("provenanceTags")},
                     )
                 except BaseException:
                     if was_paused is not None:
@@ -8816,9 +9963,30 @@ class CoreService:
                     d["proposal"] = d.pop("sketch")
             if type(d.get("proposal")) is dict:
                 d["proposal"] = design_gate._local_proposal(d["proposal"])
+        collab_kw = {}
         if self.pmic_only and action in ("shareCard", "collabShareCard", "proposeCard", "collabProposeCard",
                                          "supplementCardProposal", "decideCardProposal"):
+            need("provenanceTags" not in d, "协同操作含未授权字段。")
             with self.desk.lock:
+                if "convertFrom" in d and action in ("proposeCard", "collabProposeCard"):
+                    orig_rid = core_store._request_id(d.get("requestId"))
+                    orig_fp = hashlib.sha256(core_collab.peer.wire(d)).hexdigest()
+                    with self.store._open() as db:
+                        if db is not None and (prior_ans := self.store._receipt(db, orig_rid, orig_fp)) is not None:
+                            return prior_ans
+                    d = d.copy()
+                    cards_view = self.view(pid)["cards"]
+                    raw_cf = d.pop("convertFrom")
+                    need(not self._conversion_private(pid, raw_cf, cards_view), _LOCAL_SHARE_ERROR)
+                    cf_pin = core_store._conversion_pin(raw_cf, pid)
+                    cf_src = core_store._conversion_card(cf_pin, cards_view)
+                    cf_prov = [
+                        m for m in core_store._visibility_markers(cf_src["tags"], cf_src.get("provenanceTags"))
+                        if m != "NDA:仅本机"
+                    ]
+                    collab_kw["_fingerprint"] = orig_fp
+                    if cf_prov:
+                        collab_kw["_provenance_tags"] = cf_prov
                 for key in ("card", "mergedCard", "proposal"):
                     card = d.get(key)
                     if isinstance(card, dict):
@@ -8828,10 +9996,19 @@ class CoreService:
                 if action in ("shareCard", "collabShareCard"):
                     target = d.get("id") or target
                 if target:
-                    head = next((c for c in self.store.view(pid)["cards"] if c["id"] == target), None)
+                    heads = {c["id"]: c for c in self.view(pid)["cards"]}
+                    head = heads.get(target)
                     need(not head or not self.is_local_only_card(pid, head), _LOCAL_SHARE_ERROR)
+                    if "explicitRefIds" in d:
+                        need(head and (head.get("origin") == "worker" or "autoRefs" in head),
+                             "仅工作卡可手动确认自动引用。")
+                        core_store._explicit_ref_ids(d["explicitRefIds"], head.get("decoupledRefs", ()))
+                    if head and pid in self.collab.rooms:
+                        refs = [*head["refs"], *self._origin_pins(head, pid)]
+                        fresh(not _unshared_checklist(refs, heads, core_store.checklist_index(heads.values())),
+                              _UNSHARED_CHECKLIST)
         if action in core_collab.ACTIONS:
-            return self.collab.operate(d)
+            return self.collab.operate(d, **collab_kw) if collab_kw else self.collab.operate(d)
         if action in ("saveModelRouting", "setModelRouting"):
             fields = {"action", "routing", "expectedRouting"}
             if self.pmic_only:
@@ -8889,6 +10066,8 @@ class CoreService:
                     pid, d.get("cardId"), target_library=d.get("targetLibrary"),
                     request_id=d.get("requestId"), stale_ids=stale, source_rev=d.get("sourceRev"),
                     strip_tags=_BASELINE_MARKERS if self.pmic_only else (), check_personal_kind=check_copy,
+                    _local_ids={c["id"] for c in cards if c.get("localOnly")},
+                    _visibility=next((c.get("provenanceTags", ()) for c in cards if c["id"] == d.get("cardId")), ()),
                 ))
         if action == "restoreArchivedCard":
             with self.desk.lock:
@@ -8970,6 +10149,9 @@ class CoreService:
         with self.desk.lock:
             self._ensure_open(pid)
             revalidate = False
+            activation_tags = None
+            conversion = None
+            existing = None
             allow_peer_edit, author_name = False, ""
             if action in ("capture", "revise", "activate", "retire"):
                 need(pid, "请选择项目。")
@@ -8985,8 +10167,14 @@ class CoreService:
                 data = self.view(pid)
                 current = {c["id"]: c for c in data["cards"]}
                 existing = current.get(d.get("id")) if type(d.get("id")) is str else None
-                if self.pmic_only and action != "retire":
-                    self._prepare_pmic_card(d, existing)
+                if self.pmic_only and "convertFrom" in d:
+                    pin = core_store._conversion_pin(d["convertFrom"], pid)
+                    source = core_store._conversion_card(pin, data["cards"])
+                    conversion = d.copy(), core_store._visibility_markers(source["tags"], source.get("provenanceTags"))
+                    if self.is_local_only_card(pid, source):
+                        target_shared = bool(d.get("shared") or (existing and existing.get("shared")))
+                        need(not target_shared and action in ("capture", "revise"), _LOCAL_SHARE_ERROR)
+                        d["tags"] = _nda_tags(core_store._tags(d.get("tags", [])))
                 if (existing and action in ("revise", "retire") and existing.get("library", "project") == "project"
                         and (existing.get("shared") or existing.get("peerReadOnly"))
                         and getattr(self.collab, "can_edit_shared_card", lambda *_: False)(pid, existing)):
@@ -8996,17 +10184,24 @@ class CoreService:
                       "同事的共享卡为只读，请发起协同需求。")
                 if action != "retire":
                     need(type(d.get("refs", [])) is list, "知识引用应为列表。")
-                    for ref in d.get("refs", []):
+                    by_code = core_store.checklist_index(data["cards"]) if self.pmic_only else None
+                    inherited = existing["refs"] if existing else []
+                    refs = d.get("refs", inherited if self.pmic_only else [])
+                    for ref in refs:
                         need(type(ref) is dict and type(ref.get("id")) is str, "知识引用格式无效。")
-                        target = current.get(ref["id"])
-                        fresh(
-                            target
-                            and target["state"] == "active"
-                            and not target["stale"]
-                            and target["rev"] == ref.get("rev"),
-                            "选中的依据已经变化。请重新核对。",
-                        )
-                    if existing and existing["stale"]:
+                        if self.pmic_only and (ref not in inherited or ref["id"] in d.get("explicitRefIds", ())):
+                            fresh(_current_ref(ref, current, None), "选中的依据已经变化。请重新核对。")
+                    if self.pmic_only:
+                        activation_tags = self._prepare_pmic_card(d, existing, heads=current, by_code=by_code)
+                    for ref in refs:
+                        if (self.pmic_only and existing
+                                and (existing["origin"] == "worker" or "autoRefs" in existing)
+                                and ref in inherited
+                                and ref not in existing.get("effectiveRefs", inherited)):
+                            continue
+                        fresh(_current_ref(ref, current, by_code, inherited=self.pmic_only and ref in inherited),
+                              "选中的依据已经变化。请重新核对。")
+                    if existing and existing["stale"] and existing["staleReasons"] != [_PRIVATE_SOURCE]:
                         fresh(
                             action == "revise" and "refs" in d and existing["state"] != "retired",
                             "依据已失效。请通过重验修订核对来源并明确提交引用列表。",
@@ -9034,7 +10229,22 @@ class CoreService:
                         if audit["verdict"] == "conflict":
                             first = audit["conflicts"][0]
                             raise ValueError(f"与现行 {first['code']} 冲突，{first['issue']} {first['requiredDetail']}")
-            return self.store.change(d, revalidate=revalidate, allow_peer_edit=allow_peer_edit, author_name=author_name)
+            existing_prov = (
+                existing.get("provenanceTags")
+                if existing and action in ("revise", "activate", "retire") else None
+            )
+            prov_kw = {}
+            if existing_prov:
+                key_name = (
+                    "_projected_provenance"
+                    if "_projected_provenance" in inspect.signature(self.store.change).parameters
+                    else "_provenance_tags"
+                )
+                prov_kw[key_name] = existing_prov
+            return self.store.change(d, revalidate=revalidate, allow_peer_edit=allow_peer_edit, author_name=author_name,
+                                     **({"_conversion": conversion} if conversion is not None else {}),
+                                     **({"_activation_tags": activation_tags} if activation_tags is not None else {}),
+                                     **prov_kw)
 
     action = operate
 

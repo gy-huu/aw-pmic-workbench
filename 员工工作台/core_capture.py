@@ -1870,9 +1870,22 @@ def _external_json_cards(data):
             if isinstance(data.get(key), list):
                 return data[key]
         # The native continuation export puts only a directory in index.json.
-        # Use the final revision of each card in knowledge.json, never its prior text.
+        # Use the final revision of each card in knowledge.json, preserving any
+        # portable visibility markers recorded across its revision history.
         if data.get("schema") == "aw.core.export.v1" and isinstance(data.get("history"), dict):
-            return [rows[-1] for rows in data["history"].values() if isinstance(rows, list) and rows]
+            result = []
+            for rows in data["history"].values():
+                if not isinstance(rows, list) or not rows:
+                    continue
+                last = rows[-1]
+                if isinstance(last, dict):
+                    markers = sorted({m for r in rows if isinstance(r, dict) for m in _external_visibility(r)})
+                    if markers:
+                        last = dict(last, provenanceTags=markers)
+                result.append(last)
+            return result
+        if isinstance(data.get("title"), str) and isinstance(data.get("body"), str):
+            return [data]
     return []
 
 
@@ -1907,10 +1920,74 @@ def _external_chunks(text, limit, *, budget=None):
         start = end + (text[end:end + 1] == "\n")
 
 
-def _external_json_text(data, rows):
+def _external_visibility(row):
+    """Accept only portable policy markers, never history bodies or local identifiers."""
+    import core_demand
+    import core_store
+
+    if not isinstance(row, dict):
+        return []
+    history = row.get("history")
+    entries = [row]
+    if isinstance(history, list):
+        entries.extend(item for item in history if isinstance(item, dict))
+    elif isinstance(history, dict):
+        entries.extend(
+            item for rows in history.values() if isinstance(rows, list)
+            for item in rows if isinstance(item, dict)
+        )
+    markers = set()
+    for item in entries:
+        inherited = item.get("provenanceTags", [])
+        _need(type(inherited) is list, "存档的保密标记应为列表。")
+        direct = item.get("tags", [])
+        if item.get("localOnly") is True:
+            markers.add("NDA:仅本机")
+        labels = [*inherited, *(direct if isinstance(direct, list) else ())]
+        for marker in core_store._visibility_markers(t.strip() for t in labels if isinstance(t, str)):
+            if marker == "NDA:仅本机":
+                markers.add(marker)
+            else:
+                markers.add("PDK:" + core_demand._pdk_code(marker[4:]))
+    return sorted(markers)
+
+
+def _external_skill_visibility(skill):
+    """Native bundles claim their own references before the standalone card parser runs."""
+    markers = set(_external_visibility(skill))
+    refs = skill.get("references") if isinstance(skill, dict) else None
+    if isinstance(refs, dict):
+        for name, text in refs.items():
+            if not isinstance(name, str) or not name.casefold().endswith(".json") or not isinstance(text, str):
+                continue
+            try:
+                data = json.loads(text.lstrip("\ufeff"))
+            except json.JSONDecodeError:
+                continue  # Free-form reference text is also allowed.
+            except RecursionError:
+                raise ValueError("技能参考文件层次过深。") from None
+            markers.update(_external_visibility(data))
+            for row in _external_json_cards(data):
+                markers.update(_external_visibility(row))
+    return sorted(markers)
+
+
+def _external_json_documents(data, rows, local_only_codes):
+    """Group only policy-compatible excerpts. One archive can mix public and private cards."""
+    import core_context
+
+    groups = {}
+    for row in rows or [data]:
+        markers = _external_visibility(row)
+        if not core_context.is_local_only_card(dict(provenanceTags=markers), local_only_codes):
+            groups.setdefault(tuple(markers), []).append(row)
+    return [(_external_json_text(group), list(markers)) for markers, group in groups.items()]
+
+
+def _external_json_text(rows):
     """Never serialize sidecars, references, history, local metadata or withdrawn material."""
     blocks = []
-    for row in rows or [data]:
+    for row in rows:
         if isinstance(row, str):
             blocks.append(row)
             continue
@@ -1995,6 +2072,8 @@ def _external_card(row, origin, clean):
     tags = [clean(t) for t in tags[:24]] if isinstance(tags, list) else []
     card = dict(kind=kind, title=title[:160], body=body, scope=scope[:2000], source=source[:2000],
                 tags=list(dict.fromkeys(t[:40] for t in tags if t)), originFile=origin)
+    if markers := _external_visibility(row):
+        card["provenanceTags"] = markers
     if _external_needs_check(dict(row, **card)):
         card.update(needsCheck=True, reason=core_store.SPEC_CHECK_REASON)
     if row.get("aiGenerated") is True or row.get("origin") == "worker" or row.get("unverifiedWorkerDraft"):
@@ -2002,7 +2081,7 @@ def _external_card(row, origin, clean):
     return card
 
 
-def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=None):
+def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=None, local_only_codes=()):
     """Return (cards, skipped, source_docs) for an offline preview. No model or store writes."""
     import core_demand
     import core_export
@@ -2063,7 +2142,14 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
                 # Check decoded escapes and even omitted rows before previewing any part of the file.
                 check(json.dumps(data, ensure_ascii=False))
                 rows = _external_json_cards(data)
-                text = clean(_external_json_text(data, rows))
+                # A bundle may declare an additional policy for every entry.
+                # Keep it on both the inspected cards and the model excerpts.
+                if rows and isinstance(data, dict) and "provenanceTags" in data:
+                    markers = _external_visibility(dict(provenanceTags=data["provenanceTags"]))
+                    if markers:
+                        rows = [dict(row, provenanceTags=sorted(set(markers).union(_external_visibility(row))))
+                                if isinstance(row, dict) else dict(text=row, provenanceTags=markers) for row in rows]
+                documents = _external_json_documents(data, rows, local_only_codes)
             else:
                 parsed = parse_spec_document(name, raw)
                 check(parsed["text"])
@@ -2072,16 +2158,24 @@ def inspect_knowledge_entries(raw_entries, *, claimed_paths=(), public_cleaner=N
                     text = clean(_plain_spec_text(_spec_bytes(raw)))
                 else:
                     text = clean("\n".join(block["text"] for block in parsed["blocks"]))
-            if text and remaining and len(source_docs) < EXTERNAL_DOC_LIMIT:
-                heading = re.search(r"(?m)^#{1,6}[ \t]+(.+)$", text)
+                documents = [(text, [])]
+            for document, markers in documents:
+                if not remaining or len(source_docs) == EXTERNAL_DOC_LIMIT:
+                    break
+                if ext == ".json":
+                    document = clean(document)
+                if not document:
+                    continue
+                heading = re.search(r"(?m)^#{1,6}[ \t]+(.+)$", document)
                 title = (heading[1].strip() if heading else "") or posixpath.splitext(posixpath.basename(origin))[0]
                 title = clean(title[:160])[:160] or "外部文档"
-                for excerpt in _external_chunks(text, EXTERNAL_EXCERPT_CHARS, budget=remaining):
+                for excerpt in _external_chunks(document, EXTERNAL_EXCERPT_CHARS, budget=remaining):
                     excerpt = clean(excerpt)
                     if not excerpt:
                         continue
                     source_docs.append(dict(docId=f"DOC-{len(source_docs) + 1:02d}", title=title,
-                                            originFile=origin, chars=len(excerpt), excerpt=excerpt))
+                                            originFile=origin, chars=len(excerpt), excerpt=excerpt,
+                                            **({"provenanceTags": markers} if markers else {})))
                     remaining -= len(excerpt)
                     if not remaining or len(source_docs) == EXTERNAL_DOC_LIMIT:
                         break
