@@ -99,6 +99,23 @@ _ARCH_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS project_architectures_source
        ON project_architectures(project_id,source_key) WHERE source_key!=''""",
 )
+_MOD_ARCH_DDL = (
+    """CREATE TABLE IF NOT EXISTS project_module_architectures(
+        project_id TEXT NOT NULL REFERENCES projects(id), module_key TEXT NOT NULL,
+        rev INTEGER NOT NULL CHECK(rev>0), module_id TEXT NOT NULL, module_name TEXT NOT NULL,
+        sys_arch_rev INTEGER NOT NULL CHECK(sys_arch_rev>=0), title TEXT NOT NULL,
+        markdown TEXT NOT NULL, topology TEXT NOT NULL, charter TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('verified','needs_verify','needs_decision','manual')),
+        open_risks TEXT NOT NULL, source_key TEXT NOT NULL, run_id TEXT NOT NULL, job_id TEXT NOT NULL,
+        job_version INTEGER NOT NULL, goal_rev INTEGER NOT NULL, refs TEXT NOT NULL,
+        reason TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(project_id,module_key,rev))""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS project_module_architectures_source
+       ON project_module_architectures(project_id,module_key,source_key) WHERE source_key!=''""",
+    """CREATE TABLE IF NOT EXISTS project_architecture_demotions(
+        project_id TEXT NOT NULL REFERENCES projects(id), rev INTEGER NOT NULL CHECK(rev>0),
+        module_key TEXT NOT NULL, module_rev INTEGER NOT NULL CHECK(module_rev>0),
+        reason TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(project_id,rev))""",
+)
 _TOPOLOGY_FENCE = re.compile(r"```aw-topology\b(.*?)```", re.IGNORECASE | re.DOTALL)
 EXPORT_MAX_CARDS = 4096
 EXPORT_MAX_REVISIONS = 8192
@@ -401,7 +418,61 @@ def _ensure_architectures(db):
     _protect(db, "project_architectures")
 
 
-def _architecture_versions(db, pid, *, include_refs=False, include_latest=False, include_blocks=False):
+def _ensure_module_architectures(db):
+    for statement in _MOD_ARCH_DDL:
+        db.execute(statement)
+    for table in ("project_module_architectures", "project_architecture_demotions"):
+        _protect(db, table)
+
+
+def _arch_filter(db, include_demoted):
+    if include_demoted or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_architecture_demotions'"
+    ).fetchone():
+        return ""
+    return """ AND NOT EXISTS (SELECT 1 FROM project_architecture_demotions d
+               WHERE d.project_id=project_architectures.project_id AND d.rev=project_architectures.rev)"""
+
+
+def _module_versions(db, pid, key=None, *, include_refs=False):
+    if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_module_architectures'"
+    ).fetchone():
+        return []
+    # Public lists carry one head per module, without loading full documents.
+    where = "AND module_key=?" if key else """AND rev=(SELECT max(h.rev) FROM project_module_architectures h
+                WHERE h.project_id=m.project_id AND h.module_key=m.module_key)"""
+    internal = "" if not include_refs else """,refs,
+            (SELECT d.rev FROM project_architecture_demotions d WHERE d.project_id=m.project_id
+             AND d.module_key=m.module_key AND d.module_rev=m.rev) AS _demoted"""
+    rows = db.execute(f"""SELECT module_key AS moduleKey, rev, module_id AS moduleId, module_name AS moduleName,
+            sys_arch_rev AS sysArchRev, title, status, run_id AS runId, job_id AS jobId, job_version AS jobVersion,
+            goal_rev AS goalRev, length(markdown) AS chars, coalesce(json_array_length(topology,'$.blocks'),0) AS blockCount,
+            json_array_length(open_risks) AS riskCount, charter, reason, at,
+            (instr(lower(markdown),'verilog-a') OR instr(lower(markdown),'veriloga')) AS hasVerilogA,
+            (SELECT count(*) FROM project_module_architectures h WHERE h.project_id=m.project_id
+                AND h.module_key=m.module_key) AS revisionCount {internal}
+            FROM project_module_architectures m WHERE project_id=? {where}
+            ORDER BY {'rev DESC' if key else 'at DESC, rowid DESC'}""", (pid, key) if key else (pid,))
+    versions = [dict(r) for r in rows]
+    for v in versions:
+        v["charter"] = json.loads(v["charter"])
+        v["hasVerilogA"] = bool(v["hasVerilogA"])
+        if include_refs:
+            v["refs"] = json.loads(v["refs"])
+    return versions
+
+
+def _module_document(db, pid, key, rev):
+    row = db.execute("SELECT * FROM project_module_architectures WHERE project_id=? AND module_key=? AND rev=?",
+                     (pid, key, rev)).fetchone()
+    _match(row, "模块架构版本不存在，请刷新后核对。")
+    return dict(_architecture_data(row, db=db, pid=pid), moduleKey=key, moduleId=row["module_id"],
+                moduleName=row["module_name"], sysArchRev=row["sys_arch_rev"], charter=json.loads(row["charter"]))
+
+
+def _architecture_versions(db, pid, *, include_refs=False, include_latest=False, include_blocks=False,
+                           include_demoted=False):
     if not _architectures_exist(db):
         return []
     pins = "" if not include_refs else """,refs,
@@ -416,7 +487,7 @@ def _architecture_versions(db, pid, *, include_refs=False, include_latest=False,
                   goal_rev AS goalRev,length(markdown) AS chars,
                   coalesce(json_array_length(topology,'$.blocks'),0) AS blockCount,
                   json_array_length(open_risks) AS riskCount,reason,at{pins}
-           FROM project_architectures WHERE project_id=? ORDER BY rev DESC""", (pid,)
+           FROM project_architectures WHERE project_id=? {_arch_filter(db, include_demoted)} ORDER BY rev DESC""", (pid,)
     )]
     for item in versions:
         if include_blocks:
@@ -477,11 +548,11 @@ def _architecture_data(row, db=None, pid=None):
     return architecture
 
 
-def _architecture_history(db, pid):
+def _architecture_history(db, pid, *, include_demoted=False):
     if not _architectures_exist(db):
         return []
     return [_architecture_data(row, db=db, pid=pid) for row in db.execute(
-        "SELECT * FROM project_architectures WHERE project_id=? ORDER BY rev DESC", (pid,)
+        f"SELECT * FROM project_architectures WHERE project_id=? {_arch_filter(db, include_demoted)} ORDER BY rev DESC", (pid,)
     )]
 
 
@@ -492,6 +563,7 @@ def _initialize(db):
         _protect(db, table)
     _ensure_archives(db)
     _ensure_architectures(db)
+    _ensure_module_architectures(db)
     db.execute(f"PRAGMA application_id={_APP_ID}")
     db.execute("PRAGMA user_version=1")
 
@@ -1616,7 +1688,7 @@ def _load_archive(db, row, root):
 def _delete_project_rows(db, pid):
     _identifier(pid, "P")
     tables = {r[0] for r in db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'collab_*'"
+        "SELECT name FROM sqlite_master WHERE type='table' AND (name GLOB 'collab_*' OR name GLOB 'project_*')"
     )}
     # Dependents go first. Nonces and other records without a project owner are global.
     order = ("pending_marks", "auto_publications", "legacy_publications", "goals", "outbox",
@@ -1628,10 +1700,11 @@ def _delete_project_rows(db, pid):
             column = "project" if "project" in columns else "project_id"
             db.execute(f"DELETE FROM {table} WHERE {column}=?", (pid,))
     # SQLite DDL is transactional. Never use executescript here (implicit commit).
-    if _architectures_exist(db):
-        db.execute("DROP TRIGGER IF EXISTS project_architectures_DELETE")
-        db.execute("DELETE FROM project_architectures WHERE project_id=?", (pid,))
-        _protect(db, "project_architectures", ("DELETE",))
+    for table in ("project_architecture_demotions", "project_module_architectures", "project_architectures"):
+        if table in tables:
+            db.execute(f"DROP TRIGGER IF EXISTS {table}_DELETE")
+            db.execute(f"DELETE FROM {table} WHERE project_id=?", (pid,))
+            _protect(db, table, ("DELETE",))
     protected = ("project_goals", "card_revisions", "candidate_sources")
     for table in protected:
         db.execute(f"DROP TRIGGER IF EXISTS {table}_DELETE")
@@ -1707,6 +1780,7 @@ class CoreStore:
                 elif write:
                     _ensure_archives(db)
                     _ensure_architectures(db)
+                    _ensure_module_architectures(db)
                 yield db
         except (OSError, sqlite3.Error, json.JSONDecodeError) as exc:
             if isinstance(exc, sqlite3.Error) and sqlite_busy(exc):
@@ -1727,22 +1801,28 @@ class CoreStore:
                 return {}
             return dict(db.execute("SELECT rev,goal FROM project_goals WHERE project_id=?", (project_id,)))
 
-    def list_architectures(self, project_id, *, include_refs=False, include_latest=False, include_blocks=False):
+    def list_architectures(self, project_id, *, include_refs=False, include_latest=False, include_blocks=False,
+                           include_demoted=False):
         _identifier(project_id, "P")
         with self._open() as db:
             _versions(db, project_id)
             return _architecture_versions(db, project_id, include_refs=include_refs,
-                                          include_latest=include_latest, include_blocks=include_blocks)
+                                          include_latest=include_latest, include_blocks=include_blocks,
+                                          include_demoted=include_demoted)
 
-    def architecture_snapshot(self, project_id, rev):
+    def architecture_snapshot(self, project_id, rev, *, include_demoted=True):
         """Read one validated revision after the caller has already listed its history."""
         _identifier(project_id, "P")
         _revision(rev)
         with self._open() as db:
             _versions(db, project_id)
+            if not include_demoted:
+                _match(any(v["rev"] == rev for v in _architecture_versions(db, project_id)),
+                       "项目架构版本不存在，请刷新后核对。")
             return _architecture(db, project_id, rev)
 
-    def get_architecture(self, project_id, rev=None, *, include_refs=False, include_blocks=False):
+    def get_architecture(self, project_id, rev=None, *, include_refs=False, include_blocks=False,
+                         include_demoted=False):
         _identifier(project_id, "P")
         if rev not in (None, ""):
             if type(rev) is str and re.fullmatch(r"[0-9]{1,16}", rev):
@@ -1750,11 +1830,117 @@ class CoreStore:
             _revision(rev)
         with self._open() as db:
             _versions(db, project_id)
-            versions = _architecture_versions(db, project_id, include_refs=include_refs, include_blocks=include_blocks)
+            versions = _architecture_versions(db, project_id, include_refs=include_refs, include_blocks=include_blocks,
+                                              include_demoted=include_demoted)
             current = versions[0]["rev"] if versions else 0
-            _match(current or not rev, "项目架构版本不存在，请刷新后核对。")
+            _match(not rev or any(v["rev"] == rev for v in versions), "项目架构版本不存在，请刷新后核对。")
             return dict(projectId=project_id, currentRev=current, versions=versions,
                         architecture=_architecture(db, project_id, rev or current) if current else None)
+
+    def list_module_architectures(self, project_id, *, include_refs=False):
+        pid = _identifier(project_id, "P")
+        with self._open() as db:
+            _versions(db, pid)
+            return _module_versions(db, pid, include_refs=include_refs)
+
+    def get_module_architecture(self, project_id, module_key, rev=None, *, include_refs=False):
+        pid = _identifier(project_id, "P")
+        key = _text(module_key, 160, "模块编号", required=True)
+        if rev not in (None, ""):
+            if type(rev) is str and re.fullmatch(r"[0-9]{1,16}", rev):
+                rev = int(rev)
+            _revision(rev)
+        with self._open() as db:
+            _versions(db, pid)
+            versions = _module_versions(db, pid, key, include_refs=include_refs)
+            current = versions[0]["rev"] if versions else 0
+            _match(current or not rev, "模块架构版本不存在，请刷新后核对。")
+            return dict(projectId=pid, moduleKey=key, currentRev=current, versions=versions,
+                        moduleArchitecture=_module_document(db, pid, key, rev or current) if current else None)
+
+    def _module_receipt(self, db, pid, key, request, fingerprint):
+        prior = self._receipt(db, request, fingerprint)
+        if prior:
+            _match(not key or key == prior["moduleKey"], "请求对应的模块已变化。")
+            doc = _module_document(db, pid, prior["moduleKey"], prior["rev"])
+            _match(doc["at"] == prior.pop("at"), "模块架构已清退，请刷新后核对。")
+            return dict(ok=True, projectId=pid, **prior, replayed=True, moduleArchitecture=doc)
+
+    def module_architecture_receipt(self, project_id, module_key, request_id, fingerprint):
+        pid = _identifier(project_id, "P")
+        request = _request_id(request_id)
+        with self._open() as db:
+            if db is not None:
+                return self._module_receipt(db, pid, module_key, request, fingerprint)
+
+    def save_module_architecture(self, project_id, module_key, title, markdown, topology, **fields):
+        return self._write_module(project_id, module_key, title, markdown, topology, arch_rev=None, **fields)
+
+    def demote_architecture_to_module(self, project_id, arch_rev, module_key, title, markdown, topology, **fields):
+        return self._write_module(project_id, module_key, title, markdown, topology,
+                                  arch_rev=_revision(arch_rev), **fields)
+
+    def _write_module(self, project_id, module_key, title, markdown, topology, *, arch_rev, module_id, module_name,
+                      sys_arch_rev=0, charter, status="manual", open_risks=None, source_key="", run_id="", job_id="",
+                      job_version=0, goal_rev=None, refs=None, reason="", request_id, request_fingerprint=None):
+        pid = _identifier(project_id, "P")
+        request = _request_id(request_id)
+        key = _text(module_key, 160, "模块编号", required=True)
+        module_id = _text(module_id, 160, "模块标识")
+        module_name = _text(module_name, 160, "模块名称", required=True)
+        _need(type(sys_arch_rev) is int and 0 <= sys_arch_rev < 2**53, "系统架构版本无效。")
+        _need(type(charter) is dict, "模块任务书应为对象。")
+        title = _text(title, 160, "架构标题", required=True)
+        markdown = _text(markdown, 512000, "架构正文", required=True, keep=True)
+        _need(type(topology) is dict, "架构拓扑应为对象。")
+        _need(status in ("verified", "needs_verify", "needs_decision", "manual"), "架构状态无效。")
+        risks = [] if open_risks is None else open_risks
+        _need(type(risks) is list, "未决风险应为列表。")
+        risks = [_text(r, 32000, "未决风险", required=True) for r in risks]
+        source_key = _text(source_key, 512, "架构来源标识")
+        run_id = _text(run_id, 128, "工作包编号")
+        job_id = _text(job_id, 128, "任务编号")
+        _need(type(job_version) is int and 0 <= job_version < 2**53, "任务版本无效。")
+        if goal_rev is not None:
+            _revision(goal_rev)
+        references = _refs([] if refs is None else refs, limit=EXPORT_MAX_CARDS, allow_digest=True)
+        reason = _text(reason, 1000, "架构修订原因")
+        fields = (title, markdown, _dump(topology), status, _dump(risks), source_key, run_id, job_id, job_version)
+        identity = (module_id, module_name, sys_arch_rev, _dump(charter))
+        payload = ["moduleArchitecture", pid, arch_rev, key, *identity, *fields, goal_rev, references, reason]
+        fingerprint = request_fingerprint or hashlib.sha256(_dump(payload).encode()).hexdigest()
+        with self._open(write=True) as db:
+            project = db.execute("SELECT rev FROM projects WHERE id=?", (pid,)).fetchone()
+            _match(project, "项目不存在，请刷新后重新选择。")
+            if prior := self._module_receipt(db, pid, key, request, fingerprint):
+                return prior
+            if arch_rev:
+                _match(any(v["rev"] == arch_rev for v in _architecture_versions(db, pid)),
+                       "项目架构版本不存在，请刷新后核对。")
+            if sys_arch_rev:
+                _match(db.execute("SELECT 1 FROM project_architectures WHERE project_id=? AND rev=?",
+                                  (pid, sys_arch_rev)).fetchone(), "模块所引用的系统架构不存在。")
+            existing = source_key and db.execute(
+                "SELECT rev FROM project_module_architectures WHERE project_id=? AND module_key=? AND source_key=?",
+                (pid, key, source_key)).fetchone()
+            if existing:
+                rev = existing["rev"]
+            else:
+                rev = db.execute("SELECT coalesce(max(rev),0)+1 FROM project_module_architectures "
+                                 "WHERE project_id=? AND module_key=?", (pid, key)).fetchone()[0]
+                db.execute("INSERT INTO project_module_architectures VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (pid, key, rev, module_id, module_name, sys_arch_rev, *fields[:3], _dump(charter), *fields[3:],
+                            goal_rev or project["rev"], _architecture_pins(db, pid, references), reason, _now()))
+            doc = _module_document(db, pid, key, rev)
+            locator = dict(moduleKey=key, rev=rev)
+            if arch_rev:
+                db.execute("INSERT INTO project_architecture_demotions VALUES(?,?,?,?,?,?)",
+                           (pid, arch_rev, key, rev, reason, _now()))
+                current = db.execute("SELECT coalesce(max(rev),0) FROM project_architectures WHERE project_id=?"
+                                     + _arch_filter(db, False), (pid,)).fetchone()[0]
+                locator.update(demotedArchRev=arch_rev, currentRev=current, moduleRev=rev)
+            db.execute("INSERT INTO requests VALUES(?,?,?)", (request, fingerprint, _dump(dict(locator, at=doc["at"]))))
+            return dict(ok=True, projectId=pid, **locator, replayed=bool(existing), moduleArchitecture=doc)
 
     def _architecture_receipt(self, db, pid, request, fingerprint):
         prior = self._receipt(db, request, fingerprint)
@@ -1762,7 +1948,7 @@ class CoreStore:
             rev = prior["rev"]
             architecture = _architecture(db, pid, rev)
             _match(architecture["at"] == prior["at"], "项目架构已清退，请刷新后核对。")
-            return dict(ok=True, projectId=pid, rev=rev, replayed=True, architecture=architecture)
+            return dict(ok=True, projectId=pid, rev=rev, replayed=True, architecture=architecture, **prior.get("patch", {}))
 
     def architecture_receipt(self, project_id, request_id, fingerprint):
         """Resolve a committed publication before evaluating today's job state."""
@@ -1774,7 +1960,7 @@ class CoreStore:
 
     def save_architecture(self, project_id, title, markdown, topology, *, status="manual",
                           open_risks=None, source_key="", run_id="", job_id="", job_version=0,
-                          goal_rev=None, refs=None, reason="", request_id, request_fingerprint=None):
+                          goal_rev=None, refs=None, reason="", request_id, request_fingerprint=None, patch=None):
         """Append a local version without advancing the export ledger's project/card counter."""
         pid = _identifier(project_id, "P")
         request = _request_id(request_id)
@@ -1818,9 +2004,9 @@ class CoreStore:
                 ))
             architecture = _architecture(db, pid, rev)
             # Keep only a locator in global receipts. Closing moves the full version into the archive.
-            receipt = _dump(dict(rev=rev, at=architecture["at"]))
+            receipt = _dump(dict(rev=rev, at=architecture["at"], **({"patch": patch} if patch else {})))
             db.execute("INSERT INTO requests VALUES(?,?,?)", (request, fingerprint, receipt))
-            return dict(ok=True, projectId=pid, rev=rev, replayed=bool(existing), architecture=architecture)
+            return dict(ok=True, projectId=pid, rev=rev, replayed=bool(existing), architecture=architecture, **(patch or {}))
 
     def distillation_receipt(self, request_id, fingerprint, *, original=None):
         """Bind a concurrent caller's own retry ID to the committed selection, without duplicating cards."""

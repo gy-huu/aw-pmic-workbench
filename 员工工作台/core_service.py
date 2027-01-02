@@ -516,7 +516,7 @@ def _takeover_projection(hierarchy, modules):
 
 def _signal_receipt(receipt, *, model_assisted=False):
     """Expose module interfaces alongside the same blocks/flows used by the architecture renderer."""
-    doc = receipt["architecture"]
+    doc = receipt.get("moduleArchitecture") or receipt["architecture"]
     topology = doc["topology"]
     receipt["executionMode"] = "model_assisted" if model_assisted else "local"
     signals, incoming, outgoing = [], collections.defaultdict(list), collections.defaultdict(list)
@@ -3554,6 +3554,117 @@ def _plain_milestone_line(line):
     return re.sub(r"^(?:[-*+•]\s+|\d+[.)、](?!\d)\s*)", "", line).strip()
 
 
+def _is_arch_route_eval_steps(members):
+    return bool(members) and _architecture_routes(members[0].get("coreTaskTier"),
+        [m.get("worker") for m in members if m.get("phase") == "work" and m.get("worker") not in core_jobs.RESEARCH])
+
+
+def _module_block(blocks, module_id, name):
+    for block in blocks:
+        if module_id and block.get("id") == module_id:
+            return block
+    stem = _module_stem(name).casefold()
+    matches = [b for b in blocks if stem and _module_stem(b.get("name", "")).casefold() == stem]
+    need(len(matches) <= 1, "存在同名模块，请指定模块标识。")
+    return matches[0] if matches else {}
+
+
+def _module_charter(block, updates):
+    need(type(updates) is dict, "模块任务书应为对象。")
+    values = {**block, **updates}
+    result = _block_charter(values)
+    result["signals"] = _topology_signals(values.get("signals"))
+    if summary := _topology_text(values.get("summary"), 240):
+        result["summary"] = summary
+    return result
+
+
+def _module_prose(text):
+    def bullets(match):
+        try:
+            rows = json.loads(match[2], object_pairs_hook=runner._unique_fields)
+        except (ValueError, RecursionError):
+            return ""
+        if not isinstance(rows, list):
+            return ""
+        return "\n".join("- " + " · ".join(v.strip() for k in ("title", "body", "scope")
+                                           if isinstance(v := row.get(k), str) and v.strip())
+                         for row in rows if isinstance(row, dict) and row.get("body"))
+    return _CARD_FENCE.sub(bullets, core_store._TOPOLOGY_FENCE.sub("", text)).strip()
+
+
+def _module_model(module_id, signals):
+    # No assumption about signal direction, supply or gain. Model interface loading only.
+    ports = []
+    for i, signal in enumerate(signals):
+        port = re.sub(r"[^a-zA-Z0-9_$]", "_", signal)
+        if not re.match("[a-zA-Z_]", port) or port in {"module", "input", "output", "inout", "electrical",
+                                                      "analog", "parameter", "real", "ground", "g_load"}:
+            port = "p_" + port
+        while port in ports:
+            port += "_" + str(i)
+        ports.append(port)
+    name = "aw_" + re.sub(r"[^a-zA-Z0-9_]", "_", module_id)
+    args = ", ".join(ports)
+    decl = f"module {name}({args});\n  inout {args};\n  electrical {args};" if ports else f"module {name};"
+    loads = "\n".join(f"    I({p}) <+ g_load * V({p});" for p in ports)
+    return (f"## 接口负载模型 · {name}.va\n\n端口对地电导 g_load 单位为 S，默认 0 S 对应高阻。"
+            "传递函数与延迟需依据支路参数补入。\n\n```verilog-a\n`include \"disciplines.vams\"\n"
+            f"{decl}\n  parameter real g_load = 0.0 from [0:inf);\n  analog begin\n{loads}\n  end\nendmodule\n```")
+
+
+def _branch_topology(title, members, signals):
+    work = [m for m in members if m["phase"] == "work"]
+    ids = {m["id"]: f"branch{i}" for i, m in enumerate(work, 1)}
+    blocks, flows = [], []
+    for m in work:
+        key = ids[m["id"]]
+        label = m.get("coreSubtask") or m["title"]
+        result = current_result(m) or {}
+        summary = _topology_text(_module_prose(result.get("text", "")), 240)
+        blocks.append(dict(id=key, name=label, group="analog", summary=summary, signals=[
+            s for s in signals if s in label or s in result.get("text", "")]))
+        parents = [dep for dep in m.get("deps", ()) if dep in ids]
+        if not parents and m.get("coreWave") == 2:
+            parents = [step["id"] for step in work if step.get("coreWave", 1) == 1]
+        for parent in parents:
+            flows.append(dict({"from": ids[parent]}, to=key, kind="analog", label="上游支路参数"))
+    pins = [dict(name=s, kind="control", side="left" if i % 2 == 0 else "right", desc="模块接口")
+            for i, s in enumerate(signals)]
+    return dict(title=title, pins=pins, application={}, blocks=blocks, flows=flows)
+
+
+def _patch_module_section(markdown, topology, block):
+    heading = block["name"]
+    lines = [f"- {label} · {block[field]}" for field, label in (
+        ("summary", "职责"), ("targets", "定量配额"), ("interface", "接口"), ("phase", "批次")) if block.get(field)]
+    if block.get("signals"):
+        lines.append("- 信号 · " + "、".join(block["signals"]))
+    body = "\n".join(lines)
+    # Keep the original heading, section depth and surrounding chapters. The graph can sit inside a chapter.
+    fence = "```aw-topology\n" + json.dumps(topology, ensure_ascii=False, indent=2) + "\n```"
+    sections = list(re.finditer(r"(?m)^(#{2,6})[ \t]+([^\n]+)$", markdown))
+    names = {_module_stem(s).casefold() for s in (heading, block["id"])}
+    for i, section in enumerate(sections):
+        name = re.sub(r"^[0-9.、\s]+", "", section[2].strip(" *"))
+        if _module_stem(name).casefold() not in names:
+            continue
+        end = next((s.start() for s in sections[i+1:] if len(s[1]) <= len(section[1])), len(markdown))
+        old = markdown[section.end():end]
+        graph = next(core_store._TOPOLOGY_FENCE.finditer(old), None)
+        markdown = (markdown[:section.end()] + "\n\n" + body + "\n\n"
+                    + (graph[0] + "\n\n" if graph else "") + markdown[end:])
+        break
+    else:
+        section = f"### {heading}\n\n{body}\n\n"
+        graph = core_store._TOPOLOGY_FENCE.search(markdown)
+        markdown = (markdown[:graph.start()] + section + markdown[graph.start():] if graph
+                    else markdown + "\n\n" + section)
+    if core_store._TOPOLOGY_FENCE.search(markdown):
+        return core_store._TOPOLOGY_FENCE.sub(lambda _: fence, markdown, count=1)
+    return markdown + "\n\n" + fence
+
+
 def _module_stem(name):
     stem = re.sub(r"[（(][^）)]*[）)]", "", name).strip()
     stem = re.sub(r"^(?:M\d+|模块\s*\d+)\s*[：:、.-]?\s*", "", stem, flags=re.I)
@@ -4276,11 +4387,49 @@ class CoreService:
         """Gather the frozen parent and all transitively cited versions."""
         return self._run_citation_closure(pid, run_id, goal_citations=self._goal_citations(pid, view))[1]
 
+    def _architecture_lineage(self, pid, versions=None):
+        """Reuse public heads unless a hidden parent is needed. Never mutate the caller's summaries."""
+        bases, citations = {}, {}
+        with self.store._open() as db:
+            if not core_store._architectures_exist(db):
+                return versions or [], bases, citations
+            if versions is None or (core_store._arch_filter(db, False) and db.execute(
+                    "SELECT 1 FROM project_architecture_demotions WHERE project_id=? LIMIT 1", (pid,)).fetchone()):
+                versions = self.store.list_architectures(pid, include_refs=True, include_demoted=True)
+            if not versions:
+                return [], bases, citations
+            versions = [dict(v) for v in versions]
+            by_rev = {v["rev"]: v for v in versions}
+            for row in db.execute("SELECT rev,source_key,title,markdown FROM project_architectures WHERE project_id=?",
+                                  (pid,)):
+                rev, source = row["rev"], row["source_key"]
+                citations[rev] = _arch_revisions(f"{row['title']}\n{row['markdown']}", {})
+                if not source.startswith(_MANUAL_ARCH_BASE):
+                    continue
+                parts = source.split("|", 3)
+                if parts[1].isdigit():
+                    bases[rev] = int(parts[1])
+                if len(parts) < 4 or parts[2] != "modpatch" or rev not in by_rev:
+                    continue
+                key, _, number = parts[3].rsplit("|", 1)[0].rpartition("@")
+                mod = db.execute("""SELECT m.run_id,m.sys_arch_rev,m.refs,d.rev AS demoted
+                                    FROM project_module_architectures m LEFT JOIN project_architecture_demotions d
+                                    ON d.project_id=m.project_id AND d.module_key=m.module_key AND d.module_rev=m.rev
+                                    WHERE m.project_id=? AND m.module_key=? AND m.rev=?""",
+                                 (pid, key, number)).fetchone()
+                if mod:
+                    if mod["run_id"]:
+                        by_rev[rev]["runId"] = mod["run_id"]
+                    by_rev[rev]["refs"] = [*by_rev[rev]["refs"], *json.loads(mod["refs"])]
+                    citations[rev].extend(r for r in (mod["sys_arch_rev"], mod["demoted"]) if r)
+        return versions, bases, citations
+
     def _restricted_arch_revs(self, view, versions, codes):
         """A card can have one direct revision per version. Its older pins live on the parents."""
         if not self.pmic_only:
             return set()
         pid = view["project"]["id"]
+        versions, bases, doc_citations = self._architecture_lineage(pid, versions)
         heads = {c["id"]: c for c in view["cards"]}
         goal_citations = self._goal_citations(pid, view)
         closures = {
@@ -4304,22 +4453,6 @@ class CoreService:
                 restricted.add(v["rev"])
         if not restricted:
             return restricted
-        # Manual edits store their exact base in the private source key. Keep user reasons,
-        # public topology and the existing run publication/replay keys unchanged.
-        with self.store._open() as db:
-            arch_rows = list(db.execute(
-                "SELECT rev,source_key,title,markdown FROM project_architectures WHERE project_id=?",
-                (pid,),
-            ))
-        bases = {
-            row["rev"]: int(row["source_key"].split("|")[1])
-            for row in arch_rows if row["source_key"].startswith(_MANUAL_ARCH_BASE)
-            and row["source_key"].split("|")[1].isdigit()
-        }
-        doc_citations = {
-            row["rev"]: tuple(_arch_revisions(f"{row['title']}\n{row['markdown']}", {}))
-            for row in arch_rows
-        }
         # Versions are append-only. Parents are always older, so one forward pass covers
         # arbitrary depth and cannot create cycles from references to future revisions.
         for version in sorted(versions, key=lambda v: v["rev"]):
@@ -4743,7 +4876,7 @@ class CoreService:
         """Collect card pins across cited architectures, parent manual bases, and goal revisions."""
         if not self.pmic_only or (not arch_revs and not run_ids):
             return []
-        versions = self.store.list_architectures(pid, include_refs=True)
+        versions, bases, doc_citations = self._architecture_lineage(pid)
         by_rev = {v["rev"]: v for v in versions}
         goal_citations = self._goal_citations(pid, view)
         if closures is None:
@@ -4754,18 +4887,6 @@ class CoreService:
                 closures[rid] = self._run_citation_closure(pid, rid, goal_citations=goal_citations)
             return closures[rid]
 
-        bases = {}
-        doc_citations = {}
-        if versions:
-            with self.store._open() as db:
-                if db is not None and core_store._architectures_exist(db):
-                    for row in db.execute(
-                        "SELECT rev,source_key,title,markdown FROM project_architectures WHERE project_id=?",
-                        (pid,),
-                    ):
-                        if row["source_key"].startswith(_MANUAL_ARCH_BASE) and row["source_key"].split("|")[1].isdigit():
-                            bases[row["rev"]] = int(row["source_key"].split("|")[1])
-                        doc_citations[row["rev"]] = tuple(_arch_revisions(f"{row['title']}\n{row['markdown']}", {}))
         refs = []
         seen_revs = set()
         pending_revs = list(arch_revs)
@@ -5921,7 +6042,7 @@ class CoreService:
                                               include_blocks=self.pmic_only) if selected else []
             )
             restricted = set()
-            if self.pmic_only and data["architectures"]:
+            if self.pmic_only and selected:
                 pdk_guard_cache[selected] = self._project_pdk_guard(selected)
                 restricted = self._restricted_arch_revs(data, data["architectures"], pdk_guard_cache[selected][1])
             runs = self._runs(data, check_basis, restricted_revs=restricted, digest_cache=digest_cache,
@@ -5935,6 +6056,11 @@ class CoreService:
                                            local_codes=pdk_guard_cache[selected][1] if self.pmic_only else ())
             snapshot = [models, collaboration]
             if self.pmic_only:
+                modules = self.store.list_module_architectures(selected, include_refs=True) if selected else []
+                if modules:
+                    self._module_visibility(data, modules, restricted, pdk_guard_cache[selected][1])
+                data["moduleArchitectures"] = modules
+                snapshot.append(modules)
                 if data["architectures"]:
                     # A review decision can change the derived flag without a new architecture revision.
                     self._mark_engineering_verified(data, data["architectures"], runs=runs)
@@ -6423,8 +6549,10 @@ class CoreService:
 
     def _synthesize_signal_flow(self, d, *, initial=False, takeover=None):
         need(set(d) <= {"action", "projectId", "requestId", "basis", "brief", "title", "scannedModules",
-                        "drawingId", "drawingJson", "useModelAdvice"}
+                        "drawingId", "drawingJson", "useModelAdvice", "scope", "moduleId", "moduleName", "sysArchRev"}
+             and d.get("scope", "system") in ("system", "module")
              and type(d.get("useModelAdvice", False)) is bool, "信号流请求参数有误。")
+        module_scope = d.get("scope") == "module"
         pid = core_store._identifier(d.get("projectId"), "P")
         request = core_store._request_id(d.get("requestId"))
         brief, title = plain(d.get("brief", ""), 6000, False), plain(d.get("title", ""), 160, False)
@@ -6437,7 +6565,15 @@ class CoreService:
             self._ensure_task_access(pid)
             target, local_codes = self._project_pdk_guard(pid)
             use_advice = use_advice and target.upper() not in local_codes
-            if prior := self.store.architecture_receipt(pid, request, fingerprint):
+            if module_scope:
+                if prior := self.store.module_architecture_receipt(pid, None, request, fingerprint):
+                    doc = prior["moduleArchitecture"]
+                    assisted = (use_advice and not doc.get("drawingBasis") and d.get("drawingJson") is None
+                                and not self._private_references(pid, doc["refs"], local_codes))
+                    return self._module_response(_signal_receipt(prior, model_assisted=assisted))
+                identity = self._module_identity(pid, d)
+                self._check_arch_material(pid, identity)
+            elif prior := self.store.architecture_receipt(pid, request, fingerprint):
                 assisted = use_advice and not prior["architecture"].get("drawingBasis") and d.get("drawingJson") is None
                 if assisted and self._private_references(pid, prior["architecture"].get("refs"), local_codes):
                     assisted = False
@@ -6510,11 +6646,14 @@ class CoreService:
             fresh(generation == self.pmic_assist.thread_generation(pid), "模块定位已更新，请按新绑定重新生成。")
             if drawing is not None and core_basis.REFERENCE.fullmatch(origin):
                 self._drawing(pid, origin)
-            saved = self.store.save_architecture(
-                pid, topology["title"], markdown, topology, status="needs_verify", reason=reason,
+            save = self.store.save_module_architecture if module_scope else self.store.save_architecture
+            saved = save(
+                pid, title=topology["title"], markdown=markdown, topology=topology, status="needs_verify", reason=reason,
+                **(identity if module_scope else {}),
                 open_risks=[risk], goal_rev=project["rev"], refs=refs, request_id=request, request_fingerprint=fingerprint,
             )
-            return self._protect_material(_signal_receipt(saved, model_assisted=use_advice and drawing is None))
+            result = _signal_receipt(saved, model_assisted=use_advice and drawing is None)
+            return self._module_response(result) if module_scope else self._protect_material(result)
 
     def _assistant_projects(self):
         # view("") selects a default project and reads its private cards. Global queries
@@ -7838,28 +7977,8 @@ class CoreService:
     def _arch_skill_provenance(self, pid, arch_revs, *, versions=None):
         if not self.pmic_only or not arch_revs:
             return []
-        if versions is None:
-            with self.store._open() as db:
-                if not core_store._architectures_exist(db):
-                    return []
-            versions = self.store.list_architectures(pid, include_refs=True)
-        if not versions:
-            return []
-        with self.store._open() as db:
-            arch_rows = list(db.execute(
-                "SELECT rev,source_key,title,markdown FROM project_architectures WHERE project_id=?",
-                (pid,),
-            )) if core_store._architectures_exist(db) else []
+        versions, bases, doc_citations = self._architecture_lineage(pid)
         by_rev = {v["rev"]: v for v in versions}
-        bases = {
-            row["rev"]: int(row["source_key"].split("|")[1])
-            for row in arch_rows if row["source_key"].startswith(_MANUAL_ARCH_BASE)
-            and row["source_key"].split("|")[1].isdigit()
-        }
-        doc_citations = {
-            row["rev"]: tuple(_arch_revisions(f"{row['title']}\n{row['markdown']}", {}))
-            for row in arch_rows
-        }
         goal_citations = self._goal_citations(pid)
         queue = [r for r in arch_revs if r in by_rev]
         seen = set(queue)
@@ -8126,10 +8245,12 @@ class CoreService:
         if not scoped and not revisions and not goal_revs:
             return
         versions = self.store.list_architectures(pid, include_refs=True)
-        if not versions and (not revisions or (flow == "technical" and not pin)):
+        historical = (self.store.list_architectures(pid, include_refs=True, include_demoted=True)
+                      if revisions else versions)
+        if not historical and (not revisions or (flow == "technical" and not pin)):
             # Standalone technical reports can cite an external architecture.
             return
-        available = {v["rev"] for v in versions}
+        available = {v["rev"] for v in historical}
         restricted = self._restricted_arch_revs(view, versions, local_codes)
         for rev in goal_revs:
             if rev in restricted:
@@ -9010,6 +9131,242 @@ class CoreService:
                 request_fingerprint=core_jobs.fingerprint(fields), **inherited,
             ))
 
+    def _is_module_scoped_run(self, members, markdown=""):
+        if not self.pmic_only or not members or _is_arch_route_eval_steps(members):
+            return False
+        heading = _pmic_task_heading(members[0].get("mission", ""))
+        if (any(m.get("coreBlockId") for m in members)
+                or members[0].get("coreTaskTier") in ("module", "subblock_opt")
+                or (_MODULE_DESIGN.search(heading) and not re.search("全芯片|系统架构|总体架构", heading))):
+            return True
+        if "```aw-cards" in (markdown or "").lower() and not core_store._TOPOLOGY_FENCE.search(markdown):
+            blocks = parse_or_synthesize_topology(markdown, pmic_only=True)["blocks"]
+            return all(_PLACEHOLDER_MODULE.search(b.get("summary", "")) for b in blocks)
+        return False
+
+    def _module_identity(self, pid, d, members=(), *, exclude=None, fallback=""):
+        first = members[0] if members else {}
+        pin = _frozen_arch_source(first)
+        name = plain(d.get("moduleName", ""), 160, False) or _module_profile(first.get("mission", ""))[0]
+        key = plain(d.get("moduleKey", ""), 160, False)
+        module_id = (plain(d.get("moduleId", ""), 160, False) or key
+                     or next((m["coreBlockId"] for m in members if m.get("coreBlockId")), pin.get("coreBlockId", "")))
+        rev = d.get("sysArchRev") or first.get("coreArchRev") or pin.get("coreArchRev")
+        if not rev and first:
+            cited = _arch_revisions(_pmic_task_heading(first.get("mission", "")), {})
+            rev = next((v for v in cited if v != exclude), None)
+        if not rev or rev == exclude:
+            rev = next((v["rev"] for v in self.store.list_architectures(pid) if v["rev"] != exclude), 0)
+        base = self.store.architecture_snapshot(pid, rev) if rev else {}
+        blocks = base.get("topology", {}).get("blocks") or []
+        block = _module_block(blocks, module_id, name)
+        if not (name or module_id) and first:
+            heading = _pmic_task_heading(first["mission"])
+            hits = [b for b in blocks if _module_pattern(_module_terms(b["id"], b["name"])).search(heading)]
+            if len(hits) == 1:
+                block = hits[0]
+            else:
+                name = _topology_text(heading)
+        name = block.get("name") or name or module_id or fallback
+        need(name, "请指定模块标识或名称。")
+        module_id = block.get("id") or module_id or _module_stem(name) or name
+        return dict(module_id=module_id, module_name=name, module_key=key or module_id, sys_arch_rev=rev,
+                    charter=_module_charter(block, d.get("charter", {})))
+
+    def _build_module_architecture_from_run(self, task, d, *, exclude=None):
+        pid = task["coreProject"]
+        members = self.desk.members(task)
+        fields = self._run_architecture_fields(task)
+        fields.update(self._module_identity(pid, d, members, exclude=exclude))
+        title = d.get("title") or fields["module_name"] + " · 模块架构"
+        charter = fields["charter"]
+        signals = charter["signals"]
+        summary = _module_prose(fields["markdown"])
+        if summary and not d.get("charter", {}).get("summary"):
+            brief = next((line for line in _VA_FENCE.sub("", summary).splitlines()
+                          if line.strip() and not line.startswith(("#", "|"))), "")
+            if brief:
+                charter["summary"] = _topology_text(_plain_milestone_line(brief), 240)
+        if not core_store._TOPOLOGY_FENCE.search(fields["markdown"]):
+            fields["topology"] = _branch_topology(title, members, signals)
+        sections = [f"# {title}"]
+        for phase, heading in (("architect", "先导框架"), ("research", "设计依据"), ("work", "支路结论"),
+                               ("check", "独立复核")):
+            rows = []
+            for step in members:
+                role = step["phase"]
+                if role == "work" and step["worker"] in core_jobs.RESEARCH:
+                    role = "architect"
+                if role != phase or not (result := current_result(step)):
+                    continue
+                label = step.get("coreSubtask") or step["title"]
+                rows.append(f"### {label}\n\n" + _module_prose(result["text"]))
+            if rows:
+                sections.append(f"## {heading}\n\n" + "\n\n".join(rows))
+        if summary and task["phase"] in ("summary", "manual"):
+            sections.append("## 模块结论\n\n" + summary)
+        if fields["open_risks"]:
+            sections.append("## 未决风险\n\n" + "\n".join("- " + r for r in fields["open_risks"]))
+        if not any(_VA_FENCE.search(section) for section in sections):
+            sections.append(_module_model(fields["module_id"], signals))
+        fields.update(title=title, markdown="\n\n".join(sections), reason=d.get("reason") or "按作业交付整理模块架构")
+        return fields
+
+    def _module_visibility(self, view, versions, restricted, codes):
+        pid = view["project"]["id"]
+        goals = self._goal_citations(pid, view)
+        for v in versions:
+            runs, parents, refs, invalid = self._run_citation_closure(pid, v["runId"], goal_citations=goals)
+            pins = [*v.pop("refs"), *refs]
+            demoted = v.pop("_demoted", None)
+            v["localOnly"] = bool(invalid or demoted in restricted or v["sysArchRev"] in restricted
+                                  or restricted.intersection(parents)
+                                  or _local_card(dict(provenanceTags=self._runs_skill_provenance(runs)), codes)
+                                  or self._private_references(pid, pins, codes, cards=view["cards"]))
+
+    def get_module_architecture(self, pid, module, rev=None):
+        need(self.pmic_only, "模块架构仅适用于 PMIC 工作台。")
+        with self.desk.lock:
+            data = self.store.get_module_architecture(pid, module, rev, include_refs=True)
+            if doc := data["moduleArchitecture"]:
+                view = self.view(pid)
+                codes = self._project_pdk_guard(pid)[1]
+                restricted = self._restricted_arch_revs(view, None, codes)
+                self._module_visibility(view, data["versions"], restricted, codes)
+                doc["localOnly"] = next(v["localOnly"] for v in data["versions"] if v["rev"] == doc["rev"])
+            return self._protect_material(dict(ok=True, **data))
+
+    def _module_response(self, result):
+        doc = self.get_module_architecture(result["projectId"], result["moduleKey"], result["rev"])
+        result["moduleArchitecture"]["localOnly"] = doc["moduleArchitecture"]["localOnly"]
+        return self._protect_material(result)
+
+    def _save_run_module_architecture(self, task, d=None, fingerprint=None):
+        pid = task["coreProject"]
+        self._ensure_task_access(pid)
+        fields = self._build_module_architecture_from_run(task, d or {})
+        self._check_arch_material(pid, fields)
+        source = fields["source_key"]
+        request = d["requestId"] if d else uuid.uuid5(uuid.NAMESPACE_URL, f"aw.local.module.{pid}.{source}").hex
+        result = self.store.save_module_architecture(pid, **fields, request_id=request, request_fingerprint=fingerprint)
+        return self._module_response(result) if d else result
+
+    def _module_action(self, d):
+        action = d["action"]
+        demote = action == "demoteArchitectureToModule"
+        allowed = {"archRev"} if demote else {"runId", "moduleKey", "title", "markdown", "topology", "charter"}
+        need(set(d) <= allowed | {"action", "projectId", "requestId", "moduleId", "moduleName", "sysArchRev",
+                                  "reason"}, "模块架构参数无效。")
+        pid = core_store._identifier(d.get("projectId"), "P")
+        request = core_store._request_id(d.get("requestId"))
+        fingerprint = core_jobs.fingerprint({k: v for k, v in d.items() if k != "requestId"})
+        with self.desk.lock:
+            self._ensure_task_access(pid)
+            if prior := self.store.module_architecture_receipt(pid, d.get("moduleKey"), request, fingerprint):
+                return self._module_response(prior)
+            self._check_arch_material(pid, d)
+            if demote:
+                rev = core_store._revision(d.get("archRev"))
+                data = self.store.get_architecture(pid, rev, include_refs=True)
+                arch = data["architecture"]
+                run_id = arch["runId"]
+            else:
+                run_id = d.get("runId")
+            members = []
+            if run_id:
+                need(core_jobs.match(core_jobs.RUN, run_id), "请指定本项目的工作轮次。")
+                members = [self.desk.rows[k] for k in self.desk._core_groups.get(run_id, ())]
+                need((members or demote) and all(m.get("coreProject") == pid for m in members), "本项目没有这次工作。")
+            if members:
+                task = next((m for m in members if m["phase"] in ("summary", "manual")), members[-1])
+                if not demote:
+                    need(current_result(task) and task["state"] in TERMINALS | {"review"}, "请等待模块作业交付。")
+                    return self._save_run_module_architecture(task, d, fingerprint)
+            if demote:
+                blocks = arch["topology"].get("blocks") or []
+                real = [b for b in blocks if not _PLACEHOLDER_MODULE.search(b.get("summary", ""))]
+                need(d.get("moduleId") or d.get("moduleName") or self._is_module_scoped_run(members, arch["markdown"])
+                     or len(real) < 2 or arch["status"] != "verified",
+                     "该版本为多模块系统架构，请明确要迁入的模块。")
+                latest = current_result(task) if members else None
+                if (latest and task["state"] in TERMINALS | {"review"}
+                        and arch["jobVersion"] in (0, latest["version"])
+                        and not any(m.get("supersededBy") for m in members)):
+                    fields = self._build_module_architecture_from_run(task, d, exclude=rev)
+                    fields["open_risks"] = list(dict.fromkeys(arch["openRisks"] + fields["open_risks"]))
+                else:
+                    fallback = real[0]["name"] if len(real) == 1 else arch["title"]
+                    fields = self._module_identity(pid, d, members, exclude=rev, fallback=fallback)
+                    fields.update(title=arch["title"], markdown=_module_prose(arch["markdown"]) or arch["title"],
+                                  topology=arch["topology"], status=arch["status"], open_risks=arch["openRisks"],
+                                  run_id=run_id, job_id=arch["jobId"], job_version=arch["jobVersion"],
+                                  goal_rev=arch["goalRev"], source_key=f"demoted|{rev}")
+                pins = {r["id"]: r for r in fields.get("refs", [])}
+                original = next(v["refs"] for v in data["versions"] if v["rev"] == rev)
+                pins.update((r["id"], r) for r in original)
+                fields["refs"] = list(pins.values())
+                fields["reason"] = d.get("reason") or f"从项目架构 V{rev} 转入模块架构"
+                self._check_arch_material(pid, fields)
+                result = self.store.demote_architecture_to_module(pid, rev, **fields, request_id=request,
+                                                                 request_fingerprint=fingerprint)
+            else:
+                fields = self._module_identity(pid, d)
+                markdown = core_store._text(d.get("markdown"), 512000, "架构正文", required=True, keep=True)
+                need(d.get("topology") is None or type(d["topology"]) is dict, "模块拓扑应为对象。")
+                title = d.get("title") or fields["module_name"] + " · 模块架构"
+                topology = parse_or_synthesize_topology(markdown, fallback=d.get("topology"), pmic_only=True)
+                previous = self.store.get_module_architecture(pid, fields["module_key"], include_refs=True)
+                if previous["versions"]:
+                    prior = previous["versions"][0]
+                    fields.update(refs=prior["refs"], run_id=prior["runId"])
+                result = self.store.save_module_architecture(pid, **fields, title=title, markdown=markdown,
+                    topology=topology, reason=d.get("reason", ""), request_id=request, request_fingerprint=fingerprint)
+            return self._module_response(result)
+
+    def _patch_system_module(self, d):
+        fields = {"summary", "targets", "interface", "signals", "phase"}
+        need(set(d) <= fields | {"action", "projectId", "requestId", "moduleKey", "moduleRev", "baseArchRev",
+                                 "reason"}, "架构部分替代参数无效。")
+        pid = core_store._identifier(d.get("projectId"), "P")
+        key = plain(d.get("moduleKey"), 160)
+        request = core_store._request_id(d.get("requestId"))
+        fingerprint = core_jobs.fingerprint({k: v for k, v in d.items() if k != "requestId"})
+        with self.desk.lock:
+            self._ensure_task_access(pid)
+            if prior := self.store.architecture_receipt(pid, request, fingerprint):
+                return self._architecture_receipt_visibility(pid, prior)
+            self._check_arch_material(pid, d)
+            system = self.store.get_architecture(pid, d.get("baseArchRev"), include_refs=True)
+            module = self.store.get_module_architecture(pid, key, d.get("moduleRev"), include_refs=True)
+            base, mod = system["architecture"], module["moduleArchitecture"]
+            need(base and mod, "请指定已有系统架构和模块架构。")
+            base_rev = base["rev"]
+            graph = base["topology"]
+            block = _module_block(graph.get("blocks", []), mod["moduleId"], mod["moduleName"])
+            need(block, "系统架构中缺少对应模块，请核对模块标识与名称。")
+            updates = _module_charter(mod["charter"], {k: d[k] for k in fields if k in d})
+            shifted = any(k in updates and updates[k] != block.get(k, "") for k in ("targets", "interface"))
+            block.update(updates)
+            markdown = _patch_module_section(base["markdown"], graph, block)
+            if "drawingBasis" in base:
+                graph["drawingBasis"] = base["drawingBasis"]
+            risks = list(dict.fromkeys(base["openRisks"] + mod["openRisks"]))
+            if shifted:
+                risks.append(f"{block['name']}的配额或接口发生变化，需复核上下游驱动负载、偏置电流预算与环路稳定裕量。")
+            refs = {}
+            for record, rev in ((system, base_rev), (module, mod["rev"])):
+                pins = next(v["refs"] for v in record["versions"] if v["rev"] == rev)
+                refs.update((r["id"], r) for r in pins)
+            source = f"{_MANUAL_ARCH_BASE}{base_rev}|modpatch|{key}@{mod['rev']}|{request}"
+            reason = d.get("reason") or f"部分替代 · {mod['moduleName']} V{mod['rev']}"
+            self._check_arch_material(pid, [markdown, block, risks, reason])
+            result = self.store.save_architecture(
+                pid, base["title"], markdown, graph, source_key=source, refs=list(refs.values()),
+                goal_rev=base["goalRev"], status="needs_verify" if shifted or risks else "manual",
+                open_risks=risks, reason=reason, request_id=request, request_fingerprint=fingerprint,
+                patch=dict(baseArchRev=base_rev, moduleKey=key, moduleRev=mod["rev"], quotaShifted=shifted))
+            return self._architecture_receipt_visibility(pid, result)
+
     def _publish_run_architecture(self, d):
         need(set(d) == {"action", "projectId", "runId", "requestId"}
              and core_jobs.match(core_jobs.RUN, d["runId"]), "请指定本项目的工作轮次。")
@@ -9023,6 +9380,8 @@ class CoreService:
                 final = next((self.desk.rows[k] for k in ids if self.desk.rows[k]["phase"] == "check"),
                              self.desk.rows[ids[-1]])
             need(final and final.get("coreProject") == pid, "本项目没有这次工作。")
+            if self._is_module_scoped_run(self.desk.members(final), (current_result(final) or {}).get("text", "")):
+                raise ValueError("局部模块或支路作业不可覆盖顶层「项目架构」，请存为模块架构后按需执行部分替代。")
             return self._save_run_architecture(final, request_uuid(d["requestId"]).hex)
 
     def _save_run_architecture(self, task, request_id=None):
@@ -9035,6 +9394,15 @@ class CoreService:
             prior = self.store.architecture_receipt(pid, request_id, fingerprint)
             if prior:
                 return self._architecture_receipt_visibility(pid, prior)
+        fields = self._run_architecture_fields(task)
+        source = fields["source_key"]
+        request = request_id or uuid.uuid5(uuid.NAMESPACE_URL, f"aw.local.architecture.{pid}.{source}").hex
+        receipt = self.store.save_architecture(pid, **fields, request_id=request, request_fingerprint=fingerprint)
+        self.failures.get(pid, {}).pop(task["id"], None)
+        return self._architecture_receipt_visibility(pid, receipt)
+
+    def _run_architecture_fields(self, task):
+        pid, run_id = task["coreProject"], task["coreRun"]
         view, check_basis = self._live_view(pid)
         members = self.desk.members(task)
         fresh(not any(m.get("supersededBy") for m in members), "本轮工作已被替代，请复核最新版本。")
@@ -9056,7 +9424,7 @@ class CoreService:
         if self.pmic_only and (parents := self._run_arch_revs(pid, run_id, view=view)):
             # Preserve the original digest for inherited pins. A newer direct revision
             # can supersede a pin below without removing the parent edge on the run.
-            for origin in reversed(self.store.list_architectures(pid, include_refs=True)):
+            for origin in reversed(self.store.list_architectures(pid, include_refs=True, include_demoted=True)):
                 if origin["rev"] in parents:
                     refs.update((r["id"], r) for r in origin["refs"]
                                 if lookup.get(r["id"], {}).get("projectId") == pid)
@@ -9154,15 +9522,10 @@ class CoreService:
         heading = re.search(r"(?m)^#\s+(.+)$", markdown)
         title = (heading[1].strip() if heading else project["name"] + " · 项目架构")[:160]
         self._check_arch_material(pid, [title, markdown, topology, risks])
-        request = request_id or uuid.uuid5(uuid.NAMESPACE_URL, f"aw.local.architecture.{pid}.{source}").hex
-        receipt = self.store.save_architecture(
-            pid, title, markdown, topology, status=status, open_risks=list(dict.fromkeys(risks)),
-            source_key=source, run_id=run_id, job_id=task["id"], job_version=version,
-            goal_rev=task["coreGoalRev"], refs=list(refs.values()), reason=reason, request_id=request,
-            request_fingerprint=fingerprint,
-        )
-        self.failures.get(pid, {}).pop(task["id"], None)
-        return self._architecture_receipt_visibility(pid, receipt)
+        return dict(title=title, markdown=markdown, topology=topology, status=status,
+                    open_risks=list(dict.fromkeys(risks)), source_key=source, run_id=run_id,
+                    job_id=task["id"], job_version=version, goal_rev=task["coreGoalRev"],
+                    refs=list(refs.values()), reason=reason)
 
     def _distill_architecture_cards(self, d):
         need(set(d) <= {"action", "projectId", "text", "sourceLabel", "rev", "jobId", "jobVersion", "requestId"},
@@ -9197,7 +9560,7 @@ class CoreService:
             refs = []
             origins = set()
             if rev not in (None, ""):
-                arch = self.store.get_architecture(pid, rev)["architecture"]
+                arch = self.store.get_architecture(pid, rev, include_demoted=True)["architecture"]
                 rev = arch["rev"]
                 origins.add(rev)
                 if self.pmic_only:
@@ -9234,7 +9597,7 @@ class CoreService:
                        or self._private_references(pid, refs, codes, sources=sources))
             if self.pmic_only and origins and not offline:
                 live_view = self.view(pid)
-                versions = self.store.list_architectures(pid, include_refs=True)
+                versions = self.store.list_architectures(pid, include_refs=True, include_demoted=True)
                 closure_refs = self._architecture_closure_refs(pid, arch_revs=origins, view=live_view)
                 offline = (
                     bool(origins & self._restricted_arch_revs(live_view, versions, codes))
@@ -9388,7 +9751,7 @@ class CoreService:
             self.failures.get(pid, {}).pop(tid, None)
             return result
 
-    def on_delivery(self, tid, *, seen=(), strict=False):
+    def on_delivery(self, tid, *, seen=(), strict=False, module_saved=False):
         with self.desk.lock:
             t = self.desk.rows.get(tid)
             if t:
@@ -9419,7 +9782,13 @@ class CoreService:
                 return
             try:
                 if architecture:
-                    self._save_run_architecture(t)
+                    if module_saved or self._is_module_scoped_run(self.desk.members(t), res["text"]):
+                        if not module_saved:
+                            self._save_run_module_architecture(t)
+                        if "```aw-cards" in res["text"].lower():
+                            self._collect_cards(t, seen, allow_empty=True)
+                    else:
+                        self._save_run_architecture(t)
                 elif t.get("coreTarget") == "cards" or (released and t.get("releasedWithRisks")):
                     self._collect_cards(t, seen, allow_empty=self.pmic_only)
                 else:
@@ -9525,13 +9894,24 @@ class CoreService:
             if not rows or self.collab.is_removed_member(pid):
                 return
             seen = {c.get("sourceKey", "") for c in self.store.view(pid)["cards"]}
-            published = {(a["jobId"], a["jobVersion"]) for a in self.store.list_architectures(pid)}
+            published = {(a["jobId"], a["jobVersion"])
+                         for a in self.store.list_architectures(pid, include_demoted=True)}
+            module_jobs = set()
+            if self.pmic_only:
+                with self.store._open() as db:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='project_module_architectures'").fetchone():
+                        module_jobs = {tuple(r) for r in db.execute(
+                            "SELECT job_id,job_version FROM project_module_architectures WHERE project_id=?", (pid,))}
             for t in rows:
                 latest = current_result(t)
                 if not latest:
                     continue
                 if t.get("coreTarget") == "architecture":
-                    if (t["id"], latest["version"]) in published:
+                    job = (t["id"], latest["version"])
+                    if job in module_jobs and "```aw-cards" in latest["text"].lower():
+                        self.on_delivery(t["id"], seen=seen, strict=strict, module_saved=True)
+                        continue
+                    if job in published or job in module_jobs:
                         self.failures.get(pid, {}).pop(t["id"], None)
                         continue
                 elif not t.get("coreTarget") and any(
@@ -9931,6 +10311,10 @@ class CoreService:
                 return self._synthesize_external_library(d)
             if action == "importExternalLibrary":
                 return self._import_external_library(d)
+            if action in ("saveModuleArchitecture", "demoteArchitectureToModule"):
+                return self._module_action(d)
+            if action == "patchSystemArchWithModule":
+                return self._patch_system_module(d)
             if action == "synthesizeSignalFlow":
                 return self._synthesize_signal_flow(d)
             if action == "adoptSharedArchitecture":

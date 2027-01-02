@@ -3765,6 +3765,26 @@ body.aw-core[data-edition="pmic"] .review-empty .cv-list { padding-bottom: 12px;
 .arch-edge-modes button.mini:disabled { cursor: default; opacity: .65; }
 .arch-edge-modes button.mini[aria-pressed="true"] { color: var(--cyan); background: var(--cyan-bg); }
 #archBlockInspector { padding: 12px 4px 0; }
+.mod-arch-panel, .mod-arch-run-bar.panel {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--ink, var(--fg));
+  overflow-wrap: anywhere;
+}
+.mod-arch-panel { margin-top: 14px; background: var(--bg); }
+body.aw-core[data-edition="pmic"] #archBlockInspector .mod-arch-panel h4 { margin: 0; }
+.mod-arch-panel [data-mod-arch-rev] { width: auto; padding: 4px 8px; }
+.mod-arch-panel summary { cursor: pointer; font-weight: 600; }
+.mod-arch-panel .arch-document { max-height: 50dvh; overflow: auto; margin-top: 8px; }
+.mod-arch-diagram { min-width: 0; }
+.mod-arch-diagram > .row { margin-bottom: 6px; }
+.mod-arch-run-bar.panel { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); align-items: center; }
+.mod-arch-run-bar .buttonbar:only-child { grid-column: 1 / -1; }
 #archBlockInspector h3 { color: var(--mint); font-size: 16px; }
 #archBlockInspector p { margin: 5px 0 8px; color: var(--text); white-space: pre-wrap; }
 body.aw-core[data-edition="pmic"] #archBlockInspector {
@@ -3938,7 +3958,7 @@ body.aw-core[data-edition="pmic"] #archBlockInspector .chip {
 .arch-zone { fill: var(--fg); font-size: 14px; font-weight: 700; letter-spacing: 1px; }
 .arch-net { fill: var(--mint); font-weight: 700; }
 .arch-die { fill: var(--arch-die); stroke: var(--emphasis); stroke-width: 1.6; }
-#arch-grid circle { fill: var(--edge); opacity: .65; }
+#arch-grid circle, #mod-arch-grid circle { fill: var(--edge); opacity: .65; }
 .arch-pad { fill: var(--chip); stroke: var(--soft); stroke-width: 1.4; }
 .arch-wire, .arch-terminal, .arch-feedback, .arch-svg-flow path {
   fill: none;
@@ -3950,7 +3970,7 @@ body.aw-core[data-edition="pmic"] #archBlockInspector .chip {
 .arch-terminal { fill: var(--arch-board); }
 .arch-junction { fill: var(--arch-wire); }
 .arch-feedback { stroke: var(--violet); }
-#arch-arrow path { fill: var(--soft); fill: context-stroke; }
+#arch-arrow path, #mod-arch-arrow path { fill: var(--soft); fill: context-stroke; }
 .arch-diagram-wrap [data-group="power"] { --ink: var(--mint); --wash: var(--mint-bg); }
 .arch-diagram-wrap [data-group="control"] { --ink: var(--cyan); --wash: var(--cyan-bg); }
 .arch-diagram-wrap [data-group="analog"] { --ink: var(--violet); --wash: var(--violet-bg); }

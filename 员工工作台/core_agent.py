@@ -150,18 +150,18 @@ def _unique(pairs):
     return result
 
 
-def _shape(value, spec):
+def _shape(value, spec, str_limit):
     kind = spec["type"]
     if kind == "object":
         _require(type(value) is dict and set(value) == set(spec["properties"]))
         for k, sub in spec["properties"].items():
-            _shape(value[k], sub)
+            _shape(value[k], sub, str_limit)
     elif kind == "array":
         _require(type(value) is list and len(value) <= 24)
         for row in value:
-            _shape(row, spec["items"])
+            _shape(row, spec["items"], str_limit)
     elif kind == "string":
-        _text(value, team.MAX_DELIVERY, False)
+        _text(value, str_limit, False)
         _require("enum" not in spec or value in spec["enum"])
     elif kind == "boolean":
         _require(type(value) is bool)
@@ -186,16 +186,19 @@ def _queries(values):
     return [_text(q, 120) for q in values]
 
 
-def _delivery(data, task):
+def _delivery(data, task, str_limit):
     if task["mode"] == "ask" or task["phase"] == "work":
-        return _text(data["deliverable"], team.MAX_DELIVERY), ("deliverable",)
+        return _text(data["deliverable"], str_limit), ("deliverable",)
     fields = _CHECK if task["phase"] == "check" else _FINAL
     return json.dumps({k: data[k] for k in fields}, ensure_ascii=False), fields
 
 
 def parse(raw, task, spec, *, synthetic=False):
     """Only injected executors may return a V1.0 body or CHECK/FINAL object."""
-    _require(type(raw) is str and raw.strip() and len(raw.encode("utf-8")) <= 512 * 1024)
+    str_limit = team.delivery_limit(task)
+    # An escaped Chinese character occupies six ASCII bytes on the JSON wire.
+    wire_limit = 512 * 1024 + 6 * (str_limit - team.MAX_DELIVERY)
+    _require(type(raw) is str and raw.strip() and len(raw.encode("utf-8")) <= wire_limit)
     try:
         data = json.loads(raw, object_pairs_hook=_unique)
     except json.JSONDecodeError:
@@ -209,12 +212,12 @@ def parse(raw, task, spec, *, synthetic=False):
         # Tests and integrations can omit unused branches. Production is always strict.
         empty = {"array": [], "string": "", "boolean": False}
         data = {**{k: empty[v["type"]] for k, v in spec["properties"].items()}, **data}
-    _shape(data, spec)
+    _shape(data, spec, str_limit)
     action = data["action"]
     selected = {"action"}
     result = dict(action=action)
     if action == "deliver":
-        result["text"], fields = _delivery(data, task)
+        result["text"], fields = _delivery(data, task, str_limit)
         selected.update(fields)
     elif action == "ask_engineer":
         result["choice"] = _choice(data)
@@ -243,7 +246,8 @@ def parse(raw, task, spec, *, synthetic=False):
             _require(1 <= len(data["files"]) <= core_sysread.MAX_FILES)
             result["files"] = data["files"]
             selected.add("files")
-    _require(all(not v for k, v in data.items() if k not in selected))
+    if action != "deliver":
+        _require(all(not v for k, v in data.items() if k not in selected))
     return result
 
 

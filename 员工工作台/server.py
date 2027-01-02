@@ -777,6 +777,10 @@ class Http(BaseHTTPRequestHandler):
                 if set(q)!={"read"}:
                     raise ValueError("本机技能仅从固定目录读取。")
                 return self.reply(200,dict(ok=True,items=svc.skills.discover()))
+            if what=="moduleArchitecture" and svc.pmic_only:
+                if not pid or not q.get("module") or set(q)-{"read","project","module","rev"}:
+                    raise ValueError("请指定项目、模块和可选的架构版本。")
+                return self.reply(200,svc.get_module_architecture(pid,q["module"],q.get("rev","")))
             if what=="architecture":
                 if not pid or set(q)-{"read","project","rev"}:
                     raise ValueError("请指定项目和可选的架构版本。")

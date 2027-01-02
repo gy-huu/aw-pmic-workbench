@@ -1563,7 +1563,7 @@ class Desk:
                 math_fields["source_versions"] = self._versions(t)
                 t.pop("coreCorrection", None)
                 if phase in ("manual", "summary"):
-                    structured = team.core_result(r["text"])
+                    structured = team.core_result(r["text"], team.delivery_limit(t))
                     # Architecture revisions track unresolved findings separately from actual decisions.
                     if target != "approved" and t.get("open_findings") and t.get("coreTarget") != "architecture":
                         structured.update(needs_decision=True, decision=structured.get("decision") or "仍有未决缺陷，请先修订并独立复核。")

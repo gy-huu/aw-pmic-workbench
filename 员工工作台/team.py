@@ -213,6 +213,13 @@ PLANNER = obj(
 CHECK = obj(report=string(), fixes=array(obj(task=string(), reason=string())))
 CHECK_RULE = "同一 task 的多项关键错误须合并为同一条 reason，每个 task 编号至多出现一次。"
 MAX_DELIVERY = 32000
+ARCH_MAX_DELIVERY = 96000
+
+
+def delivery_limit(task=None):
+    return ARCH_MAX_DELIVERY if isinstance(task, dict) and task.get("coreTarget") == "architecture" else MAX_DELIVERY
+
+
 _MAX_FIX = 5000
 _FIX_SUFFIX = "…（其余同卡复核细节见独立复核报告）"
 FINAL = obj(
@@ -1145,21 +1152,22 @@ def nonempty(x, maximum=MAX_DELIVERY):
     return x.strip()
 
 
-def core_result(body):
+def core_result(body, maximum=MAX_DELIVERY):
     data = json.loads(body)
     if type(data) is not dict or set(data) != set(FINAL["properties"]) or type(data["needs_decision"]) is not bool:
         raise ValueError("知识交付需要完整的结论、决策判断与下一步")
     if not isinstance(data["decision"], str) or len(data["decision"]) > MAX_DELIVERY:
         raise ValueError("知识交付决策字段无效")
-    return dict(deliverable=nonempty(data["deliverable"]),needs_decision=data["needs_decision"],
+    return dict(deliverable=nonempty(data["deliverable"], maximum),needs_decision=data["needs_decision"],
                 decision=nonempty(data["decision"]) if data["needs_decision"] else "",
                 next_step=nonempty(data["next_step"]))
 
 
 def interpret(t, body, prior):
+    limit = delivery_limit(t)
     if t["mode"] == "ask" or t["phase"] == "work":
-        return nonempty(body), None
-    x = core_result(body) if t.get("coreRun") and t["phase"] in ("manual","summary") else json.loads(body)
+        return nonempty(body, limit), None
+    x = core_result(body, limit) if t.get("coreRun") and t["phase"] in ("manual","summary") else json.loads(body)
     if not isinstance(x, dict):
         raise ValueError("模型须交付对象")
     if t["phase"] == "plan":
@@ -1198,13 +1206,13 @@ def interpret(t, body, prior):
             if len(merged) > _MAX_FIX:
                 merged = merged[: _MAX_FIX - len(_FIX_SUFFIX)].rstrip() + _FIX_SUFFIX
             fixes[task] = merged
-        return nonempty(x["report"]) + (
+        return nonempty(x["report"], limit) + (
             "\n\n" + "\n".join(k + " · " + v for k, v in fixes.items()) if fixes else ""
         ), fixes
     if t["phase"] in ("manual", "summary"):
         if type(x["needs_decision"]) is not bool:
             raise ValueError("缺少负责人事项判断")
-        return nonempty(x["deliverable"]) + (
+        return nonempty(x["deliverable"], limit) + (
             "\n\n请你决定\n" + nonempty(x["decision"]) if x["needs_decision"] else ""
         ) + "\n\n建议下一步\n" + nonempty(x["next_step"]), x["needs_decision"]
     raise ValueError("未知岗位任务")

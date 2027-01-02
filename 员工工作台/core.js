@@ -213,6 +213,7 @@
       'dismissRun', 'refreshRetryStep', 'openCompactChecklists', 'advanceMaturityRun', 'releaseRunDecision', 'returnRunFixes',
       'newArchEvalFlow', 'adoptWinnerToSystemArch', 'reconcileArchFromModules', 'reevaluateAllArchs', 'drillSubblockOpt',
       'adoptVerdictSandbox', 'continueWinnerRun', 'captureVerdictCounterexamples', 'promoteSandboxBaseline', 'switchSandboxToProposal',
+      'openModuleSignalFlow', 'extractModuleArchFromRun', 'openPatchSystemArch',
       'openSignalFlowModal', 'drawingToSignalFlow', 'collabPublishArch', 'adoptSharedArch'] : []),
   ]);
   const btn = (action, label, key = '', css = '', extra = '') =>
@@ -3246,7 +3247,7 @@
     };
   }
   function zoomArch(button, action) {
-    const wrap = button.closest('.arch-schematic, .archive-architecture, .cockpit-signal-flow')?.querySelector('.arch-diagram-wrap');
+    const wrap = button.closest('.mod-arch-diagram, .arch-schematic, .archive-architecture, .cockpit-signal-flow')?.querySelector('.arch-diagram-wrap');
     if (!wrap) return;
     const svg = wrap.querySelector('svg'), width = svg.viewBox.baseVal.width;
     const fit = action === 'fit', before = svg.getBoundingClientRect();
@@ -5128,9 +5129,12 @@
     const inExcerpt = matcher(tokens.filter((s) => s === name || s === stem || /^[A-Z]{3,}$/.test(s)));
     return { mentions, inExcerpt };
   }
+  function moduleStem(text) {
+    return text.replace(/\([^)]*\)/g, '').replace(/(?:模块|单元|电路|设计)+$/, '').trim();
+  }
   function moduleTextOwner(blocks) {
     const normalize = (s) => String(s || '').normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
-    const stem = (s) => s.replace(/\([^)]*\)/g, '').replace(/(?:模块|单元|电路|设计)+$/, '').trim();
+    const stem = moduleStem;
     const labels = blocks.map((block) => {
       const name = normalize(block.name);
       return { block, name, key: stem(name), ...moduleMatcher(block.name) };
@@ -5831,7 +5835,8 @@
   function archPage() {
     return '<div id="archPage" class="stack" aria-busy="true">' + note('正在读取项目架构…') + '</div>';
   }
-  function openSignalFlowModal({ basis = '', drawingId = '', brief = '' } = {}) {
+  function openSignalFlowModal({ basis = '', drawingId = '', brief = '', scope = 'system',
+    moduleId = '', moduleName = '', sysArchRev = 0 } = {}) {
     if (!pmic || ingestingOrCreating() || ($('panel').open && !discardPanel())) return;
     if (!project()) return tell('请先建立或选择项目，再生成信号流图。');
     if (projectReadOnly()) return tell(readOnlyHint);
@@ -5851,7 +5856,8 @@
     const { lib, cell } = state.projectCadence || {};
     const context = lib && cell ? tag(`当前绑定模块：${lib} / ${cell}`, 'info') : '';
     const fallback = ['brief', 'cadence'].includes(basis) ? basis : '';
-    const form = modal('⚡ 快速生成模块信号流图', `
+    const scoped = scope === 'module';
+    const form = modal(scoped ? `⚡ 快速生成「${moduleName || moduleId}」模块支路信号流图` : '⚡ 快速生成模块信号流图', `
       <div class="cardline"><span class="chip ok" data-signal-mode role="status">本机生成</span>${context}</div>
       <label class="form-group"><span>从已上传原理图 / 版图 JSON 提取端口与模块连接</span>
         <select name="basis">
@@ -5863,17 +5869,23 @@
       <small class="muted">选用图纸或沙盒时，提取全程在本机完成。</small>
       ${field('模块与信号流简述（可选）', 'brief', brief, 6000,
         '例如：VIN, VREF -> 误差放大器 EA -> PWM 比较与逻辑 -> 死区驱动 -> 同步功率级 -> SW；FB -> EA；OCP/UVLO -> 保护仲裁 -> 逻辑（留空则直接按所选图纸或当前模块规格自动提取）', 5)}
-      ${note('生成的信号流框图将存为新的项目架构版本。请对照原件复核模块、端口与连线。')}`,
+      ${note(scoped ? '保存至本模块独立架构（不新增顶层系统架构版次）' :
+        '生成的信号流框图将存为新的项目架构版本。请对照原件复核模块、端口与连线。')}`,
     '生成信号流框图', async (fd, f) => {
       if (projectReadOnly()) throw Error(readOnlyHint);
       const current = guardUI(), pid = project(), brief = fd.get('brief').trim();
       const source = fd.get('basis') || fallback;
       const payload = { action: 'synthesizeSignalFlow', projectId: pid, requestId: (f.dataset.rid ||= uid()),
+        ...(scoped ? { scope: 'module', moduleId, moduleName, sysArchRev } : {}),
         ...(source ? { basis: source } : {}), ...(brief ? { brief } : {}) };
       const advice = Boolean(fd.get('useModelAdvice')) && !source;
       const result = advice
         ? await post({ ...payload, useModelAdvice: true }, 120000) : await post(payload);
       if (!current()) return;
+      if (scoped) {
+        close();
+        return refreshModuleArchitecture(result, moduleId, moduleName);
+      }
       selectedArchRev = String(result.rev || '');
       archDraftCount = 0;
       const synced = await refresh(pid, true, true);
@@ -5897,8 +5909,20 @@
     });
     return form;
   }
+  const moduleTask = /开展\s*「[^」\n]+」\s*(?:子模块设计|M[1-4]\b)/;
+  function isModuleScopedRun(r) {
+    return Boolean(pmic && r && !isArchRouteEval(r) && (['module', 'subblock_opt'].includes(r.taskTier) ||
+      r.coreBlockId || r.sourceBlockId || moduleTask.test(r.task || '')));
+  }
   function canPublishRunArch(r) {
     if (!pmic || !r || r.flow === 'distill' || !r.steps?.length) return false;
+    const archEval = r.taskTier === 'subblock_opt' && (() => {
+      const rows = r.subtasks || (r.steps || []).filter((s) => s.phase === 'work' && s.coreSubtask &&
+        !['research', 'feasibility'].includes(s.worker));
+      return rows.length > 0 && rows.every((s) => s.worker === 'architect');
+    })();
+    if (!archEval && (['module', 'subblock_opt'].includes(r.taskTier) || r.coreBlockId || r.sourceBlockId ||
+        /开展\s*「[^」\n]+」\s*(?:子模块设计|M[1-4]\b)/.test(r.task || ''))) return false;
     if (r.deliveryTarget !== 'architecture' && r.taskTier !== 'system' &&
         (r.deliveryTarget || !r.steps.some((s) => s.worker === 'architect' || s.phase === 'architect'))) return false;
     // State snapshots carry only the delivered version. Older detail replies may only have history.
@@ -5985,7 +6009,7 @@
   }
   function archSectionMatcher(topology) {
     const normalize = (text) => text.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
-    const stem = (text) => text.replace(/\([^)]*\)/g, '').replace(/(?:模块|单元|电路|设计)+$/, '').trim();
+    const stem = moduleStem;
     const modules = cleanArchTopology(topology).blocks.map((block) => {
       const label = normalize(block.name);
       return { block, label, key: stem(label), ...moduleMatcher(block.name) };
@@ -6393,6 +6417,185 @@
     const fence = /^[ \t]*(`{3,}|~{3,})[ \t]*verilog-?a\b[^\n]*\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim;
     return [...markdown.matchAll(fence)].map((match) => match[2].trimEnd()).filter(Boolean);
   }
+  const moduleArchCache = new Map();
+  const moduleNameKey = (name) => moduleStem(String(name || '').normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' '));
+  function findModuleArchSummaryForBlock(block) {
+    const rows = state.moduleArchitectures || [], stem = moduleNameKey(block.name);
+    return (block.id && rows.find((m) => m.moduleId === block.id || m.moduleKey === block.id)) ||
+      (stem && rows.find((m) => moduleNameKey(m.moduleName) === stem));
+  }
+  function findModuleArchSummaryForRun(r) {
+    return (state.moduleArchitectures || []).find((m) => m.runId === r.id) ||
+      findModuleArchSummaryForBlock({ id: r.coreBlockId || r.sourceBlockId, name: pmicModuleName(r.task) });
+  }
+  async function loadModuleArchitecture(moduleKey, rev = '') {
+    const pid = project(), epoch = projectEpoch;
+    const latestRev = state.moduleArchitectures?.find((m) => m.moduleKey === moduleKey)?.rev;
+    const key = pid + ':' + moduleKey + ':' + (rev || latestRev);
+    let request = moduleArchCache.get(key);
+    if (!request) {
+      request = get('moduleArchitecture', { module: moduleKey, ...(rev ? { rev } : {}) });
+      moduleArchCache.set(key, request);
+    }
+    try {
+      const data = await request, detail = data.moduleArchitecture;
+      if (stopped || epoch !== projectEpoch || data.projectId !== pid || data.moduleKey !== moduleKey ||
+          moduleArchCache.get(key) !== request) throw Error(projectHint);
+      if (!detail || String(detail.rev) !== String(rev || latestRev || data.currentRev))
+        throw Error('模块架构版次已变化，请刷新后重新选择。');
+      return data;
+    } catch (e) {
+      if (moduleArchCache.get(key) === request) moduleArchCache.delete(key);
+      throw e;
+    }
+  }
+  async function refreshModuleArchitecture(res, blockId, blockName) {
+    const pid = project(), epoch = projectEpoch;
+    const prefix = pid + ':' + (res.moduleKey || res.moduleArchitecture?.moduleKey || blockId) + ':';
+    for (const key of moduleArchCache.keys()) if (key.startsWith(prefix)) moduleArchCache.delete(key);
+    if (blockId && $('archPage')) $('archPage').pendingBlock = blockId;
+    await refresh(pid, true);
+    if (!stopped && epoch === projectEpoch)
+      toast(`已生成「${res.moduleArchitecture?.moduleName || blockName || '本模块'}」模块架构 V${res.rev || res.moduleRev}`);
+  }
+  const standaloneArchStyle = `<style>
+    .arch-die { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; }
+    .arch-pad { fill: #ffffff; stroke: #475569; stroke-width: 1.4; }
+    .arch-wire, .arch-svg-flow path, .arch-feedback { fill: none; stroke: #475569; stroke-width: 1.5; }
+    .arch-wire-inferred { stroke-dasharray: 5 4; }
+    .arch-terminal, .arch-junction, #arch-arrow path { fill: #334155; stroke: #334155; }
+    #arch-grid circle { fill: #cbd5e1; }
+    .arch-svg-block rect { fill: #ffffff; stroke: #64748b; stroke-width: 1.6; }
+    .arch-svg-block[data-group="power"] rect { stroke: #d97706; fill: #fffbeb; }
+    .arch-svg-block[data-group="control"] rect { stroke: #2563eb; fill: #eff6ff; }
+    .arch-svg-block[data-group="analog"] rect { stroke: #059669; fill: #ecfdf5; }
+    .arch-svg-block[data-group="protect"] rect { stroke: #dc2626; fill: #fef2f2; }
+    .arch-legend[data-group="power"] circle { fill: #d97706; }
+    .arch-legend[data-group="control"] circle { fill: #2563eb; }
+    .arch-legend[data-group="analog"] circle { fill: #059669; }
+    .arch-legend[data-group="protect"] circle { fill: #dc2626; }
+    .arch-block-name { font: 600 12.5px system-ui, "Microsoft YaHei", sans-serif; fill: #0f172a; text-anchor: middle; }
+    .arch-block-signals, .arch-flow-label, text { font: 11.5px system-ui, "Microsoft YaHei", sans-serif; fill: #334155; text-anchor: middle; }
+    .arch-label-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; }
+    .arch-zone { font: 600 12px system-ui, "Microsoft YaHei", sans-serif; fill: #475569; text-anchor: middle; }
+  </style>`;
+  function exportModuleArchMd(detail, safeName) {
+    downloadBlob(new Blob([detail.cleanMarkdown || detail.markdown], { type: 'text/markdown;charset=utf-8' }),
+      `${safeName}_模块架构_V${detail.rev}.md`);
+  }
+  function exportModuleArchSvg(detail, safeName) {
+    const clean = cleanArchTopology(detail.topology);
+    if (!clean.blocks.length && !clean.pins.length) return tell('此版模块架构缺少支路与端口，请先补充信号流。');
+    const svg = drawArchSvg(clean, false, false).match(/<svg\b[\s\S]*?<\/svg>/)[0]
+      .replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ')
+      .replace('<defs>', '<defs>' + standaloneArchStyle);
+    downloadBlob(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `${safeName}_支路框图_V${detail.rev}.svg`);
+  }
+  function exportModuleArchVa(detail, safeName) {
+    const models = archVerilogA(detail.markdown || '');
+    if (!models.length) return tell('此版模块架构中未找到 Verilog-A 代码块。');
+    downloadBlob(new Blob([models.join('\n\n') + '\n'], { type: 'text/plain;charset=utf-8' }), `${safeName}_v${detail.rev}.va`);
+  }
+  async function openPatchSystemArch(moduleKey, rev) {
+    if ($('panel').open && !discardPanel()) return;
+    const current = guardUI(true), root = $('archPage');
+    const baseRev = root?.architecture?.rev || state.architectures?.[0]?.rev;
+    if (!baseRev) return tell('请先建立包含目标模块的系统架构。');
+    const [{ moduleArchitecture: mod }, { architecture: base }] = await Promise.all([
+      loadModuleArchitecture(moduleKey, rev), get('architecture', { rev: baseRev }),
+    ]);
+    if (!current() || (root && root.architecture?.rev !== baseRev)) return;
+    if (base?.rev !== baseRev) return tell('系统架构版次已变化，请刷新后重试。');
+    const blocks = cleanArchTopology(base.topology).blocks, name = moduleNameKey(mod.moduleName);
+    const target = blocks.find((b) => b.id === mod.moduleId) || blocks.find((b) => name && moduleNameKey(b.name) === name);
+    if (!target) return tell(`项目架构 V${baseRev} 中未找到「${mod.moduleName}」，请核对模块编号与名称。`);
+    const charter = mod.charter || {}, signals = charter.signals?.length ? charter.signals : target.signals;
+    const form = modal(`部分替代至系统架构 · ${mod.moduleName}`, `
+      ${note(`仅局部更新系统架构中的「${mod.moduleName}」单个模块配额、接口与章节，其余片内模块、封装引脚及无关信号连线保持 V${baseRev} 原样不变（0 次模型调用）。`)}
+      <div class="hgroup">${tag('模块架构 V' + mod.rev, 'info')}${tag('目标模块 · ' + target.name)}</div>
+      ${field('模块职责与摘要', 'summary', charter.summary || target.summary, 240, '', 2)}
+      ${field('定量配额与目标', 'targets', charter.targets || target.targets, 240, '', 2)}
+      ${field('上下游接口与扇出边界', 'interface', charter.interface || target.interface, 240, '', 2)}
+      ${field('接口信号（逗号分隔）', 'signals', signals.join(', '), 4000)}
+      ${field('修订原因', 'reason', '', 1000, '记录配额变化、工况及对上下游的影响', 2)}`,
+    '确认局部替代并生成新版', async (fd, f) => {
+      const live = guardUI(), pid = project();
+      const signalsList = [...new Set(fd.get('signals').split(/[,，、;；\s]+/).filter(Boolean))];
+      const res = await mutation({ action: 'patchSystemArchWithModule', moduleKey: mod.moduleKey, moduleRev: mod.rev,
+        baseArchRev: baseRev, summary: fd.get('summary').trim(), targets: fd.get('targets').trim(),
+        interface: fd.get('interface').trim(), signals: signalsList, reason: fd.get('reason').trim() }, (f.dataset.rid ||= uid()));
+      if (!live()) return;
+      selectedArchRev = String(res.rev);
+      await refresh(pid, true, true);
+      if (!live()) return;
+      close();
+      if ($('archPage')) $('archPage').pendingBlock = target.id;
+      nav('arch', { archRev: selectedArchRev });
+      if ($('archPage')) $('archPage').pendingBlock = target.id;
+      toast(`已局部替代「${mod.moduleName}」并生成项目架构 V${res.rev}`);
+    });
+    form.addEventListener('input', () => { delete form.dataset.rid; });
+  }
+  function moduleArchButtons(mod) {
+    const button = (action, label) => btn(action, label, mod.moduleKey, 'mini secondary', `data-rev="${h(mod.rev)}"`);
+    return button('exportModuleArchMd', '⬇ 导出模块架构 (.md)') +
+      button('exportModuleArchSvg', '⬇ 导出支路框图 (.svg)') +
+      (mod.hasVerilogA || archVerilogA(mod.markdown || '').length ? button('exportModuleArchVa', '⬇ 导出模块模型 (.va)') : '') +
+      (projectReadOnly() ? '' : button('openPatchSystemArch', '🔀 部分替代至系统架构'));
+  }
+  function moduleArchRunBar(r) {
+    const mod = findModuleArchSummaryForRun(r);
+    if (!mod && (!r.done || projectReadOnly())) return '';
+    return `<section class="mod-arch-run-bar panel" data-run-module-arch>
+      ${mod ? `<b>${h(mod.moduleName)} · 模块架构 V${h(mod.rev)}</b>` : ''}
+      <div class="buttonbar">${mod ? moduleArchButtons(mod) : ''}
+        ${r.done > 0 && mod?.runId !== r.id ? btn('extractModuleArchFromRun',
+          mod ? '🔄 用本轮成果更新模块架构' : '🧩 提取生成本模块架构（直出 .md / .svg / .va）', r.id, 'mini primary') : ''}
+      </div></section>`;
+  }
+  function showModuleArchPanel(panel, block, progress, previous) {
+    const mod = findModuleArchSummaryForBlock(block), run = progress.matchedRun;
+    const attrs = `data-block-id="${h(block.id)}" data-block-name="${h(block.name)}"`;
+    const extract = run?.done > 0 && (!mod || !['queued', 'running', 'waiting', 'asking'].includes(run.state))
+      ? btn('extractModuleArchFromRun', mod ? '🔄 从模块作业刷新' : '🧩 从已完成作业提取模块架构', run.id, 'mini secondary', attrs) : '';
+    const head = `<div class="hgroup"><h4>本模块架构与内部支路</h4>${tag('独立归档 · 不占系统架构版次', 'info')}</div>`;
+    if (!mod) {
+      panel.innerHTML = head + `<small class="muted">本模块尚无独立架构。</small>
+        <div class="buttonbar">${extract}${btn('openModuleSignalFlow', '⚡ 快速生成本模块支路图', block.id, 'mini secondary', attrs)}</div>`;
+      return;
+    }
+    // Polling other jobs must preserve the chosen module version, preview and diagram zoom.
+    panel.signature = JSON.stringify([mod.moduleKey, mod.rev, block.id, block.name, extract, projectReadOnly()]);
+    if (previous?.signature === panel.signature && previous.querySelector('[data-do=exportModuleArchMd]')) {
+      panel.replaceWith(previous);
+      return;
+    }
+    async function display(rev) {
+      panel.innerHTML = head + note('正在读取模块架构…');
+      try {
+        const { moduleArchitecture: detail, versions = [] } = await loadModuleArchitecture(mod.moduleKey, rev);
+        if (!panel.isConnected) return;
+        const options = versions.map((v) => option(v.rev, 'V' + v.rev, detail.rev)).join('');
+        const selected = { ...detail, hasVerilogA: detail.rev === mod.rev && mod.hasVerilogA };
+        // Keep marker and pattern references local to the second diagram.
+        const diagram = renderArchSvg(detail.topology, false)
+          .replace(/(id="|url\(#)arch-(grid|arrow)\b/g, '$1mod-arch-$2');
+        panel.innerHTML = head + `<div class="row"><div class="hgroup"><b>模块架构 V${h(detail.rev)}</b>
+          ${versions.length > 1 ? `<select data-mod-arch-rev aria-label="切换模块架构版本">${options}</select>` : ''}
+          ${detail.sysArchRev ? tag('依据项目架构 V' + detail.sysArchRev) : ''}</div>
+          <div class="buttonbar">${moduleArchButtons(selected)}${extract}</div></div>
+          <div class="mod-arch-diagram">${diagram}</div>
+          <details><summary>查看模块架构详情与支路结论</summary>
+            <article class="arch-document">${renderArchMarkdown(detail.cleanMarkdown || detail.markdown, false, { step: true })}</article>
+          </details>`;
+        const select = panel.querySelector('[data-mod-arch-rev]');
+        if (select) select.onchange = () => display(select.value);
+      } catch (e) {
+        if (panel.isConnected) panel.innerHTML = head + note(e.message, true) + extract;
+      }
+    }
+    display(mod.rev);
+  }
   function archReport(a, versions, report, latestRev, local, diagram) {
     const title = archStatuses[a.status] || '待复核架构', risks = a.openRisks || [];
     const hasTopology = a.topology?.blocks?.length || a.topology?.pins?.length || a.topology?.application;
@@ -6527,7 +6730,8 @@
     const progress = matchModuleProgress(block, { architecture: root.architecture });
     const status = progress.pillSub || moduleProgressLabels[progress.tier];
     const charter = [['定量配额与目标', block.targets], ['上下游接口与扇出边界', block.interface]].filter(([, value]) => value);
-    $('archBlockInspector').innerHTML = `<div class="row">
+    const inspector = $('archBlockInspector'), previous = inspector.querySelector('[data-module-arch-panel]');
+    inspector.innerHTML = `<div class="row">
       <div class="hgroup"><h3>${h(block.name)}</h3>
         ${block.phase ? tag(archPhaseLabels[block.phase] || block.phase, 'ok') : ''}
         ${tag(status, progress.tier === 'accepted' ? 'ok' : progress.tier === 'recheck' ? 'warn' : 'info')}</div>
@@ -6543,7 +6747,9 @@
       ${charter.length ? `<dl class="arch-charter-grid">${charter.map(([key, value]) =>
         `<div><dt>${h(key)}</dt><dd>${h(value)}</dd></div>`).join('')}</dl>` : ''}
       <div class="hgroup">${(block.signals || []).map((s) => tag(s, 'info')).join('')}</div>
-      ${connections.length ? `<p class="muted tight">${connections.map(h).join('<br>')}</p>` : ''}`;
+      ${connections.length ? `<p class="muted tight">${connections.map(h).join('<br>')}</p>` : ''}
+      <section class="mod-arch-panel" data-module-arch-panel></section>`;
+    showModuleArchPanel(inspector.querySelector('[data-module-arch-panel]'), block, progress, previous);
     for (const heading of headings) heading.classList.toggle('is-active', heading === match);
     if (scroll) $('archBlockInspector').scrollIntoView({ block: 'nearest' });
   }
@@ -8332,6 +8538,8 @@
   }
   function inferDeliveryTarget(d, idea) {
     if (pmic && d.flow === 'design') {
+      if (d.sourceBlockId || /开展\s*「[^」\n]+」\s*(?:子模块设计|M[1-4]\b)/.test(d.task || ''))
+        return d.taskTier === 'subblock_opt' ? 'analysis' : 'cards';
       if (d.activeTierPreset === 'arch_route_eval' || d.taskTier === 'subblock_opt') return 'analysis';
       if (d.taskTier === 'system') return 'architecture';
       if (d.taskTier === 'module') return 'cards';
@@ -8349,7 +8557,7 @@
     const workers = flow.value === 'design' ?
       [...f.querySelectorAll('[name=workers]:checked')].map((box) => box.value) : [];
     return inferDeliveryTarget({ flow: flow.value, task: task.value, workers,
-      taskTier: f.elements.taskTier?.value, activeTierPreset: f._activeTierPreset }, roughIdea.value);
+      taskTier: f.elements.taskTier?.value, sourceBlockId: taskDraft?.sourceBlockId, activeTierPreset: f._activeTierPreset }, roughIdea.value);
   }
   function updateDeliveryTarget(f, suggested) {
     if (!pmic || planDraft.targetCustom || f.elements.flow.value === 'distill') return;
@@ -9849,6 +10057,7 @@
  ${pmic && !r.decisionDesk && r.summaryPaused && r.pausedCheckId ? `<div class="hint attn row">汇总已暂停，待验证项将保留在风险章节。
  ${btn('operate', '直接继续汇总（保留待验证风险）', r.pausedCheckId + '|continueSummary', 'mini',
     `data-rev="${h(r.pausedCheckRev)}" data-check-id="${h(r.pausedCheckId)}" data-paused-run="${h(r.id)}"`)}</div>` : ''}
+ ${pmic && isModuleScopedRun(r) && r.taskTier !== 'subblock_opt' ? moduleArchRunBar(r) : ''}
  ${plan}
  ${diagnosis}${pmic ? '' : diagram}
  <div class="row"><span class="muted tight">${r.done}/${r.steps.length} 步已交付 · ${pmic && r.deliveryTarget === 'analysis' ?
@@ -11668,6 +11877,7 @@
   function beginProjectChange() {
     rememberTask();
     projectEpoch++;
+    moduleArchCache.clear();
     cancelWatch();
     resetBackoff();
     changedTick = null;
@@ -12021,6 +12231,33 @@
       case 'runAiExternalSynthesize':
         if (pmic) return b.form?.runAiExternalSynthesize?.();
         return;
+      case 'extractModuleArchFromRun': {
+        if (!pmic) break;
+        const { blockId, blockName } = b.dataset, r = runForAction(key);
+        const sysArchRev = $('archPage')?.architecture?.rev || r?.coreArchRev || r?.sourceArchRev;
+        const epoch = projectEpoch;
+        const res = await mutation({ action: 'saveModuleArchitecture', runId: key,
+          ...(blockId ? { moduleId: blockId } : {}), ...(blockName ? { moduleName: blockName } : {}),
+          ...(sysArchRev ? { sysArchRev } : {}) }, (b.dataset.rid ||= uid()));
+        if (epoch === projectEpoch && !stopped) return refreshModuleArchitecture(res, blockId, blockName);
+        return;
+      }
+      case 'openModuleSignalFlow':
+        if (pmic) return openSignalFlowModal({ scope: 'module', moduleId: key, moduleName: b.dataset.blockName || '',
+          sysArchRev: $('archPage')?.architecture?.rev || state.architectures?.[0]?.rev || 0 });
+        return;
+      case 'openPatchSystemArch':
+        if (pmic) return openPatchSystemArch(key, b.dataset.rev);
+        return;
+      case 'exportModuleArchMd':
+      case 'exportModuleArchSvg':
+      case 'exportModuleArchVa': {
+        if (!pmic) break;
+        const { moduleArchitecture: detail } = await loadModuleArchitecture(key, b.dataset.rev);
+        const safeName = short((detail.moduleName || key).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+          .replace(/^[.\s]+|[.\s]+$/g, '') || '模块', 80, 80, '');
+        return { exportModuleArchMd, exportModuleArchSvg, exportModuleArchVa }[k](detail, safeName);
+      }
       case 'openSignalFlowModal':
       case 'drawingToSignalFlow':
         if (pmic) return openSignalFlowModal({ basis: key });
@@ -12107,6 +12344,7 @@
         assistant?.lock();
         seq++;
         projectEpoch++;
+        moduleArchCache.clear();
         closeDrawer(false, true);
         changeObserver?.disconnect();
         comparisons.clear();
